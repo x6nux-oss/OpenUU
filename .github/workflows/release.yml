@@ -57,6 +57,9 @@ jobs:
       ref: ${{ matrix.sha }}
       tag: ${{ matrix.tag }}
       artifact_prefix: release-${{ github.run_id }}-${{ matrix.sha }}-
+    secrets:
+      MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+      MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
 
   publish:
     needs: [commits, build]

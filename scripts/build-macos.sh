@@ -204,13 +204,14 @@ if [ -z "$SIGN_ID" ]; then
   fi
 fi
 
-if [ -n "$SIGN_ID" ]; then
+if [ -n "$SIGN_ID" ] && [ "$SIGN_ID" != "-" ]; then
   echo "==> Signing with persistent certificate: $SIGN_ID"
   codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
 else
   echo "==> WARNING: No persistent code-signing certificate found; falling back to ad-hoc signing (TCC permissions will reset on rebuild)."
   codesign --force --deep --sign - "$APP_DIR"
 fi
+codesign --verify --deep --strict "$APP_DIR"
 
 echo "==> Done! Standalone app created at:"
 echo "    $APP_DIR"

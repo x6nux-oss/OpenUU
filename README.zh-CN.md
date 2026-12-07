@@ -217,6 +217,8 @@ OpenUU 默认使用公共节点，开箱即可跨公网连接。如果想运行�
 
 标签发布构建标签指向的提交，并按标签写入包版本。发布说明优先使用 `CHANGELOG.md` 中对应的双语条目，其余情况自动生成双语提交摘要。Beta 和 Dev 均标记为 GitHub 预发布。
 
+为帮助 macOS 更新后保留屏幕录制和辅助功能权限，请始终使用同一个代码签名身份。在仓库的 **Settings → Secrets and variables → Actions** 中，将包含证书和私钥的 `.p12` 转成 Base64 后存入 `MACOS_SIGNING_CERTIFICATE`，将导出密码存入 `MACOS_SIGNING_PASSWORD`。可以使用 Developer ID Application 证书或自签名代码签名证书；自签名构建未经公证，权限是否能继承需要在目标 Mac 上实际验证。未配置时，GitHub 托管运行器会使用临时签名，更新后可能需要重新授权。切换签名身份时也可能需要重新授权。
+
 <details>
 <summary><b>前置依赖、构建命令与仓库结构</b></summary>
 
@@ -234,6 +236,8 @@ OpenUU 默认使用公共节点，开箱即可跨公网连接。如果想运行�
 ./scripts/build-macos.sh
 open ./build/OpenUU.app
 ```
+
+本地构建时，先将 `OPENUU_CODESIGN_IDENTITY` 设为钥匙串中同一签名身份的名称或指纹，再运行脚本。
 
 **Windows 控制端 & 被控端**
 ```powershell

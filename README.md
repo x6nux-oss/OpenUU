@@ -217,6 +217,8 @@ The **Fast Desktop Build** workflow runs for pull requests targeting `main` and 
 
 Tagged builds check out the tagged commit and set the package version from that tag. Release notes use the matching bilingual `CHANGELOG.md` entry when available and a bilingual commit summary otherwise. Dev and Beta are GitHub prereleases.
 
+To help preserve macOS Screen Recording and Accessibility permissions across updates, sign every release with the same code-signing identity. In the repository's **Settings → Secrets and variables → Actions**, set `MACOS_SIGNING_CERTIFICATE` to the base64-encoded `.p12` containing the certificate and private key, and `MACOS_SIGNING_PASSWORD` to its export password. A Developer ID Application certificate or a self-signed code-signing certificate can be used; self-signed builds are not notarized, and permission continuity must be tested on the target Mac. Without these secrets, the GitHub-hosted runner produces ad-hoc signed builds that can require authorization again after each update. Switching signing identities can require granting permissions again.
+
 <details>
 <summary><b>Prerequisites, build commands and repository layout</b></summary>
 
@@ -234,6 +236,8 @@ Tagged builds check out the tagged commit and set the package version from that 
 ./scripts/build-macos.sh
 open ./build/OpenUU.app
 ```
+
+For local builds, set `OPENUU_CODESIGN_IDENTITY` to the name or fingerprint of the same signing identity in your Keychain before running the script.
 
 **Windows Client & Host**
 ```powershell

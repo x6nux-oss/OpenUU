@@ -13,6 +13,11 @@ on:
       artifact_prefix:
         type: string
         default: ''
+    secrets:
+      MACOS_SIGNING_CERTIFICATE:
+        required: false
+      MACOS_SIGNING_PASSWORD:
+        required: false
   pull_request:
     branches: [main]
 
@@ -111,6 +116,45 @@ jobs:
       - name: Set up NASM
         if: runner.os == 'Windows'
         uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b
+
+      - name: Import macOS release signing identity
+        if: runner.os == 'macOS' && needs.prepare.result == 'success'
+        shell: bash
+        env:
+          MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          if [[ -z "$MACOS_SIGNING_CERTIFICATE" && -z "$MACOS_SIGNING_PASSWORD" ]]; then
+            echo "::warning::macOS signing secrets are unset. Ad-hoc releases require users to grant permissions again after updates."
+            exit 0
+          fi
+          : "${MACOS_SIGNING_CERTIFICATE:?Set MACOS_SIGNING_CERTIFICATE to the base64-encoded .p12}"
+          : "${MACOS_SIGNING_PASSWORD:?Set MACOS_SIGNING_PASSWORD to the .p12 password}"
+          signing_dir="$(mktemp -d "$RUNNER_TEMP/openuu-signing.XXXXXX")"
+          certificate="$signing_dir/certificate.p12"
+          keychain="$signing_dir/signing.keychain-db"
+          keychain_password="$(openssl rand -hex 32)"
+          trap 'rm -f "$certificate"' EXIT
+          printf '%s' "$MACOS_SIGNING_CERTIFICATE" | base64 --decode > "$certificate"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -f pkcs12 -k "$keychain" -P "$MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign
+          cert_pem="$signing_dir/certificate.pem"
+          /usr/bin/openssl pkcs12 -in "$certificate" -clcerts -nokeys -passin env:MACOS_SIGNING_PASSWORD -out "$cert_pem"
+          subject="$(/usr/bin/openssl x509 -in "$cert_pem" -noout -subject)"
+          issuer="$(/usr/bin/openssl x509 -in "$cert_pem" -noout -issuer)"
+          if [[ "${subject#subject=}" == "${issuer#issuer=}" ]]; then
+            sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$cert_pem"
+          fi
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/^[[:space:]]*[0-9]+\)/ {print $2}')"
+          if [[ ! "$identity" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+            echo "::error::The .p12 must contain exactly one valid code signing identity."
+            exit 1
+          fi
+          security list-keychains -d user -s "$keychain"
+          printf 'OPENUU_CODESIGN_IDENTITY=%s\n' "$identity" >> "$GITHUB_ENV"
 
       - name: Build macOS app
         if: runner.os == 'macOS'
