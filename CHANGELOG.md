@@ -10,11 +10,13 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 - Automate macOS ARM64 and Windows x64 releases from Stable and Beta tags and from branch pushes for Dev. Use `vX.Y.Z-pre.N` for new Beta tags and keep the 10 highest Beta versions by SemVer, including legacy `-exp.N` releases, and the latest five Dev releases.
 - Check `x6nux-oss/OpenUU` GitHub Releases for Stable, Beta, and Dev updates.
+- Size desktop single-app windows to the remote window once on open, within the local screen's limits. Send subsequent resize requests only during deliberate resizing on the controller.
 
 ### 简体中文
 
 - 自动构建并发布 macOS ARM64 和 Windows x64。稳定版与 Beta 由标签触发，Dev 由分支提交推送触发。新 Beta 使用 `vX.Y.Z-pre.N` 标签，按语义版本号保留最高的 10 个 Beta（含旧 `-exp.N` 版本），并保留最近五个 Dev。
 - 稳定版、Beta 和 Dev 更新统一查询 `x6nux-oss/OpenUU` 的 GitHub Releases。
+- 桌面单应用窗口首次打开时按被控端逻辑尺寸对齐，并限制在控制端可用区域内。后续仅在控制端主动调整窗口时发送尺寸请求。
 
 ## [v0.8.3] - 2026-12-07
 

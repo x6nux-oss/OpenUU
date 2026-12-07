@@ -825,8 +825,10 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         if (isPopover && item.ParentWindowId != 0 && _proxyWindows.TryGetValue(item.ParentWindowId, out var parentPw))
         {
             var parentRemote = parentPw.RemoteLogicalSize;
-            double scaleX = parentRemote.Width > 10 ? (parentPw.ActualWidth / parentRemote.Width) : 1.0;
-            double scaleY = parentRemote.Height > 10 ? (parentPw.ActualHeight / parentRemote.Height) : 1.0;
+            double scaleX = !parentPw.UsesRemoteWindowSize && parentRemote.Width > 10
+                ? parentPw.ActualWidth / parentRemote.Width : 1.0;
+            double scaleY = !parentPw.UsesRemoteWindowSize && parentRemote.Height > 10
+                ? parentPw.ActualHeight / parentRemote.Height : 1.0;
             var parentBounds = new Rect(parentPw.Left, parentPw.Top, parentPw.ActualWidth, parentPw.ActualHeight);
             pw.UpdatePopoverPlacement(
                 parentBounds,

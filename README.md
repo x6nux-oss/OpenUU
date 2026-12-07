@@ -59,7 +59,7 @@ What that looks like day to day:
 - **macOS: its own Dock icon.** Each remote app appears in `Cmd+Tab` and Mission Control, shows unread badges, and opens when you click its notification.
 - **Windows: its own taskbar button.** Each remote app gets a separate `AppUserModelID`, so Windows doesn't group it under OpenUU.
 - **Browser: pop-out and PiP.** In the [Web Client](https://openuu.1kb.ren/web/), any app pops out into a standalone OS window sized 1:1 to the remote window, or stays on top in Picture-in-Picture.
-- **Resize and type as if it were local.** Windows single-app windows display at the remote app's logical size, 1:1 by default. Dragging an edge resizes the actual remote app and captures its new layout; while waiting, the previous frame stays at its original size with clipping or empty space. You type with your local IME.
+- **Resize and type as if it were local.** A single-app window opens at the remote app's logical size, within the controller's available screen space. Drag an edge on the controller to resize the actual remote app. Later changes on the host update the picture while the local window keeps its size. You type with your local IME.
 - **Clipboard and files cross machines.** Text and images sync both ways, and you can drag a file from Finder on your office Mac straight into a chat app on your home Mac.
 - **Per-app audio.** 48 kHz stereo from just that app, with optional automatic host mute.
 - **Several hosts side by side.** Connect to multiple Macs, Windows PCs and Android devices at once, including multi-window Android apps, and arrange all of their windows on one display.
@@ -171,7 +171,7 @@ Install `OpenUU-*-iOS-unsigned.ipa` with **AltStore**, **SideStore**, **Sideload
 - **Phone and tablet controls.** Context menus and popups render in place even in Single-App Window Mode. New child windows get focus automatically, and a landscape tab bar lets you switch between them (`×` closes only that remote window). Fit / Fill, direct touch or virtual trackpad, `1×–5×` pinch zoom, and photo/file sending.
 - **Cross-OS shortcuts.** `Ctrl` and `⌘ Command` map automatically between macOS and Windows.
 - **Custom macOS virtual display.** In **Security & Quality**, select **Virtual Display Isolation** and enter a logical resolution such as `2560×1440`. The 2× HiDPI mode takes effect the next time Host Mode starts.
-- **macOS HiDPI downsampling.** Enable **HiDPI Downsampling** to scale a 4K or Retina source to fit within 1080p before encoding. The setting takes effect when you start sharing a desktop or window.
+- **macOS HiDPI downsampling.** Enable **HiDPI Downsampling** to fit a Retina source within 1080p before encoding. For example, a 16:10 desktop encodes at `1728×1080` under this limit. Turn it off for higher resolution on a fast LAN, then restart the desktop or window share.
 - **10 languages and three update channels.** The four native clients and the website speak Simplified Chinese, Traditional Chinese, English, Japanese, Korean, German, Spanish, French, Portuguese (Brazil) and Russian, switchable without a restart. The Web Client is in Simplified Chinese and English. Pick **Stable**, **Beta** or **Dev** in Settings.
 - **End-to-end security.** TLS 1.3 with Ed25519 channel-bound authentication, a zero-knowledge PIN proof (WebRTC DTLS in the browser), lockout after repeated wrong passwords, trusted-device lists, and optional virtual display isolation.
 

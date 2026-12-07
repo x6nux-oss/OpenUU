@@ -168,6 +168,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
 
             var outputScale = min(1, targetMaxPx / max(nativeW, nativeH))
             if hiDPIDownsamplingEnabled {
+                // Public option contract: fit the whole image within 1080p while preserving aspect ratio.
+                // A 16:10 Retina/virtual display therefore encodes 1728×1080.
                 let isLandscape = nativeW >= nativeH
                 let maxWidth: CGFloat = isLandscape ? 1920 : 1080
                 let maxHeight: CGFloat = isLandscape ? 1080 : 1920
@@ -177,6 +179,27 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             rawH = max(2, Int((nativeH * outputScale).rounded()) & ~1)
         }
         return Self.ensureMinimumEncodeDimensions(width: rawW, height: rawH, isPopover: isFloatingPopover)
+    }
+
+    /// Uses ScreenCaptureKit's reported scale when it already detects Retina. Only when it reports
+    /// 1x do we consult the display mode, which covers CGVirtualDisplay's 2x backing store.
+    private static func effectivePixelScale(containing rect: CGRect, reported: CGFloat) -> CGFloat {
+        let reportedScale = max(1.0, reported)
+        guard reportedScale <= 1.0 else { return reportedScale }
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
+            return reportedScale
+        }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &displays, &count) == .success else {
+            return reportedScale
+        }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        for id in displays.prefix(Int(count)) where CGDisplayBounds(id).contains(center) {
+            guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else { break }
+            return max(1.0, CGFloat(mode.pixelWidth) / CGFloat(mode.width))
+        }
+        return reportedScale
     }
 
     private func effectiveTargetFPS(baseFPS: Int) -> Int {
@@ -247,7 +270,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.lastEncodedPTS = .invalid
         self.encodedFrameCount = 0
         self.resizeDropBudget = 0
-        self.captureScaleFactor = min(scaleFactor, max(1.0, filterScale))
+        let pixelScale = Self.effectivePixelScale(containing: window.frame, reported: filterScale)
+        self.captureScaleFactor = min(scaleFactor, pixelScale)
         self.lastTrackedSize = window.frame.size
 
         // Wire headers always carry 2x Retina-equivalent logical dimensions so Clients compute `logical = header / 2`.
@@ -373,7 +397,11 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.lastEncodedPTS = .invalid
         self.encodedFrameCount = 0
         self.resizeDropBudget = 0
-        self.captureScaleFactor = min(scaleFactor, filterScale)
+        let pixelScale = Self.effectivePixelScale(
+            containing: CGDisplayBounds(display.displayID),
+            reported: filterScale
+        )
+        self.captureScaleFactor = min(scaleFactor, pixelScale)
         let logicalSize = CGSize(width: CGFloat(display.width), height: CGFloat(display.height))
         self.lastTrackedSize = logicalSize
 

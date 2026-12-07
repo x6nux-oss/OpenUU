@@ -19,6 +19,9 @@ using OpenUU.Shared;
 /// </summary>
 public partial class ProxyWindow : Window
 {
+    private const int WmSizing = 0x0214;
+    private const int WmExitSizeMove = 0x0232;
+
     public VideoDisplayRenderer Renderer { get; }
     private readonly OpenUUBridge _bridge;
     private readonly string _taskbarAppId;
@@ -29,6 +32,7 @@ public partial class ProxyWindow : Window
     private bool _hasAutoSized;
     private bool _isClosingProgrammatically;
     private bool _isApplyingProgrammaticSize;
+    private System.Windows.Size? _interactiveResizeStart;
     private bool _isDebugHudEnabled;
     private bool _isAudioMuted;
     private string? _lastBadgeText;
@@ -53,8 +57,8 @@ public partial class ProxyWindow : Window
     public bool IsOverlayPreview { get; private set; }
     public bool MapCtrlToMacCommand { get; set; } = true;
     public System.Windows.Size RemoteLogicalSize { get; private set; } = new(960, 640);
-    private bool UsesRemoteWindowSize => !IsFloatingPopover && _currentWindowId != 0 &&
-                                         _currentWindowId != MultiWindowCaptureManager.FullDesktopWindowId;
+    internal bool UsesRemoteWindowSize => !IsFloatingPopover && _currentWindowId != 0 &&
+                                          _currentWindowId != MultiWindowCaptureManager.FullDesktopWindowId;
 
     public Action<uint>? OnWindowClosedByUser { get; set; }
     public Action? OnWindowMovedByUser { get; set; }
@@ -153,6 +157,7 @@ public partial class ProxyWindow : Window
     {
         _hwnd = new WindowInteropHelper(this).Handle;
         if (_hwnd == IntPtr.Zero) return;
+        HwndSource.FromHwnd(_hwnd)?.AddHook(OnWindowMessage);
 
         // Enable Windows 11 hardware rounded corners and dark frame
         int roundPref = Win32Interop.DWMWCP_ROUND;
@@ -167,6 +172,24 @@ public partial class ProxyWindow : Window
         }
 
         ApplyExStylesForPopover();
+    }
+
+    private IntPtr OnWindowMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (message == WmSizing && UsesRemoteWindowSize && _hasAutoSized && !_isApplyingProgrammaticSize)
+        {
+            _interactiveResizeStart ??= new System.Windows.Size(ActualWidth, ActualHeight);
+        }
+        else if (message == WmExitSizeMove && _interactiveResizeStart is { } start)
+        {
+            _interactiveResizeStart = null;
+            UpdateLayout();
+            if (UsesRemoteWindowSize && (ActualWidth != start.Width || ActualHeight != start.Height ||
+                                        _lastResizeSent != default))
+                SendRemoteWindowSize(((float)ActualWidth, (float)ActualHeight));
+            _lastResizeSent = default;
+        }
+        return IntPtr.Zero;
     }
 
     public void RefreshLocalizedUi()
@@ -291,10 +314,8 @@ public partial class ProxyWindow : Window
         RemoteLogicalSize = new System.Windows.Size(logW, logH);
         UpdateVideoImageSize();
 
-        bool recentlyResizedByUser = UsesRemoteWindowSize
-            ? _settleAspectCts != null
-            : (Environment.TickCount64 - _lastUserResizeMs) < 750;
-        if (!_hasAutoSized || (sizeChanged && !recentlyResizedByUser))
+        bool recentlyResizedByUser = (Environment.TickCount64 - _lastUserResizeMs) < 750;
+        if (!_hasAutoSized || (!UsesRemoteWindowSize && sizeChanged && !recentlyResizedByUser))
         {
             _hasAutoSized = true;
             _isApplyingProgrammaticSize = true;
@@ -310,23 +331,20 @@ public partial class ProxyWindow : Window
                 else
                 {
                     var work = SystemParameters.WorkArea;
-                    double maxW = Math.Max(320, work.Width - 40);
-                    double maxH = Math.Max(240, work.Height - 40);
+                    double maxW = Math.Max(MinWidth, work.Width - 40);
+                    double maxH = Math.Max(MinHeight, work.Height - 40);
                     double targetW = logW;
                     double targetH = logH;
-                    if (targetW > maxW || targetH > maxH)
+                    if (UsesRemoteWindowSize)
                     {
-                        if (UsesRemoteWindowSize)
-                        {
-                            targetW = Math.Min(targetW, maxW);
-                            targetH = Math.Min(targetH, maxH);
-                        }
-                        else
-                        {
-                            double scale = Math.Min(maxW / targetW, maxH / targetH);
-                            targetW = Math.Floor(targetW * scale);
-                            targetH = Math.Floor(targetH * scale);
-                        }
+                        targetW = Math.Clamp(targetW, MinWidth, maxW);
+                        targetH = Math.Clamp(targetH, MinHeight, maxH);
+                    }
+                    else if (targetW > maxW || targetH > maxH)
+                    {
+                        double scale = Math.Min(maxW / targetW, maxH / targetH);
+                        targetW = Math.Floor(targetW * scale);
+                        targetH = Math.Floor(targetH * scale);
                     }
                     Left = Math.Clamp(Left, work.Left + 12, Math.Max(work.Left + 12, work.Right - targetW - 12));
                     Top = Math.Clamp(Top, work.Top + 12, Math.Max(work.Top + 12, work.Bottom - targetH - 12));
@@ -356,20 +374,15 @@ public partial class ProxyWindow : Window
             return;
 
         long now = Environment.TickCount64;
-        _lastUserResizeMs = now;
 
         if (UsesRemoteWindowSize)
         {
-            _settleAspectCts?.Cancel();
-            var settle = new CancellationTokenSource();
-            _settleAspectCts = settle;
-            var requestedSize = ((float)e.NewSize.Width, (float)e.NewSize.Height);
-            if (now - _lastResizeSentMs >= 75)
-                SendRemoteWindowSize(requestedSize);
-            _ = FinishRemoteWindowResizeAsync(requestedSize, settle);
+            if (_interactiveResizeStart != null && now - _lastResizeSentMs >= 75)
+                SendRemoteWindowSize(((float)e.NewSize.Width, (float)e.NewSize.Height));
             return;
         }
 
+        _lastUserResizeMs = now;
         // Aspect-ratio settle fallback if Host window hit max/min size or is non-resizable
         _settleAspectCts?.Cancel();
         var cts = new CancellationTokenSource();
@@ -421,46 +434,6 @@ public partial class ProxyWindow : Window
         _lastResizeSent = requestedSize;
         _lastResizeSentMs = Environment.TickCount64;
         _bridge.SendResizeWindow(_currentWindowId, requestedSize.Width, requestedSize.Height);
-    }
-
-    private async Task FinishRemoteWindowResizeAsync((float Width, float Height) requestedSize, CancellationTokenSource settle)
-    {
-        try
-        {
-            await Task.Delay(120, settle.Token);
-            if (settle.IsCancellationRequested || !UsesRemoteWindowSize)
-                return;
-            SendRemoteWindowSize(requestedSize);
-            await Task.Delay(750, settle.Token);
-            if (settle.IsCancellationRequested || !UsesRemoteWindowSize || WindowState != WindowState.Normal)
-                return;
-            var work = SystemParameters.WorkArea;
-            double width = Math.Min(RemoteLogicalSize.Width, Math.Max(320, work.Width - 40));
-            double height = Math.Min(RemoteLogicalSize.Height, Math.Max(240, work.Height - 40));
-            _isApplyingProgrammaticSize = true;
-            try
-            {
-                Width = width;
-                Height = height;
-                UpdateLayout();
-            }
-            finally
-            {
-                _isApplyingProgrammaticSize = false;
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        finally
-        {
-            if (_settleAspectCts == settle)
-            {
-                _settleAspectCts = null;
-                _lastResizeSent = default;
-            }
-            settle.Dispose();
-        }
     }
 
     private void UpdateVideoImageSize()
@@ -587,9 +560,16 @@ public partial class ProxyWindow : Window
 
         if (_currentWindowId == 0) return;
 
+        if (e.LeftButton == MouseButtonState.Released)
+            ReleaseForwardedMouseButton(MouseButton.Left, local, 1);
+        if (e.RightButton == MouseButtonState.Released)
+            ReleaseForwardedMouseButton(MouseButton.Right, local, 1);
+        if (e.MiddleButton == MouseButtonState.Released)
+            ReleaseForwardedMouseButton(MouseButton.Middle, local, 1);
+
         bool rightDrag = _forwardedMouseButtons.Contains(MouseButton.Right) && e.RightButton == MouseButtonState.Pressed;
         bool middleDrag = _forwardedMouseButtons.Contains(MouseButton.Middle) && e.MiddleButton == MouseButtonState.Pressed;
-        if (_isLeftMouseDown || rightDrag || middleDrag)
+        if ((_isLeftMouseDown && e.LeftButton == MouseButtonState.Pressed) || rightDrag || middleDrag)
         {
             if (_didStartLocalDragOut) return;
 
@@ -662,8 +642,14 @@ public partial class ProxyWindow : Window
 
     private void OnSurfaceMouseUp(object sender, MouseButtonEventArgs e)
     {
-        if (!_forwardedMouseButtons.Remove(e.ChangedButton)) return;
-        uint btn = e.ChangedButton switch
+        if (ReleaseForwardedMouseButton(e.ChangedButton, e.GetPosition(InteractiveSurface), e.ClickCount))
+            e.Handled = true;
+    }
+
+    private bool ReleaseForwardedMouseButton(MouseButton button, System.Windows.Point local, int clickCount)
+    {
+        if (!_forwardedMouseButtons.Remove(button)) return false;
+        uint btn = button switch
         {
             MouseButton.Right => 1u,
             MouseButton.Middle => 2u,
@@ -680,8 +666,7 @@ public partial class ProxyWindow : Window
             {
                 _didStartLocalDragOut = false;
                 _pendingDragOutItems.Clear();
-                e.Handled = true;
-                return;
+                return true;
             }
 
             if (_pendingDragOutItems.Count > 0)
@@ -693,12 +678,13 @@ public partial class ProxyWindow : Window
             }
         }
 
-        if (_currentWindowId == 0) return;
-        var local = e.GetPosition(InteractiveSurface);
-        var (rx, ry) = MapRemotePoint(local);
-        uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
-        _bridge.SendMouse(_currentWindowId, rx, ry, type: 2, button: btn, clickCount: (uint)Math.Max(1, e.ClickCount), modifiers: mods);
-        e.Handled = true;
+        if (_currentWindowId != 0)
+        {
+            var (rx, ry) = MapRemotePoint(local);
+            uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
+            _bridge.SendMouse(_currentWindowId, rx, ry, type: 2, button: btn, clickCount: (uint)Math.Max(1, clickCount), modifiers: mods);
+        }
+        return true;
     }
 
     private void OnSurfaceMouseWheel(object sender, MouseWheelEventArgs e)
@@ -886,6 +872,7 @@ public partial class ProxyWindow : Window
         if (dropPaths.Length == 0) return;
 
         _didStartLocalDragOut = true;
+        _forwardedMouseButtons.Remove(MouseButton.Left);
         _pendingDragOutItems.Clear();
 
         if (InteractiveSurface.IsMouseCaptured)

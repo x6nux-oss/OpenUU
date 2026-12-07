@@ -20,6 +20,7 @@ final class RemoteProxyNSWindow: NSWindow {
 /// forwarding mouse/scroll/keyboard events and supporting native local Chinese IME input.
 @MainActor
 final class ProxyWindowController: NSWindowController, NSWindowDelegate {
+    private static let minimumInitialContentSize = NSSize(width: 320, height: 240)
     let renderer: VideoDisplayRenderer
     private let bridge: any ProxyInputSink
     private let interactiveView: ProxyInteractiveView
@@ -28,6 +29,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     private(set) var isFloatingPopover = false
     private(set) var isOverlayPreview = false
     var remoteLogicalSize: CGSize { interactiveView.remoteLogicalSize }
+    var usesRemoteWindowSize: Bool { interactiveView.usesRemoteWindowSize }
     private var popoverPlacement: (parentFrame: NSRect, relX: CGFloat, relY: CGFloat, fallbackSize: CGSize)?
     var onWindowClosedByUser: ((UInt32) -> Void)?
     var onWindowMovedByUser: (() -> Void)?
@@ -44,6 +46,8 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     private var isLiveResizing = false
     private var isApplyingProgrammaticFrame = false
     private var lastRemoteResizeSentAt: CFAbsoluteTime = 0
+    private var resizeStartContentSize: NSSize?
+    private var lastSentRemoteResizeSize: NSSize?
     private var lastUserResizeEndedAt: CFAbsoluteTime = 0
     private var settleAspectTask: Task<Void, Never>?
 
@@ -113,6 +117,8 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     func windowWillStartLiveResize(_ notification: Notification) {
         guard !isFloatingPopover else { return }
         isLiveResizing = true
+        resizeStartContentSize = window?.contentView?.bounds.size
+        lastSentRemoteResizeSize = nil
         settleAspectTask?.cancel()
         settleAspectTask = nil
     }
@@ -128,22 +134,35 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
             return
         }
         lastRemoteResizeSentAt = now
-        let size = win.contentLayoutRect.size
+        guard let size = win.contentView?.bounds.size else { return }
+        if size == resizeStartContentSize || size == lastSentRemoteResizeSize {
+            return
+        }
+        lastSentRemoteResizeSize = size
         bridge.sendResizeWindow(windowID: currentWindowID, width: Float(size.width), height: Float(size.height))
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
-        guard !isFloatingPopover, let win = window, currentWindowID != 0 else { return }
+        guard !isFloatingPopover, isLiveResizing, let win = window, currentWindowID != 0 else { return }
         isLiveResizing = false
         lastUserResizeEndedAt = CFAbsoluteTimeGetCurrent()
-        if currentWindowID != MultiWindowCaptureManager.fullDesktopWindowID {
-            let finalSize = win.contentLayoutRect.size
-            bridge.sendResizeWindow(windowID: currentWindowID, width: Float(finalSize.width), height: Float(finalSize.height))
+        let isFullDesktop = currentWindowID == MultiWindowCaptureManager.fullDesktopWindowID
+        if !isFullDesktop {
+            let finalSize = win.contentView?.bounds.size ?? resizeStartContentSize
+            if let finalSize, finalSize != lastSentRemoteResizeSize,
+               finalSize != resizeStartContentSize || lastSentRemoteResizeSize != nil {
+                lastSentRemoteResizeSize = finalSize
+                bridge.sendResizeWindow(
+                    windowID: currentWindowID,
+                    width: Float(finalSize.width),
+                    height: Float(finalSize.height)
+                )
+            }
+            resizeStartContentSize = nil
+            return
         }
 
-        // After giving Host ~280ms to resize and send updated frames, check whether Host matched our size.
-        // If Host hit its max (already maximized) or min size (or is non-resizable), snap local preview
-        // window to the remote aspect ratio so pure zoomed/scaled preview never looks distorted.
+        // Full desktop has no host window to resize: snap local preview to the remote aspect ratio.
         settleAspectTask?.cancel()
         settleAspectTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(280))
@@ -256,8 +275,9 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
                           abs(interactiveView.remoteLogicalSize.height - logicalH) > 2
         interactiveView.remoteLogicalSize = CGSize(width: logicalW, height: logicalH)
 
+        let followsHostSize = isFloatingPopover || windowID == MultiWindowCaptureManager.fullDesktopWindowID
         let recentlyResizedByUser = isLiveResizing || (CFAbsoluteTimeGetCurrent() - lastUserResizeEndedAt < 0.7)
-        if (!hasAutoSized || (sizeChanged && !recentlyResizedByUser)), let win = window {
+        if (!hasAutoSized || (followsHostSize && sizeChanged && !recentlyResizedByUser)), let win = window {
             let wasFirstAutoSize = !hasAutoSized
             hasAutoSized = true
             var targetW = logicalW
@@ -282,6 +302,10 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
                     let scale = min(maxW / targetW, maxH / targetH)
                     targetW = floor(targetW * scale)
                     targetH = floor(targetH * scale)
+                }
+                if !followsHostSize {
+                    targetW = max(targetW, Self.minimumInitialContentSize.width)
+                    targetH = max(targetH, Self.minimumInitialContentSize.height)
                 }
                 let clampedX = min(max(win.frame.origin.x, visible.minX + 16), visible.maxX - targetW - 16)
                 let clampedY = min(max(win.frame.origin.y, visible.minY + 16), visible.maxY - targetH - 16)
@@ -348,11 +372,25 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     var remoteWindowID: UInt32 = 0 {
         didSet {
             hoverBar.setFullDesktopMode(remoteWindowID == MultiWindowCaptureManager.fullDesktopWindowID)
+            if remoteWindowID != oldValue { needsLayout = true }
         }
     }
-    var remoteLogicalSize: CGSize = CGSize(width: 960, height: 680)
+    var remoteLogicalSize: CGSize = CGSize(width: 960, height: 680) {
+        didSet {
+            if remoteLogicalSize != oldValue { needsLayout = true }
+        }
+    }
+    var usesRemoteWindowSize: Bool {
+        !isFloatingPopover && remoteWindowID != 0 && remoteWindowID != MultiWindowCaptureManager.fullDesktopWindowID
+    }
+    private var remoteVideoRect: CGRect {
+        guard usesRemoteWindowSize else { return bounds }
+        return CGRect(x: bounds.minX, y: bounds.maxY - remoteLogicalSize.height,
+                      width: remoteLogicalSize.width, height: remoteLogicalSize.height)
+    }
     var isFloatingPopover: Bool = false {
         didSet {
+            if isFloatingPopover != oldValue { needsLayout = true }
             if isFloatingPopover {
                 setHoverBarVisible(false)
                 debugHUD.isHidden = true
@@ -379,6 +417,8 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private var lastClickWindowPoint: NSPoint?
     private var isLocalLeftMouseDown = false
     private var didStartLocalDragOut = false
+    private var activeRemoteButtons: Set<UInt32> = []
+    private var lastRemotePoint: (x: Float, y: Float) = (0, 0)
 
     init(bridge: any ProxyInputSink, renderer: VideoDisplayRenderer, onDebugLog: ((String) -> Void)? = nil) {
         self.bridge = bridge
@@ -558,7 +598,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         if let scale = window?.backingScaleFactor, scale > 0 {
             renderer.displayLayer.contentsScale = scale
         }
-        renderer.displayLayer.frame = bounds
+        renderer.displayLayer.frame = remoteVideoRect
         CATransaction.commit()
 
         let barWidth = min(max(310, bounds.width * 0.58), 440)
@@ -605,11 +645,9 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         let urls = extractRegularFileURLs(from: sender.draggingPasteboard)
         guard !urls.isEmpty else { return false }
 
-        let loc = convert(sender.draggingLocation, from: nil)
-        let normX = bounds.width > 0 ? (loc.x / bounds.width) : 0.5
-        let normY = bounds.height > 0 ? (1.0 - (loc.y / bounds.height)) : 0.5
-        let rx = Float(normX * remoteLogicalSize.width)
-        let ry = Float(normY * remoteLogicalSize.height)
+        let point = convert(sender.draggingLocation, from: nil)
+        guard remoteVideoRect.contains(point) else { return false }
+        let (rx, ry) = remotePoint(from: point)
 
         let maxBytes: Int64 = 512 * 1024 * 1024
         var sentCount = 0
@@ -641,12 +679,16 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     private func remotePoint(from event: NSEvent) -> (Float, Float) {
-        let local = convert(event.locationInWindow, from: nil)
-        guard bounds.width > 0, bounds.height > 0 else { return (0, 0) }
+        remotePoint(from: convert(event.locationInWindow, from: nil))
+    }
+
+    private func remotePoint(from local: NSPoint) -> (Float, Float) {
+        let imageRect = remoteVideoRect
+        guard imageRect.width > 0, imageRect.height > 0 else { return (0, 0) }
         // AppKit origin is bottom-left; macOS CGEvent / SCWindow origin is top-left.
         // Clamp to [0, 1] so dragging past the Client proxy window edge never leaks onto the Host's own desktop!
-        let normX = min(max(local.x / bounds.width, 0.0), 1.0)
-        let normY = min(max(1.0 - (local.y / bounds.height), 0.0), 1.0)
+        let normX = min(max((local.x - imageRect.minX) / imageRect.width, 0.0), 1.0)
+        let normY = min(max((imageRect.maxY - local.y) / imageRect.height, 0.0), 1.0)
         return (Float(normX * remoteLogicalSize.width), Float(normY * remoteLogicalSize.height))
     }
 
@@ -664,13 +706,14 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         let nearTop = !isFloatingPopover && (bounds.height - local.y) <= 34
         setHoverBarVisible(nearTop)
         let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastHoverSentAt >= 0.032 else { return }
+        guard remoteVideoRect.contains(local), now - lastHoverSentAt >= 0.032 else { return }
         lastHoverSentAt = now
         let (x, y) = remotePoint(from: event)
         bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 0, modifiers: modifierMask(event.modifierFlags))
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
         }
@@ -681,18 +724,22 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         activeDraggedOutBlobIDs.removeAll()
         lastDragEvent = event
         let (x, y) = remotePoint(from: event)
+        lastRemotePoint = (x, y)
+        activeRemoteButtons.insert(0)
         onDebugLog?(L10n.f("log.proxy_sent_click", x, y, remoteWindowID))
         bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: 0, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
     }
 
     override func mouseUp(with event: NSEvent) {
         isLocalLeftMouseDown = false
+        let wasForwarded = activeRemoteButtons.remove(0) != nil
         lastDragEvent = nil
         if didStartLocalDragOut {
             didStartLocalDragOut = false
             pendingDragOutItems.removeAll()
             return
         }
+        guard wasForwarded else { return }
         if !pendingDragOutItems.isEmpty {
             let unclaimed = pendingDragOutItems
             pendingDragOutItems.removeAll()
@@ -717,6 +764,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             return
         }
         let (x, y) = remotePoint(from: event)
+        lastRemotePoint = (x, y)
         bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3, button: 0, modifiers: modifierMask(event.modifierFlags))
     }
 
@@ -797,42 +845,97 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
         }
         let (x, y) = remotePoint(from: event)
+        lastRemotePoint = (x, y)
+        activeRemoteButtons.insert(1)
         bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: 1, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
     }
 
     override func rightMouseUp(with event: NSEvent) {
+        guard activeRemoteButtons.remove(1) != nil else { return }
         let (x, y) = remotePoint(from: event)
         bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 2, button: 1, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
     }
 
     override func rightMouseDragged(with event: NSEvent) {
+        guard activeRemoteButtons.contains(1) else { return }
         let (x, y) = remotePoint(from: event)
+        lastRemotePoint = (x, y)
         bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3, button: 1, modifiers: modifierMask(event.modifierFlags))
     }
 
     override func otherMouseDown(with event: NSEvent) {
+        guard remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
         }
         let (x, y) = remotePoint(from: event)
+        lastRemotePoint = (x, y)
+        activeRemoteButtons.insert(2)
         bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: 2, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
     }
 
     override func otherMouseUp(with event: NSEvent) {
+        guard activeRemoteButtons.remove(2) != nil else { return }
         let (x, y) = remotePoint(from: event)
         bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 2, button: 2, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
     }
 
     override func otherMouseDragged(with event: NSEvent) {
+        guard activeRemoteButtons.contains(2) else { return }
         let (x, y) = remotePoint(from: event)
+        lastRemotePoint = (x, y)
         bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3, button: 2, modifiers: modifierMask(event.modifierFlags))
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self)
+        guard let window else { return }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleRemoteDragCancellation),
+            name: NSWindow.didResignKeyNotification,
+            object: window
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleRemoteDragCancellation),
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleRemoteDragCancellation() {
+        releaseActiveRemoteButtons()
+    }
+
+    private func releaseActiveRemoteButtons() {
+        guard !activeRemoteButtons.isEmpty else { return }
+        for button in activeRemoteButtons {
+            bridge.sendMouse(
+                windowID: remoteWindowID,
+                x: lastRemotePoint.x,
+                y: lastRemotePoint.y,
+                type: 2,
+                button: button,
+                clickCount: 1,
+                modifiers: 0
+            )
+        }
+        activeRemoteButtons.removeAll()
+        isLocalLeftMouseDown = false
+        didStartLocalDragOut = false
+        lastDragEvent = nil
+        pendingDragOutItems.removeAll()
+    }
+
     override func scrollWheel(with event: NSEvent) {
+        guard remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
         let (x, y) = remotePoint(from: event)
         bridge.sendScroll(
             windowID: remoteWindowID,

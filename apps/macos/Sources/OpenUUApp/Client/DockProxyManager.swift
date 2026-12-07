@@ -1040,8 +1040,10 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
            let parentCtrl = proxyWindows[spec.parentWindowID],
            let parentWin = parentCtrl.window {
             let parentRemote = parentCtrl.remoteLogicalSize
-            let scaleX = parentRemote.width > 10 ? (parentWin.frame.width / parentRemote.width) : 1.0
-            let scaleY = parentRemote.height > 10 ? (parentWin.frame.height / parentRemote.height) : 1.0
+            let scaleX = !parentCtrl.usesRemoteWindowSize && parentRemote.width > 10
+                ? parentWin.frame.width / parentRemote.width : 1.0
+            let scaleY = !parentCtrl.usesRemoteWindowSize && parentRemote.height > 10
+                ? parentWin.frame.height / parentRemote.height : 1.0
             controller.updatePopoverPlacement(
                 parentFrame: parentWin.frame,
                 relX: CGFloat(spec.relX) * scaleX,
