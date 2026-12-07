@@ -30,13 +30,15 @@ import org.json.JSONObject
 
 enum class UpdateChannel(val code: String, private val labelKey: String) {
     STABLE("stable", "upd.channel.stable"),
-    BETA("beta", "upd.channel.beta");
+    BETA("beta", "upd.channel.beta"),
+    DEV("dev", "upd.channel.dev");
 
     val label: String get() = L10n.t(labelKey)
 
     companion object {
         fun fromCode(raw: String?): UpdateChannel = when (raw?.trim()?.lowercase()) {
             "beta", "prerelease", "pre", "exp", "experimental" -> BETA
+            "dev", "development", "nightly" -> DEV
             else -> STABLE
         }
     }
@@ -94,13 +96,12 @@ sealed class ApkInstallState {
 class AppUpdater(
     private val appContext: Context,
     private val scope: CoroutineScope,
-    private val coordUrlProvider: () -> String,
     private val onLog: (String) -> Unit
 ) {
     companion object {
-        const val GITHUB_LATEST_API = "https://api.github.com/repos/onekb/OpenUU/releases/latest"
-        const val GITHUB_RELEASES_LIST_API = "https://api.github.com/repos/onekb/OpenUU/releases?per_page=15"
-        const val GITHUB_RELEASES_PAGE = "https://github.com/onekb/OpenUU/releases/latest"
+        const val GITHUB_LATEST_API = "https://api.github.com/repos/x6nux-oss/OpenUU/releases/latest"
+        const val GITHUB_RELEASES_LIST_API = "https://api.github.com/repos/x6nux-oss/OpenUU/releases?per_page=30"
+        const val GITHUB_RELEASES_PAGE = "https://github.com/x6nux-oss/OpenUU/releases"
         private const val PREFS_NAME = "openuu_updater_prefs"
         private const val KEY_POLICY = "policy"
         private const val KEY_CHANNEL = "channel"
@@ -114,17 +115,23 @@ class AppUpdater(
             get() = BuildConfig.VERSION_NAME.ifBlank { "0.8.3" }
 
         val isBeta: Boolean
-            get() = PRERELEASE_TAG.isNotEmpty() || currentVersion.contains('-')
+            get() = buildTag.isNotEmpty() || currentVersion.contains('-')
+
+        val isDev: Boolean
+            get() = buildTag.startsWith("dev-")
+
+        val buildTag: String
+            get() = BuildConfig.BUILD_TAG.trim()
 
         val fullSemVer: String
-            get() = if (currentVersion.contains('-') || PRERELEASE_TAG.isEmpty()) {
+            get() = if (buildTag.isEmpty() || isDev) {
                 currentVersion
             } else {
-                "$currentVersion-$PRERELEASE_TAG"
+                "$currentVersion-$buildTag"
             }
 
         val displayVersion: String
-            get() = if (fullSemVer.startsWith("v")) fullSemVer else "v$fullSemVer"
+            get() = if (isDev) "v$buildTag" else if (fullSemVer.startsWith("v")) fullSemVer else "v$fullSemVer"
 
         fun parseSemVer(raw: String): Triple<Int, Int, Int>? = parseSemVerFull(raw)?.first
 
@@ -310,17 +317,10 @@ class AppUpdater(
         val activeChannel = _channel.value
         scope.launch {
             try {
-                val coordBase = coordUrlProvider().trim().trimEnd('/')
-                val endpoints = buildList {
-                    if (coordBase.isNotEmpty()) {
-                        val suffix = if (activeChannel == UpdateChannel.BETA) "?channel=beta" else ""
-                        add("$coordBase/v1/latest-release$suffix" to false)
-                    }
-                    if (activeChannel == UpdateChannel.BETA) {
-                        add(GITHUB_RELEASES_LIST_API to true)
-                    } else {
-                        add(GITHUB_LATEST_API to false)
-                    }
+                val endpoints = if (activeChannel == UpdateChannel.STABLE) {
+                    listOf(GITHUB_LATEST_API to false)
+                } else {
+                    listOf(GITHUB_RELEASES_LIST_API to true)
                 }
 
                 var lastErr = L10n.t("upd.err.unreachable")
@@ -402,7 +402,16 @@ class AppUpdater(
             val tag = item.optString("tag_name", "").trim()
             if (tag.isEmpty()) continue
             if (channel == UpdateChannel.STABLE && item.optBoolean("prerelease", false)) continue
-            if (bestObj == null || (compareSemVer(tag, bestTag) ?: 0) > 0) {
+            if (channel == UpdateChannel.BETA && isDevTag(tag)) continue
+            if (taggedApk(item.optJSONArray("assets"), tag) == null) continue
+            if (channel == UpdateChannel.DEV &&
+                (!item.optBoolean("prerelease", false) || !isDevTag(tag))) continue
+            val better = if (channel == UpdateChannel.DEV) {
+                bestObj == null || tag > bestTag
+            } else {
+                bestObj == null || (compareSemVer(tag, bestTag) ?: 0) > 0
+            }
+            if (better) {
                 bestObj = item
                 bestTag = tag
             }
@@ -417,64 +426,71 @@ class AppUpdater(
         if (obj.optBoolean("draft", false)) return null
         val rawTag = obj.optString("tag_name", "").trim()
         if (rawTag.isEmpty()) return null
+        val apk = taggedApk(obj.optJSONArray("assets"), rawTag) ?: return null
 
         val curVer = fullSemVer
         val latestClean = rawTag.trimStart('v', 'V')
-        val newer = isNewer(curVer, rawTag)
+        val newer = isNewerForChannel(curVer, buildTag, rawTag, _channel.value)
         val isPre = obj.optBoolean("prerelease", false) || rawTag.contains('-')
-
-        val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty().lowercase()
-        val preferX86 = primaryAbi.contains("x86")
-        val assetsArr = obj.optJSONArray("assets")
-
-        var chosenName = ""
-        var chosenUrl = ""
-        var chosenSize = 0L
-        var chosenSha = ""
-
-        if (assetsArr != null) {
-            var fallbackIdx = -1
-            var exactIdx = -1
-            for (i in 0 until assetsArr.length()) {
-                val a = assetsArr.optJSONObject(i) ?: continue
-                val n = a.optString("name", "")
-                val dl = a.optString("browser_download_url", "")
-                if (!n.lowercase().endsWith(".apk") || dl.isBlank()) continue
-                if (fallbackIdx == -1) fallbackIdx = i
-                val lc = n.lowercase()
-                if ((preferX86 && lc.contains("x86")) || (!preferX86 && lc.contains("arm64"))) {
-                    exactIdx = i
-                    break
-                }
-            }
-            val pick = if (exactIdx >= 0) exactIdx else fallbackIdx
-            if (pick >= 0) {
-                val a = assetsArr.getJSONObject(pick)
-                chosenName = a.optString("name", "")
-                chosenUrl = a.optString("browser_download_url", "")
-                chosenSize = a.optLong("size", 0L)
-                chosenSha = a.optString("digest", "")
-                    .removePrefix("sha256:")
-                    .trim()
-                    .lowercase()
-            }
-        }
 
         return ReleaseUpdateInfo(
             hasUpdate = newer,
             isPrerelease = isPre,
             currentVersion = curVer,
             latestVersion = latestClean,
-            tagName = if (rawTag.startsWith("v")) rawTag else "v$rawTag",
+            tagName = rawTag,
             title = obj.optString("name", "").ifBlank { "OpenUU $rawTag" },
             releaseNotes = obj.optString("body", "").trim(),
             publishedAt = obj.optString("published_at", ""),
             htmlUrl = obj.optString("html_url", "").ifBlank { GITHUB_RELEASES_PAGE },
-            assetName = chosenName,
-            downloadUrl = chosenUrl,
-            assetSizeBytes = chosenSize,
-            assetSha256 = chosenSha
+            assetName = apk.name,
+            downloadUrl = apk.url,
+            assetSizeBytes = apk.size,
+            assetSha256 = apk.sha
         )
+    }
+
+    private fun isDevTag(tag: String) = Regex("^dev-\\d{14}$").matches(tag)
+
+    private fun isNewerForChannel(
+        currentVersion: String,
+        currentBuildTag: String,
+        latestTag: String,
+        channel: UpdateChannel
+    ): Boolean {
+        if (channel == UpdateChannel.DEV) {
+            if (!isDevTag(latestTag)) return false
+            return if (currentBuildTag.startsWith("dev-")) {
+                latestTag > currentBuildTag
+            } else {
+                true
+            }
+        }
+        val comparison = compareSemVer(latestTag, currentVersion) ?: return false
+        return if (currentBuildTag.startsWith("dev-")) comparison >= 0 else comparison > 0
+    }
+
+    private data class ApkAsset(val name: String, val url: String, val size: Long, val sha: String)
+
+    private fun taggedApk(assets: JSONArray?, tag: String): ApkAsset? {
+        val preferX86 = Build.SUPPORTED_ABIS.firstOrNull().orEmpty().lowercase().contains("x86")
+        var fallback: ApkAsset? = null
+        for (i in 0 until (assets?.length() ?: 0)) {
+            val asset = assets?.optJSONObject(i) ?: continue
+            val name = asset.optString("name", "")
+            val url = asset.optString("browser_download_url", "")
+            val lc = name.lowercase()
+            if (!lc.endsWith(".apk") || url.isBlank() || !lc.contains(tag.lowercase())) continue
+            val parsed = ApkAsset(
+                name = name,
+                url = url,
+                size = asset.optLong("size", 0L),
+                sha = asset.optString("digest", "").removePrefix("sha256:").trim().lowercase()
+            )
+            if (fallback == null) fallback = parsed
+            if ((preferX86 && lc.contains("x86")) || (!preferX86 && lc.contains("arm64"))) return parsed
+        }
+        return fallback
     }
 
     fun openReleaseInBrowser(context: Context) {

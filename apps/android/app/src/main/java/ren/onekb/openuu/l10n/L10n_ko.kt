@@ -113,6 +113,7 @@ internal val l10nStrings_ko: Map<String, String> = buildMap(520) {
     put("settings.update_channel", "업데이트 채널")
     put("upd.channel.stable", "안정 버전 (권장)")
     put("upd.channel.beta", "베타 버전 (실험적 기능 포함)")
+    put("upd.channel.dev", "개발 버전 (Dev 자동 빌드)")
     put("upd.sheet.beta_badge", "Beta")
     put("upd.policy.launch_daily", "실행 시 및 매일")
     put("upd.policy.daily", "매일 한 번")

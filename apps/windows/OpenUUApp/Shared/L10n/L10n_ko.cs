@@ -195,6 +195,7 @@ internal static class L10nStrings_ko
         ["log.error"] = "오류만 (ERROR)",
         ["upd.channel.stable"] = "안정 버전 (권장)",
         ["upd.channel.beta"] = "베타 버전 (실험적 기능 포함)",
+        ["upd.channel.dev"] = "개발 버전 (자동 빌드)",
         ["upd.sheet.beta_badge"] = "Beta",
         ["upd.policy.launch_daily"] = "실행 시 및 매일 (권장)",
         ["upd.policy.daily"] = "매일 한 번",

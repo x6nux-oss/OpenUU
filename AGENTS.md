@@ -9,9 +9,9 @@
    - **Breaking / milestone changes (`MAJOR`)**: Increment `MAJOR` normally starting at `X.0.0`, followed by odd patch revisions (`X.0.1` → `X.0.3` → ...).
    - Always sync versions via `./scripts/bump-version.sh <X.Y.Z>` (which enforces the `PATCH == 0 || PATCH % 2 == 1` rule and generates strictly monotonic build numbers `MAJOR*10000 + MINOR*100 + PATCH`).
 
-2. **Beta / Experimental Pre-release Lifecycle (Keep Only Current Beta)**:
-   - Increment the prerelease revision monotonically when publishing a new Beta build (`vX.Y.Z-exp.1` → `vX.Y.Z-exp.2` → `vX.Y.Z-exp.3`) rather than overwriting an existing tag.
-   - Immediately after the new Beta Pre-release is published and verified, **remove older Beta Pre-releases** (`gh release delete <old-beta-tag> --yes --cleanup-tag`) so GitHub Releases retains **only the single latest Beta Pre-release** alongside all Stable releases (never delete or modify Stable `Latest` releases).
+2. **Beta Pre-release Lifecycle (Keep the Latest 10)**:
+   - Increment the prerelease revision monotonically when publishing a new Beta build (`vX.Y.Z-pre.1` → `vX.Y.Z-pre.2` → `vX.Y.Z-pre.3`) rather than overwriting an existing tag.
+   - After a new Beta is published and verified, use `gh release delete <old-beta-tag> --yes --cleanup-tag` to retain the **10 highest Beta versions by SemVer**, including legacy `vX.Y.Z-exp.N` releases. Preserve all Stable releases and apply Dev retention separately.
 
 ## Bilingual Documentation & Release Notes (Required)
 

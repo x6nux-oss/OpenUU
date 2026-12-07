@@ -9,6 +9,11 @@ val openuuAbis: List<String> = (project.findProperty("openuuAbis") as? String)
     ?.map { it.trim() }
     ?.filter { it.isNotEmpty() }
     ?: listOf("arm64-v8a", "x86_64")
+val openuuBuildTag = (project.findProperty("openuuBuildTag") as? String)
+    ?.trim()
+    ?.replace("\\", "\\\\")
+    ?.replace("\"", "\\\"")
+    .orEmpty()
 
 android {
     namespace = "ren.onekb.openuu"
@@ -21,6 +26,7 @@ android {
         targetSdk = 35
         versionCode = 803
         versionName = "0.8.3"
+        buildConfigField("String", "BUILD_TAG", "\"$openuuBuildTag\"")
 
         ndk {
             abiFilters += openuuAbis

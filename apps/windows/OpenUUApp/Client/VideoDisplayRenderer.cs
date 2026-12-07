@@ -172,6 +172,7 @@ public sealed class VideoDisplayRenderer : IDisposable
     private byte[] _bgraStaging = Array.Empty<byte>();
     private int _stagingW;
     private int _stagingH;
+    private (ushort Width, ushort Height) _stagingFrameSize;
     private readonly object _stagingLock = new();
 
     private static int _hevcProbeState = -1; // -1 = unknown, 0 = unsupported, 1 = supported
@@ -216,11 +217,13 @@ public sealed class VideoDisplayRenderer : IDisposable
     public bool IsHevcFallbackActive => Volatile.Read(ref _hevcFallbackActive) != 0;
 
     public Action<WriteableBitmap>? OnBitmapReplaced { get; set; }
+    public Action? OnFrameSizePresented { get; set; }
     public Action<VideoStreamTelemetry>? OnTelemetryUpdated { get; set; }
     public Action<uint>? OnRequestKeyframe { get; set; }
     public Action<uint>? OnHevcUnsupported { get; set; }
 
     public WriteableBitmap? CurrentBitmap => _bitmap;
+    public (ushort Width, ushort Height) PresentedFrameSize { get; private set; }
 
     public VideoDisplayRenderer()
     {
@@ -490,6 +493,7 @@ public sealed class VideoDisplayRenderer : IDisposable
             Interlocked.Exchange(ref _uiPresentPending, 0);
             if (_disposed) return;
 
+            bool frameSizeChanged;
             lock (_stagingLock)
             {
                 if (_stagingW <= 0 || _stagingH <= 0 || _bgraStaging.Length < _stagingW * _stagingH * 4)
@@ -537,7 +541,11 @@ public sealed class VideoDisplayRenderer : IDisposable
                 {
                     _bitmap.Unlock();
                 }
+                frameSizeChanged = PresentedFrameSize != _stagingFrameSize;
+                PresentedFrameSize = _stagingFrameSize;
             }
+            if (frameSizeChanged)
+                OnFrameSizePresented?.Invoke();
         });
     }
 
@@ -564,7 +572,8 @@ public sealed class VideoDisplayRenderer : IDisposable
                 );
             }
 
-            if (rc == 2 && decW > 0 && decH > 0)
+            if (decW > 0 && decH > 0 &&
+                (rc == 2 || (rc == 1 && (_stagingW != decW || _stagingH != decH))))
             {
                 _stagingW = decW;
                 _stagingH = decH;
@@ -579,6 +588,8 @@ public sealed class VideoDisplayRenderer : IDisposable
                     );
                 }
             }
+            if (rc == 1 && decW > 0 && decH > 0)
+                _stagingFrameSize = (packet.Width, packet.Height);
         }
         return rc;
     }

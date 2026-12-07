@@ -155,6 +155,7 @@ let l10nStrings_fr: [String: String] = [
     "settings.update_channel": "Canal de mise à jour",
     "upd.channel.stable": "Stable (Recommandé)",
     "upd.channel.beta": "Bêta (Versions expérimentales)",
+    "upd.channel.dev": "Dev (Compilations automatiques)",
     "upd.sheet.beta_badge": "Bêta",
     "upd.policy.launch_daily": "Au lancement et chaque jour",
     "upd.policy.daily": "Chaque jour",

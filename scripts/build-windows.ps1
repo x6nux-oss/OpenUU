@@ -139,6 +139,7 @@ if (Test-Path $publishDir) {
 }
 
 $scValue = if ($SelfContained) { "true" } else { "false" }
+$managedVersion = if ($env:OPENUU_BUILD_VERSION) { $env:OPENUU_BUILD_VERSION } else { $appVersion }
 Write-Host "==> 3/5 Publishing OpenUUApp v$appVersion (.NET 8 WPF win-x64, self-contained=$scValue)..."
 dotnet publish $csprojPath `
     -c Release `
@@ -146,6 +147,8 @@ dotnet publish $csprojPath `
     --self-contained $scValue `
     -p:PublishSingleFile=false `
     -p:DebugType=embedded `
+    "-p:Version=$managedVersion" `
+    -p:IncludeSourceRevisionInInformationalVersion=false `
     -o $publishDir
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 

@@ -1,0 +1,92 @@
+name: Publish Release
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*', 'dev-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openuu-release-${{ (github.ref_type == 'branch' || startsWith(github.ref_name, 'dev-')) && 'dev' || github.ref }}
+  queue: max
+
+jobs:
+  commits:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        if: github.run_attempt > 1
+        continue-on-error: true
+        with:
+          name: release-plan-${{ github.run_id }}
+          path: build/release-plan
+      - name: Collect every pushed commit
+        id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 scripts/release.py plan --output build/release-plan/commits.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-plan-${{ github.run_id }}
+          path: build/release-plan/commits.json
+          overwrite: true
+
+  build:
+    needs: commits
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.commits.outputs.matrix) }}
+    uses: ./.github/workflows/fast-build.yml
+    permissions:
+      contents: read
+    with:
+      ref: ${{ matrix.sha }}
+      tag: ${{ matrix.tag }}
+      artifact_prefix: release-${{ github.run_id }}-${{ matrix.sha }}-
+
+  publish:
+    needs: [commits, build]
+    if: ${{ !cancelled() && needs.commits.result == 'success' && github.repository == 'x6nux-oss/OpenUU' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: github-release-publication
+      queue: max
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.commits.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-${{ github.run_id }}-${{ matrix.sha }}-OpenUU-*
+          path: build/release-assets
+          merge-multiple: true
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-${{ github.run_id }}-${{ matrix.sha }}-metadata
+          path: build/release-metadata
+      - name: Publish verified builds and prune old prereleases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/release.py publish --metadata build/release-metadata --assets build/release-assets

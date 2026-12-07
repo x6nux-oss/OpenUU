@@ -271,9 +271,6 @@ final class MobileSessionViewModel: ObservableObject {
         startDiscoveryPolling()
         appendLog(L10n.f("vm.core_ready", finalDeviceName, MobileAppVersion.display))
 
-        updater.coordURLProvider = { [weak self] in
-            self?.wanConfig.coord_url ?? OpenUUConstants.defaultCoordURL
-        }
         updater.onLog = { [weak self] msg in
             self?.appendLog(L10n.f("vm.upd_prefix", msg))
         }

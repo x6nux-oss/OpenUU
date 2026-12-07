@@ -556,6 +556,36 @@ public partial class OpenUUApplication : System.Windows.Application
                 ? Host.MultiWindowCaptureManager.FullDesktopWindowId
                 : 101u;
 
+        if (activeWinId != Host.MultiWindowCaptureManager.FullDesktopWindowId)
+        {
+            var proxy = Windows.OfType<ProxyWindow>().FirstOrDefault(w =>
+                !w.IsFloatingPopover && w.Renderer.PresentedFrameSize.Width > 0);
+            if (proxy?.FindName("VideoImage") is FrameworkElement image)
+            {
+                var before = proxy.Renderer.PresentedFrameSize;
+                double beforeWidth = proxy.ActualWidth;
+                double beforeHeight = proxy.ActualHeight;
+                proxy.Width += 80;
+                proxy.Height += 60;
+                await Task.Delay(40);
+                proxy.UpdateLayout();
+                var presented = proxy.Renderer.PresentedFrameSize;
+                bool oneToOne = presented == before && proxy.ActualWidth > beforeWidth && proxy.ActualHeight > beforeHeight &&
+                                Math.Abs(image.ActualWidth - presented.Width / 2.0) <= 1 &&
+                                Math.Abs(image.ActualHeight - presented.Height / 2.0) <= 1;
+                OpenUULogger.Shared.Info("OpenUUE2E", $"PROXY_RESIZE_1_TO_1 {(oneToOne ? "PASS" : "FAIL")}");
+                var work = SystemParameters.WorkArea;
+                bool IsSettled() =>
+                    Math.Abs(proxy.ActualWidth - Math.Min(proxy.RemoteLogicalSize.Width, Math.Max(320, work.Width - 40))) <= 1 &&
+                    Math.Abs(proxy.ActualHeight - Math.Min(proxy.RemoteLogicalSize.Height, Math.Max(240, work.Height - 40))) <= 1;
+                long deadline = Environment.TickCount64 + 2000;
+                while (!IsSettled() && Environment.TickCount64 < deadline)
+                    await Task.Delay(50);
+                bool settled = IsSettled();
+                OpenUULogger.Shared.Info("OpenUUE2E", $"PROXY_RESIZE_SETTLED {(settled ? "PASS" : "FAIL")}");
+            }
+        }
+
         // Exercise full input & clipboard pipeline (mouse click, drag, right-click popover, scroll, IME text_commit, key, clipboard_sync)
         sess.Bridge.SendMouse(activeWinId, 180f, 140f, type: 1, button: 0, clickCount: 1, modifiers: 0);
         sess.Bridge.SendMouse(activeWinId, 240f, 180f, type: 3, button: 0, clickCount: 1, modifiers: 0);

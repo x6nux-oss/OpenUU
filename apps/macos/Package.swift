@@ -34,6 +34,11 @@ let package = Package(
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("IOKit"),
             ]
+        ),
+        .testTarget(
+            name: "OpenUUAppTests",
+            dependencies: ["OpenUUApp"],
+            path: "Tests/OpenUUAppTests"
         )
     ]
 )

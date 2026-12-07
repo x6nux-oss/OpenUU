@@ -8,18 +8,20 @@
   <a href="./README.md">English</a> · <b>简体中文</b> · <a href="https://openuu.1kb.ren">官网</a>
 </p>
 
+> **第三方改版。** `x6nux-oss/OpenUU` 发布自己的桌面构建并提供更新渠道。本文链接的托管网站和网页客户端由[上游 OpenUU 项目](https://github.com/onekb/OpenUU)提供。
+
 <p align="center">
   <b>免费开源的远程控制工具：可以把另一台电脑上的单个软件，作为一个真正的窗口放到你的屏幕上。</b>
 </p>
 
 <p align="center">
-  <a href="https://github.com/onekb/OpenUU/releases/latest"><img src="https://img.shields.io/github/v/release/onekb/OpenUU?style=flat-square&color=18181b&label=Release" alt="Latest Release" /></a>
+  <a href="https://github.com/x6nux-oss/OpenUU/releases/latest"><img src="https://img.shields.io/github/v/release/x6nux-oss/OpenUU?style=flat-square&color=18181b&label=Release" alt="Latest Release" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3f3f46?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/onekb/OpenUU/stargazers"><img src="https://img.shields.io/github/stars/onekb/OpenUU?style=flat-square&color=18181b" alt="GitHub Stars" /></a>
 </p>
 
 <p align="center">
-  <b><a href="https://github.com/onekb/OpenUU/releases/latest">下载客户端</a></b> ·
+  <b><a href="https://github.com/x6nux-oss/OpenUU/releases">下载客户端</a></b> ·
   <b><a href="https://openuu.1kb.ren/web/">在浏览器中打开 →</a></b> ·
   <a href="#窗口独立远程">窗口独立远程</a> ·
   <a href="#快速上手">快速上手</a> ·
@@ -57,7 +59,7 @@ OpenUU 可以只传一个软件窗口。它按原尺寸出现在你的桌面上�
 - **macOS：独立的程序坞图标。** 每个远端软件都会出现在 `Cmd+Tab` 和调度中心里，有未读角标，点通知就能打开。
 - **Windows：独立的任务栏按钮。** 每个远端软件使用独立的 `AppUserModelID`，不会被合并到 OpenUU 名下。
 - **浏览器：弹出窗口与画中画。** 在[网页版](https://openuu.1kb.ren/web/)里，任意软件都能弹出成独立的系统窗口，尺寸与远端窗口 1:1 一致；也可以用画中画置顶。
-- **缩放和打字都像本地软件。** 拖动窗口边缘，远端窗口实时跟着改尺寸；打字用的是你本机的输入法。
+- **调整大小和打字都像本地软件。** Windows 单应用窗口默认按远端应用的逻辑尺寸 1:1 显示。拖动边缘会调整远端真实应用窗口并重新采集；等待期间，旧画面保持原尺寸，显示裁切或留白。打字用的是本机输入法。
 - **剪贴板和文件跨机器互通。** 文字和图片双向同步；从公司 Mac 的访达里拖一个文件，可以直接丢进家里 Mac 上的聊天软件。
 - **单个软件的声音。** 只传这个软件的 48 kHz 立体声，可选远控期间被控端自动静音。
 - **多台设备并排。** 同时连接多台 Mac、Windows 电脑和安卓设备（含安卓多窗口应用），把它们的窗口摆在同一块屏幕上。
@@ -93,7 +95,7 @@ OpenUU 可以只传一个软件窗口。它按原尺寸出现在你的桌面上�
 
 ## 支持平台与下载
 
-各平台预编译包发布在 [**GitHub Releases**](https://github.com/onekb/OpenUU/releases/latest)，每个版本附带 `SHA256SUMS.txt`。浏览器网页版无需下载。
+改版构建发布在 [**GitHub Releases**](https://github.com/x6nux-oss/OpenUU/releases)，每个版本附带 `SHA256SUMS.txt`。自动发布提供 macOS ARM64 和 Windows x64 安装包。浏览器网页版无需下载。
 
 | 平台 | 角色 | 安装包 / 入口 | 系统要求 |
 | :--- | :--- | :--- | :--- |
@@ -168,7 +170,9 @@ APK 通过 GitHub Releases 分发而不是应用商店，系统询问时请允�
 - **多路直连竞速。** 同一局域网内自动发现设备。跨公网时同时竞速 **局域网 QUIC → 公网 IPv6 / 端口映射 → P2P 打洞（网页端为 WebRTC P2P）→ 加密中继**。局域网地址直接从系统网卡读取，开着 Clash、Surge 等 TUN / VPN 代理也不会被遮住。
 - **手机与平板操控。** 窗口独立远程模式下，右键菜单和弹出层也会在原位显示。新开的子窗口自动获得焦点，横屏时有标签栏可以切换（`×` 只关闭对应的远端窗口）。支持适应 / 铺满、直接触控或虚拟触控板、`1×–5×` 捏合缩放，以及发送照片和文件。
 - **跨系统快捷键。** macOS 与 Windows 之间自动映射 `Ctrl` 与 `⌘ Command`。
-- **10 种语言，稳定版与测试版通道。** 四个原生客户端和官网支持简体中文、繁体中文、英语、日语、韩语、德语、西班牙语、法语、葡萄牙语（巴西）和俄语，切换无需重启。网页版支持简体中文和英语。可在设置中选择 **稳定版** 或 **测试版（Beta）** 更新通道。
+- **自定义 macOS 虚拟副屏。** 在「安全与画质」中选择「虚拟副屏隔离」，输入 `2560×1440` 等逻辑分辨率。下次启动被控服务时以 2× HiDPI 生效。
+- **macOS HiDPI 缩采样。** 开启「HiDPI 缩采样」后，4K 或 Retina 画面会按原比例缩至最高 1080p，再送入编码器。下次开始共享整屏或窗口时生效。
+- **10 种语言和三个更新渠道。** 四个原生客户端和官网支持简体中文、繁体中文、英语、日语、韩语、德语、西班牙语、法语、葡萄牙语（巴西）和俄语，切换无需重启。网页版支持简体中文和英语。可在设置中选择 **稳定版**、**Beta** 或 **Dev** 更新渠道。
 - **端到端安全。** TLS 1.3 + Ed25519 信道绑定鉴权、零知识密码证明（浏览器里走 WebRTC DTLS）、连续输错密码自动封禁、信任设备白名单，以及可选的虚拟副屏隔离。
 
 ---
@@ -194,14 +198,24 @@ OpenUU 默认使用公共节点，开箱即可跨公网连接。如果想运行�
   用[网页版](https://openuu.1kb.ren/web/)作为控制端。原生 macOS 安装包目前面向 Apple Silicon（`arm64`）；Intel Mac 与 Linux 桌面端的需求在 Issues 中跟踪。
 - **开了 Clash / Surge 的 TUN 模式后，局域网连接走了中继。**
   把控制端和被控端都升级到 **v0.8.0 及以上**，新版本直接读取物理网卡，不再依赖 TUN 的默认路由。macOS 上还要在 **本地网络** 权限中允许 OpenUU。
-- **怎么试用测试版，或者切回稳定版？**
-  在任意原生客户端打开 **设置 → 检查更新 → 更新通道**，选择 **稳定版（推荐）** 或 **测试版（Beta）**。测试版会在版本号旁显示 `BETA` 标记，对应的稳定版发布后可以直接升级回去。
+- **如何切换更新渠道？**
+  在改版客户端打开 **设置 → 检查更新 → 更新通道**，选择 **稳定版（推荐）**、**测试版（Beta）** 或 **开发版（Dev）**。客户端在 `x6nux-oss/OpenUU` 的 GitHub Releases 查找适用于当前平台的版本。
 
 ---
 
 ## 从源码构建
 
 传输与协议核心是跨平台共享的 Rust 代码（`openuu-core`），各平台在其上分别实现原生界面和硬件编解码管线。
+
+**Fast Desktop Build** 工作流支持手动运行，也会在向 `main` 发起拉取请求时运行。自动发布复用 macOS ARM64 和 Windows x64 构建以及 Rust 编译缓存。
+
+| 渠道 | 触发条件 | 保留策略 |
+| --- | --- | --- |
+| 稳定版 | 推送 `vX.Y.Z` 标签 | 保留全部稳定版 |
+| Beta | 推送 `vX.Y.Z-pre.N` 标签 | 按语义版本号保留最高的 10 个 Beta，含旧 `-exp.N` 版本 |
+| Dev | 提交推送到任意分支，由 CI 按 UTC 创建 `dev-YYYYMMDDHHMMSS` | 保留最近五个 Dev |
+
+标签发布构建标签指向的提交，并按标签写入包版本。发布说明优先使用 `CHANGELOG.md` 中对应的双语条目，其余情况自动生成双语提交摘要。Beta 和 Dev 均标记为 GitHub 预发布。
 
 <details>
 <summary><b>前置依赖、构建命令与仓库结构</b></summary>

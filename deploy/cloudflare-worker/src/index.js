@@ -672,12 +672,12 @@ async function handleLatestRelease(reqUrl) {
   try {
     const forceRefresh = reqUrl?.searchParams?.get("refresh") === "1";
     const rawChannel = (reqUrl?.searchParams?.get("channel") || "stable").trim().toLowerCase();
-    const channel = rawChannel === "beta" || rawChannel === "prerelease" ? "beta" : "stable";
+    const channel = rawChannel === "dev" ? "dev" : rawChannel === "beta" || rawChannel === "prerelease" ? "beta" : "stable";
     const bucket = forceRefresh ? Date.now() : Math.floor(Date.now() / 60000);
     const ghUrl =
-      channel === "beta"
-        ? `https://api.github.com/repos/onekb/OpenUU/releases?per_page=15&_b=${bucket}`
-        : `https://api.github.com/repos/onekb/OpenUU/releases/latest?_b=${bucket}`;
+      channel === "stable"
+        ? `https://api.github.com/repos/x6nux-oss/OpenUU/releases/latest?_b=${bucket}`
+        : `https://api.github.com/repos/x6nux-oss/OpenUU/releases?per_page=30&_b=${bucket}`;
     const upstream = await fetch(ghUrl, {
       headers: {
         Accept: "application/vnd.github+json",
@@ -693,10 +693,14 @@ async function handleLatestRelease(reqUrl) {
     }
     const payload = await upstream.json();
     let rel = null;
-    if (channel === "beta" && Array.isArray(payload)) {
-      const candidates = payload.filter((r) => r && !r.draft && typeof r.tag_name === "string" && r.tag_name.trim());
+    if (channel !== "stable" && Array.isArray(payload)) {
+      const candidates = payload.filter((item) => {
+        if (!item || item.draft || typeof item.tag_name !== "string") return false;
+        if (channel === "dev") return item.prerelease && /^dev-[0-9]{14}$/.test(item.tag_name);
+        return /^v?[0-9]+\.[0-9]+\.[0-9]+(?:-(?:pre|exp)\.[0-9]+)?$/.test(item.tag_name);
+      });
       for (const item of candidates) {
-        if (!rel || compareSemver(item.tag_name, rel.tag_name) > 0) {
+        if (!rel || (channel === "dev" ? item.tag_name > rel.tag_name : compareSemver(item.tag_name, rel.tag_name) > 0)) {
           rel = item;
         }
       }
@@ -720,7 +724,7 @@ async function handleLatestRelease(reqUrl) {
         tag_name: String(rel.tag_name || ""),
         name: String(rel.name || ""),
         body: String(rel.body || ""),
-        html_url: String(rel.html_url || "https://github.com/onekb/OpenUU/releases/latest"),
+        html_url: String(rel.html_url || "https://github.com/x6nux-oss/OpenUU/releases"),
         published_at: String(rel.published_at || ""),
         draft: Boolean(rel.draft),
         prerelease: Boolean(rel.prerelease),

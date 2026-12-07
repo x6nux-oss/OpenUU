@@ -83,6 +83,7 @@ final class MultiWindowCaptureManager {
     var useVirtualDisplayMode: Bool = false
     var isRelocationPaused: Bool = false
     var lastInteractedWindowID: UInt32 = 0
+    var hiDPIDownsamplingEnabled = false
     var dynamicResolutionEnabled: Bool = true {
         didSet {
             for engine in engines.values {
@@ -211,6 +212,7 @@ final class MultiWindowCaptureManager {
             }
             let engine = ScreenCaptureEngine()
             engine.dynamicResolutionEnabled = dynamicResolutionEnabled
+            engine.hiDPIDownsamplingEnabled = hiDPIDownsamplingEnabled
             engine.networkTier = networkTier
             engine.linkRTTMs = linkRTTMs
             engine.clientQuality = clientQuality
@@ -552,6 +554,7 @@ final class MultiWindowCaptureManager {
     private func startEngine(for window: SCWindow, isNormalWindow: Bool) async throws {
         let engine = ScreenCaptureEngine()
         engine.dynamicResolutionEnabled = dynamicResolutionEnabled
+        engine.hiDPIDownsamplingEnabled = hiDPIDownsamplingEnabled
         engine.networkTier = networkTier
         engine.linkRTTMs = linkRTTMs
         engine.clientQuality = clientQuality

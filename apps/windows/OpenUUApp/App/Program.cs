@@ -19,6 +19,9 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (HasFlag(args, "--updater-selftest"))
+            return OpenUU.Shared.UpdaterVersionSelfTest.Run();
+
         if (HasFlag(args, "--service"))
             return OpenUUWindowsService.RunServiceDispatcher();
 

@@ -311,7 +311,7 @@ final class OpenUUBridge: @unchecked Sendable {
     ) {
         data.withUnsafeBytes { rawBuf in
             guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
-            _ = openuu_send_video_frame(
+            let result = openuu_send_video_frame(
                 runtime,
                 codec,
                 flags,
@@ -322,6 +322,9 @@ final class OpenUUBridge: @unchecked Sendable {
                 ptr,
                 data.count
             )
+            if ScreenCaptureEngine.videoTraceEnabled {
+                OpenUULogger.shared.debug("VIDEO_TRACE", "enqueue win=\(windowID) pts_us=\(timestampUS) bytes=\(data.count) result=\(result)")
+            }
         }
     }
 

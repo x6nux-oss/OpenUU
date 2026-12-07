@@ -391,7 +391,7 @@ public sealed class SoftwareUpdateDialog : Window
             ? L10n.F("upd.dlg.found_heading", info!.TagName)
             : L10n.F("upd.status.latest", AppVersion.Display);
 
-        var curVerLabel = AppVersion.IsBeta ? $"{AppVersion.Display} [BETA]" : AppVersion.Display;
+        var curVerLabel = AppVersion.IsBeta ? $"{AppVersion.Display} [{AppVersion.PackageKindLabel}]" : AppVersion.Display;
         var metaParts = new List<string> { L10n.F("upd.dlg.meta_ver", curVerLabel) };
         if (info != null)
         {

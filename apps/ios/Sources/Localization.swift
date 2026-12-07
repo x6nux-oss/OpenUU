@@ -702,6 +702,7 @@ enum L10n {
         "settings.update_channel": Entry(zhHans: "更新通道", zhHant: "更新通道", en: "Update Channel"),
         "upd.channel.stable": Entry(zhHans: "稳定版（推荐）", zhHant: "穩定版（推薦）", en: "Stable (Recommended)"),
         "upd.channel.beta": Entry(zhHans: "测试版（Beta，含实验性功能）", zhHant: "測試版（Beta，含實驗性功能）", en: "Beta (Experimental)"),
+        "upd.channel.dev": Entry(zhHans: "开发版（Dev 自动构建）", zhHant: "開發版（Dev 自動建置）", en: "Dev (Automatic Builds)"),
         "upd.sheet.beta_badge": Entry(zhHans: "测试版 Beta", zhHant: "測試版 Beta", en: "Beta"),
         "upd.policy.launch_daily": Entry(zhHans: "打开时与每天检查", zhHant: "啟動時與每日檢查", en: "On launch & daily"),
         "upd.policy.daily": Entry(zhHans: "每天检查一次", zhHant: "每日檢查一次", en: "Daily"),

@@ -270,7 +270,6 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     val updater = AppUpdater(
         appContext = appContext,
         scope = viewModelScope,
-        coordUrlProvider = { _identity.value.wanConfig.coordUrl.ifBlank { "https://openuu.1kb.ren" } },
         onLog = { msg -> appendLog(msg) }
     )
 

@@ -160,7 +160,7 @@ private struct WorkspaceBodyView: View {
                         Text("OpenUU")
                             .font(.system(size: 14.5, weight: .bold))
                         if AppVersion.isBeta {
-                            BetaVersionTag(compact: true)
+                            BuildKindTag(compact: true)
                         } else {
                             Text(AppVersion.display)
                                 .font(.system(size: 9.5, weight: .medium, design: .monospaced))

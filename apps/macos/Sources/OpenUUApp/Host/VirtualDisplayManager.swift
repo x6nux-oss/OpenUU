@@ -8,6 +8,7 @@ import Foundation
 @MainActor
 final class VirtualDisplayManager {
     private var virtualDisplayObject: AnyObject?
+    var resolution = VirtualDisplayResolution.standard
     private(set) var displayID: CGDirectDisplayID = 0 {
         didSet {
             if displayID != oldValue { onDisplayIDChanged?(displayID) }
@@ -70,7 +71,7 @@ final class VirtualDisplayManager {
         return displayBounds != nil
     }
 
-    /// Create a persistent 1920x1200 (2x HiDPI) virtual display if not already active.
+    /// Creates a persistent 2x HiDPI virtual display if not already active.
     /// NOTE: returns as soon as the display object exists; use `ensureVirtualDisplayReady()` before moving windows.
     @discardableResult
     func ensureVirtualDisplay() -> Bool {
@@ -85,9 +86,14 @@ final class VirtualDisplayManager {
 
         let desc = descClass.init()
         desc.setValue("OpenUU Virtual Display", forKey: "name")
-        desc.setValue(NSNumber(value: 3840), forKey: "maxPixelsWide")
-        desc.setValue(NSNumber(value: 2400), forKey: "maxPixelsHigh")
-        desc.setValue(NSValue(size: NSSize(width: 600, height: 375)), forKey: "sizeInMillimeters")
+        desc.setValue(NSNumber(value: resolution.pixelWidth), forKey: "maxPixelsWide")
+        desc.setValue(NSNumber(value: resolution.pixelHeight), forKey: "maxPixelsHigh")
+        let pointsPerMillimeter = 3.2
+        let physicalSize = NSSize(
+            width: Double(resolution.width) / pointsPerMillimeter,
+            height: Double(resolution.height) / pointsPerMillimeter
+        )
+        desc.setValue(NSValue(size: physicalSize), forKey: "sizeInMillimeters")
         desc.setValue(NSNumber(value: 0x0001), forKey: "productID")
         desc.setValue(NSNumber(value: 0xC4A3), forKey: "vendorID")
         desc.setValue(NSNumber(value: 0x0001), forKey: "serialNum")
@@ -116,21 +122,20 @@ final class VirtualDisplayManager {
             return false
         }
 
-        // Create 1920x1200 @ 60Hz HiDPI mode (width/height are UInt32!)
-        let mode = createDisplayMode(modeClass: modeClass, width: 1920, height: 1200, refreshRate: 60.0)
+        guard let mode = createDisplayMode(modeClass: modeClass, width: resolution.width, height: resolution.height, refreshRate: 60.0) else {
+            return false
+        }
         let settings = settingsClass.init()
         settings.setValue(NSNumber(value: 1), forKey: "hiDPI")
-        if let mode {
-            settings.setValue([mode], forKey: "modes")
-        }
+        settings.setValue([mode], forKey: "modes")
 
         let applySel = NSSelectorFromString("applySettings:")
-        if created.responds(to: applySel),
-           let applyIMP = created.method(for: applySel) {
-            typealias ApplySettingsFunc = @convention(c) (AnyObject, Selector, AnyObject) -> ObjCBool
-            let applyFn = unsafeBitCast(applyIMP, to: ApplySettingsFunc.self)
-            _ = applyFn(created, applySel, settings)
+        guard created.responds(to: applySel), let applyIMP = created.method(for: applySel) else {
+            return false
         }
+        typealias ApplySettingsFunc = @convention(c) (AnyObject, Selector, AnyObject) -> ObjCBool
+        let applyFn = unsafeBitCast(applyIMP, to: ApplySettingsFunc.self)
+        guard applyFn(created, applySel, settings).boolValue else { return false }
 
         if let idNum = created.value(forKey: "displayID") as? NSNumber, idNum.uint32Value != 0 {
             let vid = CGDirectDisplayID(idNum.uint32Value)

@@ -274,6 +274,7 @@ let l10nStrings_de: [String: String] = [
     "upd.status.failed": "Update-Prüfung fehlgeschlagen: %@",
     "upd.err.unreachable": "Updateserver nicht erreichbar",
     "upd.err.bad_status": "Server lieferte einen Fehlerstatus",
+    "upd.err.no_asset": "Diese Version enthält kein macOS-Paket",
     "upd.err.sha_mismatch": "SHA-256-Prüfsumme des Installers stimmt nicht überein; Update abgebrochen",
     "upd.err.dmg_mount": "DMG konnte nicht gemountet werden: %@",
     "upd.err.app_missing": "OpenUU.app nicht im Disk-Image gefunden",

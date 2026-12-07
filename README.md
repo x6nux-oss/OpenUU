@@ -8,18 +8,20 @@
   <b>English</b> · <a href="./README.zh-CN.md">简体中文</a> · <a href="https://openuu.1kb.ren">Website</a>
 </p>
 
+> **Third-party fork.** `x6nux-oss/OpenUU` publishes its own desktop builds and update channels. The hosted website and web client linked here belong to the [upstream OpenUU project](https://github.com/onekb/OpenUU).
+
 <p align="center">
   <b>Free, open-source remote desktop that can put a single app from another computer on your screen as a real window.</b>
 </p>
 
 <p align="center">
-  <a href="https://github.com/onekb/OpenUU/releases/latest"><img src="https://img.shields.io/github/v/release/onekb/OpenUU?style=flat-square&color=18181b&label=Release" alt="Latest Release" /></a>
+  <a href="https://github.com/x6nux-oss/OpenUU/releases/latest"><img src="https://img.shields.io/github/v/release/x6nux-oss/OpenUU?style=flat-square&color=18181b&label=Release" alt="Latest Release" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3f3f46?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/onekb/OpenUU/stargazers"><img src="https://img.shields.io/github/stars/onekb/OpenUU?style=flat-square&color=18181b" alt="GitHub Stars" /></a>
 </p>
 
 <p align="center">
-  <b><a href="https://github.com/onekb/OpenUU/releases/latest">Download</a></b> ·
+  <b><a href="https://github.com/x6nux-oss/OpenUU/releases">Download</a></b> ·
   <b><a href="https://openuu.1kb.ren/web/">Open in Browser →</a></b> ·
   <a href="#single-app-window-mode">Single-App Windows</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -57,7 +59,7 @@ What that looks like day to day:
 - **macOS: its own Dock icon.** Each remote app appears in `Cmd+Tab` and Mission Control, shows unread badges, and opens when you click its notification.
 - **Windows: its own taskbar button.** Each remote app gets a separate `AppUserModelID`, so Windows doesn't group it under OpenUU.
 - **Browser: pop-out and PiP.** In the [Web Client](https://openuu.1kb.ren/web/), any app pops out into a standalone OS window sized 1:1 to the remote window, or stays on top in Picture-in-Picture.
-- **Resize and type as if it were local.** Drag a window edge and the remote window resizes live. You type with your local IME.
+- **Resize and type as if it were local.** Windows single-app windows display at the remote app's logical size, 1:1 by default. Dragging an edge resizes the actual remote app and captures its new layout; while waiting, the previous frame stays at its original size with clipping or empty space. You type with your local IME.
 - **Clipboard and files cross machines.** Text and images sync both ways, and you can drag a file from Finder on your office Mac straight into a chat app on your home Mac.
 - **Per-app audio.** 48 kHz stereo from just that app, with optional automatic host mute.
 - **Several hosts side by side.** Connect to multiple Macs, Windows PCs and Android devices at once, including multi-window Android apps, and arrange all of their windows on one display.
@@ -93,7 +95,7 @@ What that looks like day to day:
 
 ## Platforms and Download
 
-Prebuilt packages are on [**GitHub Releases**](https://github.com/onekb/OpenUU/releases/latest), each with `SHA256SUMS.txt`. The browser client needs no download.
+Fork builds are on [**GitHub Releases**](https://github.com/x6nux-oss/OpenUU/releases), each with `SHA256SUMS.txt`. Automated releases include macOS ARM64 and Windows x64 packages. The browser client needs no download.
 
 | Platform | Role | Package / Link | Requirements |
 | :--- | :--- | :--- | :--- |
@@ -168,7 +170,9 @@ Install `OpenUU-*-iOS-unsigned.ipa` with **AltStore**, **SideStore**, **Sideload
 - **Direct Connection Racing.** Hosts on the same LAN are discovered automatically. Over the internet OpenUU races **LAN QUIC → public IPv6 / port-forward → P2P NAT traversal (WebRTC P2P in the browser) → encrypted relay**. It reads LAN addresses straight from the OS network interfaces, so a TUN/VPN proxy such as Clash or Surge doesn't hide them.
 - **Phone and tablet controls.** Context menus and popups render in place even in Single-App Window Mode. New child windows get focus automatically, and a landscape tab bar lets you switch between them (`×` closes only that remote window). Fit / Fill, direct touch or virtual trackpad, `1×–5×` pinch zoom, and photo/file sending.
 - **Cross-OS shortcuts.** `Ctrl` and `⌘ Command` map automatically between macOS and Windows.
-- **10 languages, Stable and Beta channels.** The four native clients and the website speak Simplified Chinese, Traditional Chinese, English, Japanese, Korean, German, Spanish, French, Portuguese (Brazil) and Russian, switchable without a restart. The Web Client is in Simplified Chinese and English. Pick the **Stable** or **Beta** update channel in Settings.
+- **Custom macOS virtual display.** In **Security & Quality**, select **Virtual Display Isolation** and enter a logical resolution such as `2560×1440`. The 2× HiDPI mode takes effect the next time Host Mode starts.
+- **macOS HiDPI downsampling.** Enable **HiDPI Downsampling** to scale a 4K or Retina source to fit within 1080p before encoding. The setting takes effect when you start sharing a desktop or window.
+- **10 languages and three update channels.** The four native clients and the website speak Simplified Chinese, Traditional Chinese, English, Japanese, Korean, German, Spanish, French, Portuguese (Brazil) and Russian, switchable without a restart. The Web Client is in Simplified Chinese and English. Pick **Stable**, **Beta** or **Dev** in Settings.
 - **End-to-end security.** TLS 1.3 with Ed25519 channel-bound authentication, a zero-knowledge PIN proof (WebRTC DTLS in the browser), lockout after repeated wrong passwords, trusted-device lists, and optional virtual display isolation.
 
 ---
@@ -194,14 +198,24 @@ The desktop app's **Network & Logs** tab has a built-in AI deployment prompt you
   The [Web Client](https://openuu.1kb.ren/web/) as a controller. Native macOS builds currently target Apple Silicon (`arm64`); Intel Mac and Linux desktop builds are tracked in Issues.
 - **My LAN session falls back to the relay when Clash / Surge TUN mode is on.**
   Update both host and client to **v0.8.0+**, which reads physical network interfaces directly instead of relying on the TUN default route. On macOS, also allow OpenUU under **Local Network**.
-- **How do I try Beta builds or go back to Stable?**
-  In any native client, open **Settings → Updates → Update Channel** and pick **Stable (Recommended)** or **Beta**. Beta builds show a `BETA` badge next to the version and upgrade cleanly once the matching Stable release ships.
+- **How do I switch update channels?**
+  In a fork client, open **Settings → Updates → Update Channel** and select **Stable (Recommended)**, **Beta**, or **Dev**. The updater checks releases in `x6nux-oss/OpenUU` for your platform.
 
 ---
 
 ## Build from Source
 
 The transport and protocol core is shared Rust (`openuu-core`); each platform has a native UI and hardware media pipeline on top.
+
+The **Fast Desktop Build** workflow runs for pull requests targeting `main` and on manual dispatch. GitHub Releases reuse its macOS ARM64 and Windows x64 builds and Rust compiler cache.
+
+| Channel | Trigger | Retention |
+| --- | --- | --- |
+| Stable | Push a `vX.Y.Z` tag | All stable releases |
+| Beta | Push a `vX.Y.Z-pre.N` tag | 10 highest Beta versions by SemVer, including legacy `-exp.N` releases |
+| Dev | Push commits to any branch. CI creates `dev-YYYYMMDDHHMMSS` using UTC | Latest five Dev releases |
+
+Tagged builds check out the tagged commit and set the package version from that tag. Release notes use the matching bilingual `CHANGELOG.md` entry when available and a bilingual commit summary otherwise. Dev and Beta are GitHub prereleases.
 
 <details>
 <summary><b>Prerequisites, build commands and repository layout</b></summary>

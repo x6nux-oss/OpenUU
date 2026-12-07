@@ -782,6 +782,7 @@ public static class L10n
         // Updater & Update Dialog
         ["upd.channel.stable"] = ("稳定版（推荐）", "穩定版（推薦）", "Stable (Recommended)"),
         ["upd.channel.beta"] = ("测试版（Beta，含实验性功能）", "測試版（Beta，含實驗性功能）", "Beta (Experimental)"),
+        ["upd.channel.dev"] = ("开发版（Dev，自动构建）", "開發版（Dev，自動建置）", "Dev (Automatic Builds)"),
         ["upd.sheet.beta_badge"] = ("测试版 Beta", "測試版 Beta", "Beta"),
         ["upd.policy.launch_daily"] = ("打开时与每天自动检查（推荐）", "開啟時與每天自動檢查（推薦）", "On Launch & Daily (Recommended)"),
         ["upd.policy.daily"] = ("每天自动检查一次", "每天自動檢查一次", "Once Daily"),

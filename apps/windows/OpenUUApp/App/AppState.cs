@@ -649,7 +649,6 @@ public sealed class AppState : ObservableBase, IDisposable
 
         OpenUULogger.Shared.Info("APP", $"launched platform=windows version={AppVersion.Display} admin={IsRunningAsAdministrator} fps={_targetFps}");
 
-        Updater.CoordUrlProvider = () => WanCoordUrl;
         Updater.OnLog = msg => System.Windows.Application.Current?.Dispatcher.BeginInvoke(() => StatusLog = msg);
         Updater.OnPrefsChanged = () =>
         {

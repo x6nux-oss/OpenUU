@@ -64,9 +64,11 @@ final class AppState: ObservableObject {
         static let hoverCursor = "openuu.host.hoverCursorSync"
         static let preventSleep = "openuu.host.preventDisplaySleep"
         static let captureScheme = "openuu.host.captureScheme"
+        static let virtualResolution = "openuu.host.virtualDisplayResolution"
         static let clipboardSync = "openuu.shared.clipboardSync"
         static let notificationSync = "openuu.shared.notificationSync"
         static let dynamicRes = "openuu.host.dynamicResolutionBoost"
+        static let hiDPIDownsampling = "openuu.host.hiDPIDownsampling"
         static let targetFPS = "openuu.host.targetFPS"
         static let debugHUD = "openuu.client.showDebugHUD"
         static let remoteAudioSync = "openuu.host.remoteAudioSync"
@@ -126,6 +128,12 @@ final class AppState: ObservableObject {
             UserDefaults.standard.set(preventDisplaySleep, forKey: PrefKey.preventSleep)
         }
     }
+    @Published var hiDPIDownsamplingEnabled = UserDefaults.standard.bool(forKey: PrefKey.hiDPIDownsampling) {
+        didSet {
+            UserDefaults.standard.set(hiDPIDownsamplingEnabled, forKey: PrefKey.hiDPIDownsampling)
+            captureManager.hiDPIDownsamplingEnabled = hiDPIDownsamplingEnabled
+        }
+    }
     @Published var dynamicResolutionBoost: Bool = UserDefaults.standard.object(forKey: PrefKey.dynamicRes) as? Bool ?? true {
         didSet {
             captureManager.dynamicResolutionEnabled = dynamicResolutionBoost
@@ -180,7 +188,13 @@ final class AppState: ObservableObject {
     @Published var captureScheme: CaptureScheme = CaptureScheme(rawValue: UserDefaults.standard.string(forKey: PrefKey.captureScheme) ?? "main") ?? .mainScreen {
         didSet {
             UserDefaults.standard.set(captureScheme.rawValue, forKey: PrefKey.captureScheme)
-            applyCaptureScheme()
+            if isHostRunning { applyCaptureScheme() }
+        }
+    }
+    @Published var virtualDisplayResolution = UserDefaults.standard.string(forKey: PrefKey.virtualResolution)
+        .flatMap(VirtualDisplayResolution.init) ?? .standard {
+        didSet {
+            UserDefaults.standard.set(virtualDisplayResolution.label, forKey: PrefKey.virtualResolution)
         }
     }
     @Published var hasAccessibilityPermission: Bool = InputInjector.hasAccessibilityPermission(prompt: false)
@@ -309,9 +323,6 @@ final class AppState: ObservableObject {
         }
         OpenUULogger.shared.info("APP", "launched version=\(AppVersion.display) multiHost=true scheme=\(captureScheme.rawValue) fps=\(targetFPS)")
 
-        updater.coordURLProvider = { [weak self] in
-            self?.wanCoordURL ?? "https://openuu.1kb.ren"
-        }
         updater.onLog = { [weak self] msg in
             self?.statusLog = msg
         }
@@ -561,6 +572,7 @@ final class AppState: ObservableObject {
         captureManager.virtualDisplayManager = virtualDisplayManager
         captureManager.useVirtualDisplayMode = (captureScheme == .virtualDisplay)
         captureManager.dynamicResolutionEnabled = dynamicResolutionBoost
+        captureManager.hiDPIDownsamplingEnabled = hiDPIDownsamplingEnabled
         captureManager.targetFPS = targetFPS
         virtualDisplayManager.onDisplayIDChanged = { [weak self] displayID in
             self?.inputInjector.setVirtualDisplayID(displayID)
@@ -1299,8 +1311,11 @@ final class AppState: ObservableObject {
         hostPIN = result.pin
         isHostRunning = true
         refreshIdentitySnapshot()
+        virtualDisplayManager.resolution = virtualDisplayResolution
         if captureScheme == .virtualDisplay {
             applyCaptureScheme()
+        } else {
+            captureManager.useVirtualDisplayMode = false
         }
     }
 
@@ -1456,12 +1471,18 @@ final class AppState: ObservableObject {
                 captureManager.useVirtualDisplayMode = false
                 inputInjector.setVirtualDisplayID(0)
             } else {
-                inputInjector.setVirtualDisplayID(virtualDisplayManager.displayID)
+                let displayID = virtualDisplayManager.displayID
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     let ready = await self.virtualDisplayManager.ensureVirtualDisplayReady()
+                    guard self.virtualDisplayManager.displayID == displayID else { return }
                     if ready {
-                        self.inputInjector.setVirtualDisplayID(self.virtualDisplayManager.displayID)
+                        self.inputInjector.setVirtualDisplayID(displayID)
+                        await self.captureManager.syncNow()
+                    } else {
+                        self.captureManager.useVirtualDisplayMode = false
+                        self.virtualDisplayManager.destroyVirtualDisplay()
+                        self.statusLog = L10n.t("log.virtual_display_fallback")
                         await self.captureManager.syncNow()
                     }
                 }

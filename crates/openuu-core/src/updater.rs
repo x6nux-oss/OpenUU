@@ -7,10 +7,10 @@ use crate::error::{OpenUUError, Result};
 
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/onekb/OpenUU/releases/latest";
+    "https://api.github.com/repos/x6nux-oss/OpenUU/releases/latest";
 pub const GITHUB_RELEASES_LIST_API: &str =
-    "https://api.github.com/repos/onekb/OpenUU/releases?per_page=15";
-pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/onekb/OpenUU/releases/latest";
+    "https://api.github.com/repos/x6nux-oss/OpenUU/releases?per_page=30";
+pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/x6nux-oss/OpenUU/releases/latest";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -18,12 +18,14 @@ pub enum UpdateChannel {
     #[default]
     Stable,
     Beta,
+    Dev,
 }
 
 impl UpdateChannel {
     pub fn from_str_lossy(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "beta" | "prerelease" | "pre" | "exp" | "experimental" => Self::Beta,
+            "dev" => Self::Dev,
             _ => Self::Stable,
         }
     }
@@ -32,6 +34,7 @@ impl UpdateChannel {
         match self {
             Self::Stable => "stable",
             Self::Beta => "beta",
+            Self::Dev => "dev",
         }
     }
 }
@@ -246,20 +249,42 @@ fn select_best_release_for_channel(
         if item.draft || item.tag_name.trim().is_empty() {
             continue;
         }
-        if channel == UpdateChannel::Stable && item.prerelease {
-            continue;
+        let tag = item.tag_name.trim().trim_start_matches(['v', 'V']);
+        match channel {
+            UpdateChannel::Stable | UpdateChannel::Beta if tag.starts_with("dev-") => continue,
+            UpdateChannel::Dev
+                if !item.prerelease || !tag.starts_with("dev-") || !is_dev_tag(tag) =>
+            {
+                continue;
+            }
+            UpdateChannel::Stable if item.prerelease => continue,
+            _ => {}
         }
         let is_better = match &best {
             None => true,
-            Some(cur) => {
-                compare_semver(&item.tag_name, &cur.tag_name) == Some(Ordering::Greater)
+            Some(cur) if channel == UpdateChannel::Dev => {
+                item.tag_name.trim() > cur.tag_name.trim()
             }
+            Some(cur) => compare_semver(&item.tag_name, &cur.tag_name) == Some(Ordering::Greater),
         };
         if is_better {
             best = Some(item);
         }
     }
     best
+}
+
+fn is_dev_tag(raw: &str) -> bool {
+    let tag = raw.trim();
+    tag.len() == 18 && tag.starts_with("dev-") && tag[4..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_dev_tag(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    raw.match_indices("dev-").find_map(|(start, _)| {
+        let candidate = raw.get(start..start + 18)?;
+        is_dev_tag(candidate).then_some(candidate)
+    })
 }
 
 fn parse_release_payload(
@@ -272,13 +297,33 @@ fn parse_release_payload(
     if payload.draft || payload.tag_name.trim().is_empty() {
         return Err(OpenUUError::Wan("未获取到有效的发布版本信息".into()));
     }
-    let cur_norm = normalize_version_str(if current_version.trim().is_empty() {
+    let cur_ver = if current_version.trim().is_empty() {
         CORE_VERSION
     } else {
-        current_version
-    });
-    let latest_norm = normalize_version_str(&payload.tag_name);
-    let has_update = is_newer_version(&cur_norm, &latest_norm);
+        current_version.trim()
+    };
+    let cur_norm = if channel == UpdateChannel::Dev {
+        cur_ver.to_string()
+    } else {
+        normalize_version_str(cur_ver)
+    };
+    let latest_tag = payload.tag_name.trim();
+    let latest_norm = if channel == UpdateChannel::Dev {
+        latest_tag.to_string()
+    } else {
+        normalize_version_str(latest_tag)
+    };
+    let has_update = if channel == UpdateChannel::Dev {
+        match (parse_dev_tag(&cur_norm), parse_dev_tag(&payload.tag_name)) {
+            (Some(current_tag), Some(latest_tag)) => latest_tag > current_tag,
+            (None, Some(_)) => true,
+            (_, None) => false,
+        }
+    } else if parse_dev_tag(cur_ver).is_some() {
+        compare_semver(&latest_norm, &cur_norm).is_some_and(|order| order != Ordering::Less)
+    } else {
+        is_newer_version(&cur_norm, &latest_norm)
+    };
 
     let matched = select_platform_asset(&payload.assets, platform, arch);
     let (asset_name, download_url, asset_size_bytes, asset_sha256) = if let Some(a) = matched {
@@ -289,12 +334,7 @@ fn parse_release_payload(
             .strip_prefix("sha256:")
             .unwrap_or("")
             .to_ascii_lowercase();
-        (
-            a.name.clone(),
-            a.browser_download_url.clone(),
-            a.size,
-            sha,
-        )
+        (a.name.clone(), a.browser_download_url.clone(), a.size, sha)
     } else {
         (String::new(), String::new(), 0, String::new())
     };
@@ -313,7 +353,7 @@ fn parse_release_payload(
 
     Ok(UpdateCheckResult {
         ok: true,
-        has_update,
+        has_update: has_update && matched.is_some(),
         channel: channel.as_str().to_string(),
         is_prerelease,
         current_version: cur_norm,
@@ -396,21 +436,28 @@ pub async fn check_latest_release(
     .await
 }
 
-/// Checks for updates by querying `{coord_url}/v1/latest-release?channel=...` first (edge-cached,
-/// Mainland-friendly), automatically falling back to GitHub's official Releases API.
+/// Checks for updates on the selected channel directly from the GitHub Releases API.
 pub async fn check_latest_release_for_channel(
-    coord_url: &str,
+    _coord_url: &str,
     allow_insecure_tls: bool,
     current_version: &str,
     platform: &str,
     arch: &str,
     channel: UpdateChannel,
 ) -> UpdateCheckResult {
-    let cur_norm = normalize_version_str(if current_version.trim().is_empty() {
-        CORE_VERSION
+    let cur_norm = if channel == UpdateChannel::Dev || parse_dev_tag(current_version).is_some() {
+        if current_version.trim().is_empty() {
+            CORE_VERSION.to_string()
+        } else {
+            current_version.trim().to_string()
+        }
     } else {
-        current_version
-    });
+        normalize_version_str(if current_version.trim().is_empty() {
+            CORE_VERSION
+        } else {
+            current_version
+        })
+    };
 
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
@@ -428,19 +475,6 @@ pub async fn check_latest_release_for_channel(
         }
     };
 
-    let base_coord = coord_url.trim().trim_end_matches('/');
-    if !base_coord.is_empty() {
-        let mirror_url = match channel {
-            UpdateChannel::Stable => format!("{base_coord}/v1/latest-release"),
-            UpdateChannel::Beta => format!("{base_coord}/v1/latest-release?channel=beta"),
-        };
-        if let Ok(payload) = fetch_release_from_url(&client, &mirror_url).await {
-            if let Ok(res) = parse_release_payload(payload, channel, &cur_norm, platform, arch) {
-                return res;
-            }
-        }
-    }
-
     match channel {
         UpdateChannel::Stable => {
             match fetch_release_from_url(&client, GITHUB_LATEST_RELEASE_API).await {
@@ -453,23 +487,33 @@ pub async fn check_latest_release_for_channel(
                 Err(e) => UpdateCheckResult::failure(&cur_norm, channel, format!("{e}")),
             }
         }
-        UpdateChannel::Beta => {
+        UpdateChannel::Beta | UpdateChannel::Dev => {
             match fetch_releases_list_from_url(&client, GITHUB_RELEASES_LIST_API).await {
-                Ok(list) => match select_best_release_for_channel(list, UpdateChannel::Beta) {
-                    Some(payload) => {
-                        match parse_release_payload(payload, channel, &cur_norm, platform, arch) {
-                            Ok(res) => res,
-                            Err(e) => {
-                                UpdateCheckResult::failure(&cur_norm, channel, format!("{e}"))
+                Ok(mut list) => {
+                    list.retain(|release| {
+                        select_platform_asset(&release.assets, platform, arch).is_some()
+                    });
+                    match select_best_release_for_channel(list, channel) {
+                        Some(payload) => {
+                            match parse_release_payload(payload, channel, &cur_norm, platform, arch)
+                            {
+                                Ok(res) => res,
+                                Err(e) => {
+                                    UpdateCheckResult::failure(&cur_norm, channel, format!("{e}"))
+                                }
                             }
                         }
+                        None => UpdateCheckResult::failure(
+                            &cur_norm,
+                            channel,
+                            if channel == UpdateChannel::Dev {
+                                "未获取到有效的 Dev 发布信息".into()
+                            } else {
+                                "未获取到有效的测试版发布信息".into()
+                            },
+                        ),
                     }
-                    None => UpdateCheckResult::failure(
-                        &cur_norm,
-                        channel,
-                        "未获取到有效的测试版发布信息".into(),
-                    ),
-                },
+                }
                 Err(e) => UpdateCheckResult::failure(&cur_norm, channel, format!("{e}")),
             }
         }
@@ -521,6 +565,15 @@ mod tests {
         assert!(is_newer_version("0.8.0-exp.2", "v0.8.0"));
         assert!(!is_newer_version("0.8.0", "v0.8.0-exp.1"));
         assert!(!is_newer_version("0.8.0-exp.2", "v0.8.0-exp.1"));
+        assert_eq!(
+            parse_dev_tag("0.8.3+dev-20261207123045"),
+            Some("dev-20261207123045")
+        );
+        assert_eq!(
+            parse_dev_tag("vdev-20261207123045"),
+            Some("dev-20261207123045")
+        );
+        assert_eq!(parse_dev_tag("dev-2026120712304"), None);
 
         let sample_json = r####"{
             "tag_name": "v0.8.0",
@@ -568,6 +621,28 @@ mod tests {
         assert_eq!(mac_res.latest_version, "0.8.0");
         assert_eq!(mac_res.asset_name, "OpenUU-v0.8.0-macOS-arm64.dmg");
         assert_eq!(mac_res.asset_sha256, "abcdef0123456789");
+        assert!(
+            parse_release_payload(
+                payload.clone(),
+                UpdateChannel::Stable,
+                "0.8.0+dev-20261207123045",
+                "macos",
+                "arm64",
+            )
+            .unwrap()
+            .has_update
+        );
+        assert!(
+            !parse_release_payload(
+                payload.clone(),
+                UpdateChannel::Stable,
+                "0.7.0",
+                "unknown",
+                "arm64",
+            )
+            .unwrap()
+            .has_update
+        );
 
         let win_res = parse_release_payload(
             payload.clone(),
@@ -615,6 +690,93 @@ mod tests {
                 .unwrap()
                 .tag_name,
             "v0.8.0-exp.1"
+        );
+
+        let dev_list: Vec<GithubReleasePayload> = serde_json::from_str(
+            r#"[
+                {"tag_name": "dev-20261207123045", "draft": false, "prerelease": true, "assets": []},
+                {"tag_name": "dev-20261207123046", "draft": false, "prerelease": true, "assets": []},
+                {"tag_name": "dev-20261207123047", "draft": false, "prerelease": false, "assets": []},
+                {"tag_name": "v0.8.3-exp.1", "draft": false, "prerelease": true, "assets": []},
+                {"tag_name": "v0.9.0", "draft": false, "prerelease": false, "assets": []}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            select_best_release_for_channel(dev_list.clone(), UpdateChannel::Dev)
+                .unwrap()
+                .tag_name,
+            "dev-20261207123046"
+        );
+        assert_eq!(
+            select_best_release_for_channel(dev_list.clone(), UpdateChannel::Stable)
+                .unwrap()
+                .tag_name,
+            "v0.9.0"
+        );
+        assert_eq!(
+            select_best_release_for_channel(dev_list.clone(), UpdateChannel::Beta)
+                .unwrap()
+                .tag_name,
+            "v0.9.0"
+        );
+
+        let dev_payload: GithubReleasePayload = serde_json::from_str(
+            r#"{
+                "tag_name": "dev-20261207123046",
+                "name": "OpenUU Dev 20261207123046",
+                "draft": false,
+                "prerelease": true,
+                "assets": [{
+                    "name": "OpenUU-dev-20261207123046-macOS-arm64.dmg",
+                    "browser_download_url": "https://example.com/app.dmg"
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert!(
+            parse_release_payload(
+                dev_payload.clone(),
+                UpdateChannel::Dev,
+                "0.8.3+dev-20261207123045",
+                "macos",
+                "arm64",
+            )
+            .unwrap()
+            .has_update
+        );
+        assert!(
+            !parse_release_payload(
+                dev_payload.clone(),
+                UpdateChannel::Dev,
+                "0.8.3+dev-20261207123046",
+                "macos",
+                "arm64",
+            )
+            .unwrap()
+            .has_update
+        );
+        assert!(
+            !parse_release_payload(
+                dev_payload.clone(),
+                UpdateChannel::Dev,
+                "0.8.3+dev-20261207123047",
+                "macos",
+                "arm64",
+            )
+            .unwrap()
+            .has_update
+        );
+        assert!(
+            parse_release_payload(
+                dev_payload,
+                UpdateChannel::Dev,
+                "0.8.3+dev-20261207123044",
+                "macos",
+                "arm64",
+            )
+            .unwrap()
+            .has_update
         );
     }
 }

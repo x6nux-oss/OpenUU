@@ -195,6 +195,7 @@ internal static class L10nStrings_ja
         ["log.error"] = "エラーのみ",
         ["upd.channel.stable"] = "安定版（推奨）",
         ["upd.channel.beta"] = "ベータ版（実験的機能を含む）",
+        ["upd.channel.dev"] = "開発版（自動ビルド）",
         ["upd.sheet.beta_badge"] = "Beta",
         ["upd.policy.launch_daily"] = "起動時と毎日（推奨）",
         ["upd.policy.daily"] = "毎日1回",

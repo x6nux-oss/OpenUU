@@ -195,6 +195,7 @@ internal static class L10nStrings_de
         ["log.error"] = "Nur Fehler",
         ["upd.channel.stable"] = "Stabil (Empfohlen)",
         ["upd.channel.beta"] = "Beta (Experimentelle Versionen)",
+        ["upd.channel.dev"] = "Dev (Automatische Builds)",
         ["upd.sheet.beta_badge"] = "Beta",
         ["upd.policy.launch_daily"] = "Beim Start & täglich (empfohlen)",
         ["upd.policy.daily"] = "Täglich",

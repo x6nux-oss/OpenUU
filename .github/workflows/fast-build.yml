@@ -1,0 +1,159 @@
+name: Fast Desktop Build
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
+      tag:
+        type: string
+        default: ''
+      artifact_prefix:
+        type: string
+        default: ''
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: 'true'
+
+jobs:
+  prepare:
+    if: inputs.ref != ''
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      build_version: ${{ steps.version.outputs.build_version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare tag version and bilingual notes
+        id: version
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_SHA: ${{ inputs.ref }}
+        run: python3 scripts/release.py prepare --tag "$RELEASE_TAG" --sha "$RELEASE_SHA" --output build/release-metadata
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ inputs.artifact_prefix }}metadata
+          path: build/release-metadata
+          overwrite: true
+
+  build:
+    needs: prepare
+    if: always() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped')
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS ARM64
+            runner: macos-15
+            artifact: OpenUU-macOS-arm64
+          - name: Windows x64
+            runner: windows-2025
+            artifact: OpenUU-Windows-x64
+
+    steps:
+      - name: Preserve Git line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Apply release version
+        if: needs.prepare.result == 'success'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./scripts/bump-version.sh "$RELEASE_VERSION"
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-registry-${{ matrix.runner }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ matrix.runner }}-
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+
+      - name: Set up .NET 8
+        if: runner.os == 'Windows'
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+
+      - name: Set up NASM
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b
+
+      - name: Build macOS app
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+          OPENUU_BUILD_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          cargo fetch --locked --target aarch64-apple-darwin
+          ./scripts/build-macos.sh
+          if [ -n "$OPENUU_BUILD_TAG" ]; then
+            mkdir -p build/dmg-stage
+            ditto build/OpenUU.app build/dmg-stage/OpenUU.app
+            ln -s /Applications build/dmg-stage/Applications
+            hdiutil create -volname "OpenUU $OPENUU_BUILD_TAG" -srcfolder build/dmg-stage -ov -format UDZO "build/OpenUU-$OPENUU_BUILD_TAG-macOS-arm64.dmg"
+          else
+            ditto -c -k --keepParent build/OpenUU.app build/OpenUU-macOS-arm64.zip
+          fi
+
+      - name: Build Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          OPENUU_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          OPENUU_BUILD_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          ./scripts/build-windows.ps1
+          if ($env:OPENUU_BUILD_TAG) {
+            Move-Item build/OpenUU-Windows-x64.zip "build/OpenUU-$env:OPENUU_BUILD_TAG-Windows-x64.zip"
+            if (Test-Path build/OpenUU-Windows-x64-Setup.exe) {
+              Move-Item build/OpenUU-Windows-x64-Setup.exe "build/OpenUU-$env:OPENUU_BUILD_TAG-Windows-x64-Setup.exe"
+            }
+          }
+
+      - name: Upload portable build
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ inputs.artifact_prefix }}${{ matrix.artifact }}
+          path: |
+            build/${{ matrix.artifact }}.zip
+            build/OpenUU-${{ needs.prepare.outputs.tag }}-*.zip
+            build/OpenUU-${{ needs.prepare.outputs.tag }}-*.dmg
+            build/OpenUU-${{ needs.prepare.outputs.tag }}-*.exe
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7

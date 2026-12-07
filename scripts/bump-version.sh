@@ -67,6 +67,9 @@ def replace_in(rel_path: str, replacements: list[tuple[str, str]]) -> None:
 replace_in("Cargo.toml", [
     (r'(^\[workspace\.package\][\s\S]*?^version\s*=\s*")[0-9]+\.[0-9]+\.[0-9]+(")', rf'\g<1>{ver}\2'),
 ])
+replace_in("Cargo.lock", [
+    (r'(^name = "openuu-(?:core|cli|coord)"\nversion = ")[0-9]+\.[0-9]+\.[0-9]+(")', rf'\g<1>{ver}\2'),
+])
 
 # 2. macOS script & AppUpdater fallback
 replace_in("scripts/build-macos.sh", [

@@ -4,6 +4,18 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 本文件记录 OpenUU 各版本的核心更新内容，并与 GitHub Releases 发布说明保持同步。自 `v0.7.15` 起，所有发布说明均同步提供**英文**与**简体中文**版本。
 
+## [Unreleased]
+
+### English
+
+- Automate macOS ARM64 and Windows x64 releases from Stable and Beta tags and from branch pushes for Dev. Use `vX.Y.Z-pre.N` for new Beta tags and keep the 10 highest Beta versions by SemVer, including legacy `-exp.N` releases, and the latest five Dev releases.
+- Check `x6nux-oss/OpenUU` GitHub Releases for Stable, Beta, and Dev updates.
+
+### 简体中文
+
+- 自动构建并发布 macOS ARM64 和 Windows x64。稳定版与 Beta 由标签触发，Dev 由分支提交推送触发。新 Beta 使用 `vX.Y.Z-pre.N` 标签，按语义版本号保留最高的 10 个 Beta（含旧 `-exp.N` 版本），并保留最近五个 Dev。
+- 稳定版、Beta 和 Dev 更新统一查询 `x6nux-oss/OpenUU` 的 GitHub Releases。
+
 ## [v0.8.3] - 2026-12-07
 
 ### English

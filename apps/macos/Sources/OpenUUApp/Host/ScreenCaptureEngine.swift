@@ -44,6 +44,7 @@ struct ClientStreamQualityConfig: Sendable, Equatable {
 
 /// Captures a single macOS window via ScreenCaptureKit and hardware-encodes frames via VideoToolbox (H.264 / HEVC Annex-B).
 final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
+    static let videoTraceEnabled = ProcessInfo.processInfo.environment["OPENUU_TRACE_VIDEO"] == "1"
     private struct SendableSampleBuffer: @unchecked Sendable {
         let value: CMSampleBuffer
     }
@@ -68,6 +69,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     private var hasDetectedAlphaTrim: Bool = false
     private var captureScaleFactor: CGFloat = 2.0
     var dynamicResolutionEnabled: Bool = true
+    var hiDPIDownsamplingEnabled = false
     var networkTier: StreamNetworkTier = .lan
     var linkRTTMs: UInt32 = 0
     var clientQuality: ClientStreamQualityConfig = .default
@@ -164,15 +166,15 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
                 targetMaxPx = min(targetMaxPx, CGFloat(max(640, clientQuality.maxLongEdge)))
             }
 
-            let maxNativeEdge = max(1.0, max(nativeW, nativeH))
-            if maxNativeEdge > targetMaxPx {
-                let scale = targetMaxPx / maxNativeEdge
-                rawW = max(2, Int((nativeW * scale).rounded()) & ~1)
-                rawH = max(2, Int((nativeH * scale).rounded()) & ~1)
-            } else {
-                rawW = max(2, Int(nativeW.rounded()) & ~1)
-                rawH = max(2, Int(nativeH.rounded()) & ~1)
+            var outputScale = min(1, targetMaxPx / max(nativeW, nativeH))
+            if hiDPIDownsamplingEnabled {
+                let isLandscape = nativeW >= nativeH
+                let maxWidth: CGFloat = isLandscape ? 1920 : 1080
+                let maxHeight: CGFloat = isLandscape ? 1080 : 1920
+                outputScale = min(outputScale, maxWidth / nativeW, maxHeight / nativeH)
             }
+            rawW = max(2, Int((nativeW * outputScale).rounded()) & ~1)
+            rawH = max(2, Int((nativeH * outputScale).rounded()) & ~1)
         }
         return Self.ensureMinimumEncodeDimensions(width: rawW, height: rawH, isPopover: isFloatingPopover)
     }
@@ -665,7 +667,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         presentationTimeStamp: CMTime,
         frameProperties: CFDictionary?
     ) -> OSStatus {
-        VTCompressionSessionEncodeFrame(
+        let startedAt = Self.videoTraceEnabled ? DispatchTime.now().uptimeNanoseconds : 0
+        let reportedWidth = encodedWidth
+        let reportedHeight = encodedHeight
+        return VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: imageBuffer,
             presentationTimeStamp: presentationTimeStamp,
@@ -674,7 +679,12 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             infoFlagsOut: nil
         ) { [weak self] status, _, sampleBuffer in
             guard status == noErr, let sampleBuffer, let self else { return }
-            self.handleEncodedSampleBuffer(sampleBuffer)
+            if startedAt != 0 {
+                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
+                let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+                OpenUULogger.shared.debug("VIDEO_TRACE", "encode win=\(self.targetWindowID) pts_s=\(pts) elapsed_ms=\(elapsed)")
+            }
+            self.handleEncodedSampleBuffer(sampleBuffer, reportedWidth: reportedWidth, reportedHeight: reportedHeight)
         }
     }
 
@@ -828,6 +838,12 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
+        if Self.videoTraceEnabled {
+            let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]]
+            let status = attachments?.first?[.status] as? Int ?? -1
+            let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+            OpenUULogger.shared.debug("VIDEO_TRACE", "capture win=\(targetWindowID) pts_s=\(pts) status=\(status)")
+        }
         encodeCapturedSampleBuffer(sampleBuffer, ignoreIdleStatus: false)
     }
 
@@ -886,6 +902,16 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.lastEncodedPTS = pts
         let wasFirstFrame = (self.encodedFrameCount == 0)
         self.encodedFrameCount += 1
+        if wasFirstFrame && Self.videoTraceEnabled {
+            let frameScale = attachments?.first?[.scaleFactor] as? NSNumber
+            let contentScale = attachments?.first?[.contentScale] as? NSNumber
+            let bufferSize = "\(CVPixelBufferGetWidth(bufferToEncode))x\(CVPixelBufferGetHeight(bufferToEncode))"
+            OpenUULogger.shared.debug(
+                "VIDEO_TRACE",
+                "source win=\(targetWindowID) filter_scale=\(captureScaleFactor) frame_scale=\(frameScale?.stringValue ?? "unknown") " +
+                "content_scale=\(contentScale?.stringValue ?? "unknown") buffer=\(bufferSize) hidpi=\(hiDPIDownsamplingEnabled)"
+            )
+        }
 
         guard var activeSession = compressionSession else { return }
         let wasForcedKeyframe = forceNextKeyframe
@@ -1141,7 +1167,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         }
     }
 
-    private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+    private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, reportedWidth: UInt16, reportedHeight: UInt16) {
         guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
 
         var isKeyframe = false
@@ -1155,6 +1181,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
         let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer)
         let isHEVC = formatDesc.map { CMFormatDescriptionGetMediaSubType($0) == kCMVideoCodecType_HEVC } ?? false
+        if isKeyframe, Self.videoTraceEnabled, let formatDesc {
+            let dimensions = CMVideoFormatDescriptionGetDimensions(formatDesc)
+            OpenUULogger.shared.debug("VIDEO_TRACE", "keyframe win=\(targetWindowID) encoded=\(dimensions.width)x\(dimensions.height) codec=\(isHEVC ? "hevc" : "h264")")
+        }
 
         // Prepend VPS/SPS/PPS (HEVC) or SPS/PPS (H.264) on keyframes so any freshly connected client can decode immediately.
         if isKeyframe, let formatDesc {
@@ -1240,6 +1270,6 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         let ptsUS = pts.isValid && pts.timescale > 0 ? UInt64(max(0, pts.seconds * 1_000_000)) : 0
         let flags: UInt8 = isKeyframe ? 0x01 : 0x00
         let wireCodec: UInt8 = isHEVC ? 2 : 1
-        onEncodedFrame?(wireCodec, flags, targetWindowID, ptsUS, encodedWidth, encodedHeight, annexB)
+        onEncodedFrame?(wireCodec, flags, targetWindowID, ptsUS, reportedWidth, reportedHeight, annexB)
     }
 }

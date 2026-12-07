@@ -274,6 +274,7 @@ let l10nStrings_ko: [String: String] = [
     "upd.status.failed": "업데이트 확인 실패: %@",
     "upd.err.unreachable": "업데이트 서버에 연결할 수 없습니다",
     "upd.err.bad_status": "서버에서 오류 상태를 반환했습니다",
+    "upd.err.no_asset": "이 릴리스에는 macOS 패키지가 없습니다",
     "upd.err.sha_mismatch": "설치 파일 SHA-256 체크섬이 일치하지 않아 업데이트가 중단되었습니다",
     "upd.err.dmg_mount": "DMG 마운트 실패: %@",
     "upd.err.app_missing": "디스크 이미지에서 OpenUU.app을 찾을 수 없습니다",

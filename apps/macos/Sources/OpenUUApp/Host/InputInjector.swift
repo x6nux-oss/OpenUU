@@ -721,6 +721,18 @@ final class InputInjector: @unchecked Sendable {
         return nil
     }
 
+    private func waitForClickTarget(at point: CGPoint, windowID: CGWindowID, timeout: TimeInterval) {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if NSRunningApplication(processIdentifier: targetPID)?.isActive == true,
+               let top = topmostWindowAtPoint(point), top.pid == targetPID,
+               top.windowID == windowID || top.layer > 0 {
+                return
+            }
+            usleep(5_000)
+        }
+    }
+
     /// Brings the target app and specific captured window (`windowID`) to the front using Accessibility API.
     /// Returns `true` if WindowServer focus / Z-order was changed (so caller can wait briefly before clicking).
     @discardableResult
@@ -1044,8 +1056,7 @@ final class InputInjector: @unchecked Sendable {
             )
             onDebugLog?(L10n.f("log.input_injected_click", clickPoint.x, clickPoint.y, windowID))
             if changedZOrder {
-                // Give WindowServer 55ms to commit frontmost activation / window raise before hit-testing the click.
-                usleep(55_000)
+                waitForClickTarget(at: clickPoint, windowID: windowID, timeout: 0.055)
             }
             if let topAfter = topmostWindowAtPoint(clickPoint), topAfter.pid != targetPID {
                 AXWindowLookup.activateProcess(targetPID, windowID: windowID)
@@ -1053,7 +1064,7 @@ final class InputInjector: @unchecked Sendable {
                    let matched = AXWindowLookup.find(pid: targetPID, windowID: windowID, frame: prepared.rawFrame) {
                     AXWindowLookup.raise(matched)
                 }
-                usleep(35_000)
+                waitForClickTarget(at: clickPoint, windowID: windowID, timeout: 0.035)
                 if let stillTop = topmostWindowAtPoint(clickPoint), stillTop.pid != targetPID {
                     OpenUULogger.shared.warn(
                         "INPUT",

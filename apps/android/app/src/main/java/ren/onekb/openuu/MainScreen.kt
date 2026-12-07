@@ -2583,12 +2583,12 @@ private fun BetaVersionTag(compact: Boolean = false) {
         border = BorderStroke(0.75.dp, Color(0x78FF9F0A))
     ) {
         Text(
-            text = "BETA",
+            text = if (AppUpdater.isDev) "DEV" else "BETA",
             fontFamily = FontFamily.Monospace,
             fontSize = if (compact) 8.5.sp else 9.5.sp,
             fontWeight = FontWeight.ExtraBold,
             letterSpacing = 0.5.sp,
-            color = Color(0xFFFF9F0A),
+            color = if (AppUpdater.isDev) Color(0xFFC084FC) else Color(0xFFFF9F0A),
             modifier = Modifier.padding(
                 horizontal = if (compact) 5.dp else 6.dp,
                 vertical = if (compact) 1.dp else 2.dp

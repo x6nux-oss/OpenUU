@@ -8,6 +8,8 @@ import SwiftUI
 struct SecurityAndQualityView: View {
     @ObservedObject var state: AppState
     @ObservedObject private var lang = AppLanguageManager.shared
+    @State private var virtualResolutionInput = ""
+    @State private var showInvalidVirtualResolution = false
 
     var body: some View {
         ScrollView {
@@ -101,8 +103,40 @@ struct SecurityAndQualityView: View {
                             }
                         }
 
+                        if state.captureScheme == .virtualDisplay {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(L10n.t("settings.virtual_resolution"))
+                                        .frame(width: 128, alignment: .leading)
+                                    TextField(VirtualDisplayResolution.standard.label, text: $virtualResolutionInput)
+                                        .accessibilityLabel(L10n.t("settings.virtual_resolution"))
+                                        .frame(width: 120)
+                                        .onSubmit(saveVirtualResolution)
+                                    Button(L10n.t("settings.virtual_resolution_save"), action: saveVirtualResolution)
+                                    Button(L10n.t("settings.virtual_resolution_reset")) {
+                                        virtualResolutionInput = VirtualDisplayResolution.standard.label
+                                        saveVirtualResolution()
+                                    }
+                                }
+                                Text(L10n.t(showInvalidVirtualResolution ? "settings.virtual_resolution_invalid" : "settings.virtual_resolution_hint"))
+                                    .font(.caption)
+                                    .foregroundStyle(showInvalidVirtualResolution ? Color.red : Color.secondary)
+                            }
+                            .onAppear {
+                                virtualResolutionInput = state.virtualDisplayResolution.label
+                                showInvalidVirtualResolution = false
+                            }
+                        }
+
                         Toggle(L10n.t("settings.dyn_res"), isOn: $state.dynamicResolutionBoost)
                             .toggleStyle(.checkbox)
+                        Toggle(L10n.t("settings.hidpi_downsampling"), isOn: $state.hiDPIDownsamplingEnabled)
+                            .toggleStyle(.checkbox)
+                        if state.hiDPIDownsamplingEnabled {
+                            Text(L10n.t("settings.hidpi_downsampling_hint"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Toggle(L10n.t("settings.debug_hud"), isOn: $state.showDebugHUD)
                             .toggleStyle(.checkbox)
                     }
@@ -208,7 +242,7 @@ struct SecurityAndQualityView: View {
                             Text(L10n.f("settings.current_version", AppVersion.display))
                                 .font(.system(size: 12.5, weight: .semibold))
                             if AppVersion.isBeta {
-                                BetaVersionTag()
+                                BuildKindTag()
                             }
                             Text("·  \(state.updater.statusSummary)")
                                 .font(.system(size: 12))
@@ -261,6 +295,16 @@ struct SecurityAndQualityView: View {
             }
             .padding(22)
         }
+    }
+
+    private func saveVirtualResolution() {
+        guard let resolution = VirtualDisplayResolution(virtualResolutionInput) else {
+            showInvalidVirtualResolution = true
+            return
+        }
+        state.virtualDisplayResolution = resolution
+        virtualResolutionInput = resolution.label
+        showInvalidVirtualResolution = false
     }
 
     private func permissionRow(ok: Bool, title: String, onGrant: @escaping () -> Void) -> some View {

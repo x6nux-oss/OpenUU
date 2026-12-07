@@ -274,6 +274,7 @@ let l10nStrings_ja: [String: String] = [
     "upd.status.failed": "確認に失敗しました：%@",
     "upd.err.unreachable": "アップデートサーバーに接続できません",
     "upd.err.bad_status": "サーバーから異常なステータスが返されました",
+    "upd.err.no_asset": "このリリースには macOS 用パッケージがありません",
     "upd.err.sha_mismatch": "インストーラーの SHA-256 チェックサムが一致しないため更新を中止しました",
     "upd.err.dmg_mount": "DMG のマウントに失敗しました: %@",
     "upd.err.app_missing": "ディスクイメージ内に OpenUU.app が見つかりません",

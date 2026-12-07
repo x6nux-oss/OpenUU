@@ -12,24 +12,43 @@ enum AppVersion {
     static var current: String {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return v.trimmingCharacters(in: .whitespacesAndNewlines)
+            return coreVersion(of: v)
         }
         return fallback
     }
 
+    static var coreVersion: String {
+        current
+    }
+
+    static var buildTag: String {
+        if let raw = Bundle.main.infoDictionary?["OpenUUBuildTag"] as? String,
+           !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return normalizeBuildTag(raw)
+        }
+        return normalizeBuildTag(prereleaseTag)
+    }
+
+    static var isDev: Bool { buildTag.lowercased().hasPrefix("dev-") }
+
     static var isBeta: Bool {
-        !prereleaseTag.isEmpty || current.contains("-")
+        !buildTag.isEmpty
     }
 
     static var fullSemVer: String {
-        if current.contains("-") || prereleaseTag.isEmpty {
-            return current
+        if buildTag.isEmpty || isDev {
+            return coreVersion
         }
-        return "\(current)-\(prereleaseTag)"
+        return "\(coreVersion)-\(buildTag)"
     }
 
     static var display: String {
-        fullSemVer.hasPrefix("v") ? fullSemVer : "v\(fullSemVer)"
+        if isDev { return "v\(buildTag)" }
+        return fullSemVer.hasPrefix("v") ? fullSemVer : "v\(fullSemVer)"
+    }
+
+    static var packageKindLabel: String {
+        isDev ? "DEV" : (isBeta ? "BETA" : "")
     }
 
     static func parseSemVer(_ raw: String) -> (Int, Int, Int)? {
@@ -87,11 +106,64 @@ enum AppVersion {
     static func isNewer(current: String, latest: String) -> Bool {
         (compareSemVer(latest, current) ?? 0) > 0
     }
+
+    static func isNewer(
+        currentVersion: String,
+        currentBuildTag: String,
+        latestTag: String,
+        channel: UpdateChannel
+    ) -> Bool {
+        if channel == .dev {
+            guard isDevTag(latestTag) else { return false }
+            if isDevTag(currentBuildTag) {
+                return latestTag.lowercased() > currentBuildTag.lowercased()
+            }
+            return true
+        }
+
+        guard let comparison = compareSemVer(latestTag, currentVersion) else { return false }
+        if currentBuildTag.lowercased().hasPrefix("dev-") {
+            return comparison >= 0
+        }
+        return comparison > 0
+    }
+
+    static func isDevTag(_ raw: String) -> Bool {
+        let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard tag.count == 18, tag.hasPrefix("dev-") else { return false }
+        return tag.dropFirst(4).allSatisfy(\.isNumber)
+    }
+
+    private static func coreVersion(of raw: String) -> String {
+        guard let core = parseSemVer(raw) else { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return "\(core.0).\(core.1).\(core.2)"
+    }
+
+    static func normalizeBuildTag(_ raw: String) -> String {
+        var tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while tag.hasPrefix("v") || tag.hasPrefix("V") {
+            tag.removeFirst()
+        }
+        if let plus = tag.firstIndex(of: "+") {
+            tag = String(tag[tag.index(after: plus)...])
+        }
+        if let parsed = parseSemVerFull(tag), parsed.1.isEmpty {
+            return ""
+        }
+        if !tag.lowercased().hasPrefix("dev-"), let dash = tag.firstIndex(of: "-") {
+            let core = String(tag[..<dash])
+            if parseSemVer(core) != nil {
+                tag = String(tag[tag.index(after: dash)...])
+            }
+        }
+        return tag
+    }
 }
 
 enum UpdateChannel: String, CaseIterable, Identifiable {
     case stable = "stable"
     case beta = "beta"
+    case dev = "dev"
 
     var id: String { rawValue }
 
@@ -99,6 +171,7 @@ enum UpdateChannel: String, CaseIterable, Identifiable {
         switch self {
         case .stable: return L10n.t("upd.channel.stable")
         case .beta: return L10n.t("upd.channel.beta")
+        case .dev: return L10n.t("upd.channel.dev")
         }
     }
 }
@@ -180,9 +253,9 @@ private struct GithubAssetDTO: Decodable {
 
 @MainActor
 final class AppUpdater: NSObject, ObservableObject {
-    static let githubLatestAPI = "https://api.github.com/repos/onekb/OpenUU/releases/latest"
-    static let githubReleasesListAPI = "https://api.github.com/repos/onekb/OpenUU/releases?per_page=15"
-    static let githubReleasesPage = "https://github.com/onekb/OpenUU/releases/latest"
+    static let githubLatestAPI = "https://api.github.com/repos/x6nux-oss/OpenUU/releases/latest"
+    static let githubReleasesListAPI = "https://api.github.com/repos/x6nux-oss/OpenUU/releases?per_page=30"
+    static let githubReleasesPage = "https://github.com/x6nux-oss/OpenUU/releases"
 
     private enum PrefKey {
         static let checkPolicy = "openuu.updater.policy"
@@ -220,7 +293,6 @@ final class AppUpdater: NSObject, ObservableObject {
 
     private var lastCheckErrorMessage: String?
 
-    var coordURLProvider: (() -> String)?
     var onLog: ((String) -> Void)?
     var onPrepareForRelaunch: (() -> Void)?
 
@@ -333,24 +405,9 @@ final class AppUpdater: NSObject, ObservableObject {
         defer { isChecking = false }
 
         let activeChannel = channel
-        let coordBase = (coordURLProvider?() ?? "https://openuu.1kb.ren")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-
-        var candidateEndpoints: [(url: String, isList: Bool)] = []
-        if !coordBase.isEmpty {
-            let suffix = activeChannel == .beta ? "?channel=beta" : ""
-            candidateEndpoints.append(("\(coordBase)/v1/latest-release\(suffix)", false))
-        }
-        if activeChannel == .beta {
-            candidateEndpoints.append((Self.githubReleasesListAPI, true))
-        } else {
-            candidateEndpoints.append((Self.githubLatestAPI, false))
-        }
-
+        let endpointURL = activeChannel == .stable ? Self.githubLatestAPI : Self.githubReleasesListAPI
         var lastError = L10n.t("upd.err.unreachable")
-        for endpoint in candidateEndpoints {
-            guard let url = URL(string: endpoint.url) else { continue }
+        if let url = URL(string: endpointURL) {
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.5)
             req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             req.setValue("OpenUU-macOS/\(AppVersion.current)", forHTTPHeaderField: "User-Agent")
@@ -359,28 +416,36 @@ final class AppUpdater: NSObject, ObservableObject {
                 let (data, resp) = try await URLSession.shared.data(for: req)
                 guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                     lastError = L10n.t("upd.err.bad_status")
-                    continue
+                    throw URLError(.badServerResponse)
                 }
                 let dto: GithubReleaseDTO?
-                if endpoint.isList {
-                    let list = try JSONDecoder().decode([GithubReleaseDTO].self, from: data)
-                    dto = Self.selectBestRelease(from: list, channel: activeChannel)
-                } else {
+                if activeChannel == .stable {
                     let single = try JSONDecoder().decode(GithubReleaseDTO.self, from: data)
-                    dto = (single.draft == true) ? nil : single
+                    dto = (single.draft != true) ? single : nil
+                } else {
+                    let list = try JSONDecoder().decode([GithubReleaseDTO].self, from: data)
+                    let withAssets = list.filter { Self.pickMacOSAsset($0.assets ?? []) != nil }
+                    dto = Self.selectBestRelease(from: withAssets, channel: activeChannel)
                 }
                 guard let dto,
                       let rawTag = dto.tag_name?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !rawTag.isEmpty else {
-                    continue
+                    throw URLError(.cannotParseResponse)
                 }
 
                 let curVer = AppVersion.fullSemVer
                 let latestClean = rawTag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-                let newer = AppVersion.isNewer(current: curVer, latest: rawTag)
-                let isPre = (dto.prerelease == true) || rawTag.contains("-")
-                let asset = Self.pickMacOSAsset(dto.assets ?? [])
-                let sha = (asset?.digest ?? "")
+                let newer = AppVersion.isNewer(
+                    currentVersion: curVer,
+                    currentBuildTag: AppVersion.buildTag,
+                    latestTag: rawTag,
+                    channel: activeChannel
+                )
+                let isPre = rawTag.contains("-") && !rawTag.lowercased().hasPrefix("dev-")
+                guard let asset = Self.pickMacOSAsset(dto.assets ?? []) else {
+                    throw URLError(.fileDoesNotExist, userInfo: [NSLocalizedDescriptionKey: L10n.t("upd.err.no_asset")])
+                }
+                let sha = (asset.digest ?? "")
                     .replacingOccurrences(of: "sha256:", with: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .lowercased()
@@ -390,14 +455,16 @@ final class AppUpdater: NSObject, ObservableObject {
                     isPrerelease: isPre,
                     currentVersion: curVer,
                     latestVersion: latestClean,
-                    tagName: rawTag.hasPrefix("v") ? rawTag : "v\(rawTag)",
+                    tagName: rawTag.lowercased().hasPrefix("dev-")
+                        ? rawTag
+                        : (rawTag.hasPrefix("v") ? rawTag : "v\(rawTag)"),
                     title: (dto.name?.isEmpty == false ? dto.name! : "OpenUU \(rawTag)"),
                     releaseNotes: (dto.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                     publishedAt: dto.published_at ?? "",
                     htmlURL: (dto.html_url?.isEmpty == false ? dto.html_url! : Self.githubReleasesPage),
-                    assetName: asset?.name ?? "",
-                    downloadURL: asset?.browser_download_url ?? "",
-                    assetSizeBytes: asset?.size ?? 0,
+                    assetName: asset.name ?? "",
+                    downloadURL: asset.browser_download_url ?? "",
+                    assetSizeBytes: asset.size ?? 0,
                     assetSha256: sha
                 )
 
@@ -435,6 +502,14 @@ final class AppUpdater: NSObject, ObservableObject {
         for item in list {
             if item.draft == true { continue }
             guard let tag = item.tag_name?.trimmingCharacters(in: .whitespacesAndNewlines), !tag.isEmpty else { continue }
+            if channel == .dev {
+                guard item.prerelease == true, AppVersion.isDevTag(tag) else { continue }
+                if best == nil || tag.lowercased() > (best?.tag_name ?? "").lowercased() {
+                    best = item
+                }
+                continue
+            }
+            if AppVersion.isDevTag(tag) { continue }
             if channel == .stable && item.prerelease == true { continue }
             if let cur = best, let curTag = cur.tag_name {
                 if (AppVersion.compareSemVer(tag, curTag) ?? 0) > 0 {
@@ -754,25 +829,27 @@ extension AppUpdater: URLSessionDownloadDelegate {
 // Software Update & Release Notes Sheet (macOS)
 // ============================================================================
 
-struct BetaVersionTag: View {
+struct BuildKindTag: View {
     var compact: Bool = false
 
     var body: some View {
-        Text("BETA")
+        let kind = AppVersion.packageKindLabel
+        let tint: Color = AppVersion.isDev ? .purple : .orange
+        let base = Text(kind)
             .font(.system(size: compact ? 8.5 : 9.5, weight: .heavy, design: .monospaced))
             .tracking(0.5)
-            .foregroundStyle(.orange)
+        base
+            .foregroundStyle(tint)
             .padding(.horizontal, compact ? 5 : 6)
             .padding(.vertical, compact ? 1.5 : 2)
-            .background(Color.orange.opacity(0.16), in: Capsule())
+            .background(tint.opacity(0.16), in: Capsule())
             .overlay(
                 Capsule()
-                    .stroke(Color.orange.opacity(0.45), lineWidth: 0.75)
+                    .stroke(tint.opacity(0.45), lineWidth: 0.75)
             )
             .fixedSize()
     }
 }
-
 struct SoftwareUpdateSheet: View {
     @ObservedObject var updater: AppUpdater
     @ObservedObject private var lang = AppLanguageManager.shared
@@ -810,7 +887,7 @@ struct SoftwareUpdateSheet: View {
                                 .background(Color.secondary.opacity(0.14))
                                 .clipShape(Capsule())
                             if AppVersion.isBeta {
-                                BetaVersionTag(compact: true)
+                                BuildKindTag(compact: true)
                             }
                         }
                     }

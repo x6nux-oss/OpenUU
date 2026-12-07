@@ -274,6 +274,7 @@ let l10nStrings_ru: [String: String] = [
     "upd.status.failed": "Ошибка проверки: %@",
     "upd.err.unreachable": "Не удалось связаться с сервером обновлений",
     "upd.err.bad_status": "Сервер вернул ошибку",
+    "upd.err.no_asset": "В этом выпуске нет пакета для macOS",
     "upd.err.sha_mismatch": "Контрольная сумма SHA-256 не совпала; обновление отменено",
     "upd.err.dmg_mount": "Не удалось подключить DMG: %@",
     "upd.err.app_missing": "OpenUU.app не найден в образе диска",

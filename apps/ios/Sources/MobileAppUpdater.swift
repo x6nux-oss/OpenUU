@@ -18,18 +18,47 @@ enum MobileAppVersion {
     }
 
     static var isBeta: Bool {
-        !prereleaseTag.isEmpty || current.contains("-")
+        !buildTag.isEmpty || current.contains("-")
+    }
+
+    static var isDev: Bool {
+        buildTag.lowercased().hasPrefix("dev-")
+    }
+
+    static var coreVersion: String {
+        guard let core = parseSemVer(current) else { return current }
+        return "\(core.0).\(core.1).\(core.2)"
+    }
+
+    static var buildTag: String {
+        let raw = (Bundle.main.infoDictionary?["OpenUUBuildTag"] as? String ?? prereleaseTag)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var tag = raw
+        while tag.hasPrefix("v") || tag.hasPrefix("V") {
+            tag.removeFirst()
+        }
+        if let plus = tag.firstIndex(of: "+") {
+            tag = String(tag[tag.index(after: plus)...])
+        }
+        if !tag.lowercased().hasPrefix("dev-"), let dash = tag.firstIndex(of: "-") {
+            let core = String(tag[..<dash])
+            if parseSemVer(core) != nil {
+                tag = String(tag[tag.index(after: dash)...])
+            }
+        }
+        return tag.lowercased() == coreVersion ? "" : tag
     }
 
     static var fullSemVer: String {
-        if current.contains("-") || prereleaseTag.isEmpty {
-            return current
+        if buildTag.isEmpty || isDev {
+            return coreVersion
         }
-        return "\(current)-\(prereleaseTag)"
+        return "\(coreVersion)-\(buildTag)"
     }
 
     static var display: String {
-        fullSemVer.hasPrefix("v") ? fullSemVer : "v\(fullSemVer)"
+        if isDev { return "v\(buildTag)" }
+        return fullSemVer.hasPrefix("v") ? fullSemVer : "v\(fullSemVer)"
     }
 
     static func parseSemVer(_ raw: String) -> (Int, Int, Int)? {
@@ -91,6 +120,7 @@ enum MobileAppVersion {
 enum MobileUpdateChannel: String, CaseIterable, Identifiable {
     case stable = "stable"
     case beta = "beta"
+    case dev = "dev"
 
     var id: String { rawValue }
 
@@ -98,6 +128,7 @@ enum MobileUpdateChannel: String, CaseIterable, Identifiable {
         switch self {
         case .stable: return L10n.t("upd.channel.stable")
         case .beta: return L10n.t("upd.channel.beta")
+        case .dev: return L10n.t("upd.channel.dev")
         }
     }
 }
@@ -162,9 +193,9 @@ private struct GithubAssetResp: Decodable {
 
 @MainActor
 final class MobileAppUpdater: ObservableObject {
-    static let githubLatestAPI = "https://api.github.com/repos/onekb/OpenUU/releases/latest"
-    static let githubReleasesListAPI = "https://api.github.com/repos/onekb/OpenUU/releases?per_page=15"
-    static let githubReleasesPage = "https://github.com/onekb/OpenUU/releases/latest"
+    static let githubLatestAPI = "https://api.github.com/repos/x6nux-oss/OpenUU/releases/latest"
+    static let githubReleasesListAPI = "https://api.github.com/repos/x6nux-oss/OpenUU/releases?per_page=30"
+    static let githubReleasesPage = "https://github.com/x6nux-oss/OpenUU/releases"
 
     private enum PrefKey {
         static let policy = "openuu.ios.updater.policy"
@@ -201,7 +232,6 @@ final class MobileAppUpdater: ObservableObject {
 
     private var lastCheckErrorMessage: String?
 
-    var coordURLProvider: (() -> String)?
     var onLog: ((String) -> Void)?
     private var dailyTask: Task<Void, Never>?
     private var langObserver: Any?
@@ -309,20 +339,9 @@ final class MobileAppUpdater: ObservableObject {
         defer { isChecking = false }
 
         let activeChannel = channel
-        let coordBase = (coordURLProvider?() ?? OpenUUConstants.defaultCoordURL)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-
-        var endpoints: [(url: String, isList: Bool)] = []
-        if !coordBase.isEmpty {
-            let suffix = activeChannel == .beta ? "?channel=beta" : ""
-            endpoints.append(("\(coordBase)/v1/latest-release\(suffix)", false))
-        }
-        if activeChannel == .beta {
-            endpoints.append((Self.githubReleasesListAPI, true))
-        } else {
-            endpoints.append((Self.githubLatestAPI, false))
-        }
+        let endpoints: [(url: String, isList: Bool)] = activeChannel == .stable
+            ? [(Self.githubLatestAPI, false)]
+            : [(Self.githubReleasesListAPI, true)]
 
         var lastError = L10n.t("upd.err.unreachable")
         for ep in endpoints {
@@ -353,25 +372,34 @@ final class MobileAppUpdater: ObservableObject {
 
                 let curVer = MobileAppVersion.fullSemVer
                 let latestClean = rawTag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-                let newer = MobileAppVersion.isNewer(current: curVer, latest: rawTag)
+                let buildTag = MobileAppVersion.buildTag
+                let newer = Self.isNewerForChannel(
+                    currentVersion: curVer,
+                    currentBuildTag: buildTag,
+                    latestTag: rawTag,
+                    channel: activeChannel
+                )
                 let isPre = (dto.prerelease == true) || rawTag.contains("-")
                 let asset = (dto.assets ?? []).first {
-                    ($0.name ?? "").lowercased().hasSuffix(".ipa") && ($0.browser_download_url?.isEmpty == false)
+                    let name = ($0.name ?? "").lowercased()
+                    return name.hasSuffix(".ipa") && name.contains(rawTag.lowercased()) &&
+                        ($0.browser_download_url?.isEmpty == false)
                 }
+                guard let asset else { continue }
 
                 let info = MobileReleaseInfo(
                     hasUpdate: newer,
                     isPrerelease: isPre,
                     currentVersion: curVer,
                     latestVersion: latestClean,
-                    tagName: rawTag.hasPrefix("v") ? rawTag : "v\(rawTag)",
+                    tagName: rawTag,
                     title: (dto.name?.isEmpty == false ? dto.name! : "OpenUU \(rawTag)"),
                     releaseNotes: (dto.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                     publishedAt: dto.published_at ?? "",
                     htmlURL: (dto.html_url?.isEmpty == false ? dto.html_url! : Self.githubReleasesPage),
-                    assetName: asset?.name ?? "",
-                    downloadURL: asset?.browser_download_url ?? "",
-                    assetSizeBytes: asset?.size ?? 0
+                    assetName: asset.name ?? "",
+                    downloadURL: asset.browser_download_url ?? "",
+                    assetSizeBytes: asset.size ?? 0
                 )
 
                 UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: PrefKey.lastCheckEpoch)
@@ -408,6 +436,15 @@ final class MobileAppUpdater: ObservableObject {
             if item.draft == true { continue }
             guard let tag = item.tag_name?.trimmingCharacters(in: .whitespacesAndNewlines), !tag.isEmpty else { continue }
             if channel == .stable && item.prerelease == true { continue }
+            if channel == .beta && Self.isDevTag(tag) { continue }
+            if !Self.hasTaggedIPAAsset(item.assets, tag: tag) { continue }
+            if channel == .dev && (item.prerelease != true || !Self.isDevTag(tag)) { continue }
+            if channel == .dev {
+                if best == nil || tag.lowercased() > (best?.tag_name ?? "").lowercased() {
+                    best = item
+                }
+                continue
+            }
             if let cur = best, let curTag = cur.tag_name {
                 if (MobileAppVersion.compareSemVer(tag, curTag) ?? 0) > 0 {
                     best = item
@@ -417,6 +454,34 @@ final class MobileAppUpdater: ObservableObject {
             }
         }
         return best
+    }
+
+    private static func isDevTag(_ tag: String) -> Bool {
+        tag.range(of: #"^dev-\d{14}$"#, options: .regularExpression) != nil
+    }
+
+    private static func isNewerForChannel(
+        currentVersion: String,
+        currentBuildTag: String,
+        latestTag: String,
+        channel: MobileUpdateChannel
+    ) -> Bool {
+        if channel == .dev {
+            guard isDevTag(latestTag) else { return false }
+            return currentBuildTag.lowercased().hasPrefix("dev-")
+                ? latestTag.lowercased() > currentBuildTag.lowercased()
+                : true
+        }
+        guard let comparison = MobileAppVersion.compareSemVer(latestTag, currentVersion) else { return false }
+        return currentBuildTag.lowercased().hasPrefix("dev-") ? comparison >= 0 : comparison > 0
+    }
+
+    private static func hasTaggedIPAAsset(_ assets: [GithubAssetResp]?, tag: String) -> Bool {
+        (assets ?? []).contains {
+            let name = ($0.name ?? "").lowercased()
+            return name.hasSuffix(".ipa") && name.contains(tag.lowercased()) &&
+                ($0.browser_download_url?.isEmpty == false)
+        }
     }
 
     func triggerOneClickDownloadIPA() {
@@ -447,16 +512,18 @@ struct MobileBetaVersionTag: View {
     var compact: Bool = false
 
     var body: some View {
-        Text("BETA")
-            .font(.system(size: compact ? 8.5 : 9.5, weight: .heavy, design: .monospaced))
+        let label = Text(MobileAppVersion.isDev ? "DEV" : "BETA")
+        let styled = label.font(Font.system(size: compact ? 8.5 : 9.5, weight: .heavy, design: .monospaced))
+
+        return styled
             .tracking(0.5)
-            .foregroundStyle(OpenUUTheme.warning)
+            .foregroundStyle(MobileAppVersion.isDev ? Color.purple : OpenUUTheme.warning)
             .padding(.horizontal, compact ? 5 : 6)
             .padding(.vertical, compact ? 1.5 : 2)
-            .background(OpenUUTheme.warning.opacity(0.16), in: Capsule())
+            .background((MobileAppVersion.isDev ? Color.purple : OpenUUTheme.warning).opacity(0.16), in: Capsule())
             .overlay(
                 Capsule()
-                    .stroke(OpenUUTheme.warning.opacity(0.45), lineWidth: 0.75)
+                    .stroke((MobileAppVersion.isDev ? Color.purple : OpenUUTheme.warning).opacity(0.45), lineWidth: 0.75)
             )
             .fixedSize()
     }

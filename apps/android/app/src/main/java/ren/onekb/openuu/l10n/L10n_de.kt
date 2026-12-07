@@ -113,6 +113,7 @@ internal val l10nStrings_de: Map<String, String> = buildMap(520) {
     put("settings.update_channel", "Update-Kanal")
     put("upd.channel.stable", "Stabil (Empfohlen)")
     put("upd.channel.beta", "Beta (Experimentelle Versionen)")
+    put("upd.channel.dev", "Dev (Automatische Builds)")
     put("upd.sheet.beta_badge", "Beta")
     put("upd.policy.launch_daily", "Beim Start & täglich")
     put("upd.policy.daily", "Täglich")

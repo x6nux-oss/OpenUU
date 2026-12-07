@@ -613,6 +613,7 @@ object L10n {
         "settings.update_channel" to Entry("更新通道", "更新通道", "Update Channel"),
         "upd.channel.stable" to Entry("稳定版（推荐）", "穩定版（推薦）", "Stable (Recommended)"),
         "upd.channel.beta" to Entry("测试版（Beta，含实验性功能）", "測試版（Beta，含實驗性功能）", "Beta (Experimental)"),
+        "upd.channel.dev" to Entry("开发版（Dev 自动构建）", "開發版（Dev 自動建置）", "Dev (Automatic Builds)"),
         "upd.sheet.beta_badge" to Entry("测试版 Beta", "測試版 Beta", "Beta"),
         "upd.policy.launch_daily" to Entry("打开时与每天检查", "開啟時與每天檢查", "On Launch & Daily"),
         "upd.policy.daily" to Entry("每天检查一次", "每天檢查一次", "Once Daily"),

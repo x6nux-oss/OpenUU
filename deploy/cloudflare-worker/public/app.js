@@ -705,11 +705,9 @@
   }
 
   async function syncDownloads() {
-    const rel =
-      (await fetchJson("/v1/latest-release")) ||
-      (await fetchJson("https://api.github.com/repos/onekb/OpenUU/releases/latest", {
-        headers: { Accept: "application/vnd.github+json" },
-      }));
+    const rel = await fetchJson("https://api.github.com/repos/x6nux-oss/OpenUU/releases/latest", {
+      headers: { Accept: "application/vnd.github+json" },
+    });
     if (!rel) return;
 
     if (rel.tag_name) {

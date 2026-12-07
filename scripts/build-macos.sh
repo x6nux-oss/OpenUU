@@ -190,6 +190,9 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
 EOF
 
 SIGN_ID="${OPENUU_CODESIGN_IDENTITY:-}"
+if [ -n "${OPENUU_BUILD_TAG:-}" ]; then
+  /usr/libexec/PlistBuddy -c "Add :OpenUUBuildTag string $OPENUU_BUILD_TAG" "$APP_DIR/Contents/Info.plist"
+fi
 if [ -z "$SIGN_ID" ]; then
   IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
   SIGN_ID="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"

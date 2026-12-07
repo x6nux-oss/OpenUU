@@ -21,6 +21,8 @@ public static class AppVersion
     {
         get
         {
+            if (TryParseFullVersion(AssemblyInformationalVersion, out string core, out _))
+                return core;
             var v = typeof(AppVersion).Assembly.GetName().Version;
             if (v != null && (v.Major > 0 || v.Minor > 0 || v.Build > 0))
                 return $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}";
@@ -28,12 +30,56 @@ public static class AppVersion
         }
     }
 
-    public static bool IsBeta => !string.IsNullOrEmpty(PrereleaseTag) || Current.Contains('-');
+    public static string BuildTag
+    {
+        get
+        {
+            if (TryParseFullVersion(AssemblyInformationalVersion, out _, out string tag))
+                return tag;
+            return PrereleaseTag.Trim();
+        }
+    }
+
+    public static bool IsDev => BuildTag.StartsWith("dev-", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsBeta => !string.IsNullOrEmpty(BuildTag);
 
     public static string FullSemVer =>
-        (Current.Contains('-') || string.IsNullOrEmpty(PrereleaseTag)) ? Current : $"{Current}-{PrereleaseTag}";
+        string.IsNullOrEmpty(BuildTag) || IsDev ? Current : $"{Current}-{BuildTag}";
 
-    public static string Display => $"v{FullSemVer}";
+    public static string Display => IsDev ? $"v{BuildTag}" : $"v{FullSemVer}";
+
+    public static string PackageKindLabel => IsDev ? "DEV" : (IsBeta ? "BETA" : "");
+
+    private static string AssemblyInformationalVersion =>
+        typeof(AppVersion).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), inherit: false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion ?? "";
+
+    private static bool TryParseFullVersion(string? raw, out string core, out string buildTag)
+    {
+        core = "";
+        buildTag = "";
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        string clean = raw.Trim().TrimStart('v', 'V');
+        int metadata = clean.IndexOf('+');
+        string coreAndTag = metadata >= 0 ? clean[..metadata] : clean;
+        string metadataTag = metadata >= 0 ? clean[(metadata + 1)..].Trim() : "";
+
+        int dash = coreAndTag.IndexOf('-');
+        string coreStr = dash >= 0 ? coreAndTag[..dash] : coreAndTag;
+        string prerelease = dash >= 0 ? coreAndTag[(dash + 1)..].Trim() : "";
+        if (ParseSemVer(coreStr) is not { } parsed) return false;
+        if (parsed.Major == 0 && parsed.Minor == 0 && parsed.Patch == 0) return false;
+
+        core = $"{parsed.Major}.{parsed.Minor}.{parsed.Patch}";
+        buildTag = metadataTag.StartsWith("dev-", StringComparison.OrdinalIgnoreCase)
+            ? metadataTag
+            : (string.Equals(prerelease, core, StringComparison.OrdinalIgnoreCase) ? "" : prerelease);
+        return true;
+    }
 
     public static (int Major, int Minor, int Patch)? ParseSemVer(string? raw)
     {
@@ -93,12 +139,48 @@ public static class AppVersion
     {
         return (CompareSemVer(latest, current) ?? 0) > 0;
     }
+
+    public static bool IsNewerForChannel(
+        string currentVersion,
+        string currentBuildTag,
+        string latestTag,
+        UpdateChannel channel)
+    {
+        if (channel == UpdateChannel.Dev)
+        {
+            if (!IsDevTag(latestTag)) return false;
+            if (IsDevTag(currentBuildTag))
+                return string.Compare(latestTag, currentBuildTag, StringComparison.OrdinalIgnoreCase) > 0;
+            return true;
+        }
+
+        int? comparison = CompareSemVer(latestTag, currentVersion);
+        if (comparison == null) return false;
+        if (currentBuildTag.StartsWith("dev-", StringComparison.OrdinalIgnoreCase))
+            return comparison >= 0;
+        return comparison > 0;
+    }
+
+    public static bool IsDevTag(string? raw)
+    {
+        string tag = (raw ?? "").Trim().ToLowerInvariant();
+        return tag.Length == 18 &&
+               tag.StartsWith("dev-", StringComparison.Ordinal) &&
+               tag[4..].All(char.IsDigit);
+    }
+
+    public static string BuildTagOf(string? raw)
+    {
+        TryParseFullVersion(raw, out _, out string tag);
+        return tag;
+    }
 }
 
 public enum UpdateChannel
 {
     Stable = 0,
-    Beta = 1
+    Beta = 1,
+    Dev = 2
 }
 
 public static class UpdateChannelExtensions
@@ -106,18 +188,21 @@ public static class UpdateChannelExtensions
     public static string GetLabel(this UpdateChannel c) => c switch
     {
         UpdateChannel.Beta => L10n.T("upd.channel.beta"),
+        UpdateChannel.Dev => L10n.T("upd.channel.dev"),
         _ => L10n.T("upd.channel.stable")
     };
 
     public static string ToCode(this UpdateChannel c) => c switch
     {
         UpdateChannel.Beta => "beta",
+        UpdateChannel.Dev => "dev",
         _ => "stable"
     };
 
     public static UpdateChannel FromCode(string? raw) => (raw ?? "").Trim().ToLowerInvariant() switch
     {
         "beta" or "prerelease" or "pre" or "exp" or "experimental" => UpdateChannel.Beta,
+        "dev" => UpdateChannel.Dev,
         _ => UpdateChannel.Stable
     };
 }
@@ -223,9 +308,9 @@ internal sealed class GithubAssetDto
 
 public sealed class AppUpdater : ObservableBase
 {
-    public const string GithubLatestApi = "https://api.github.com/repos/onekb/OpenUU/releases/latest";
-    public const string GithubReleasesListApi = "https://api.github.com/repos/onekb/OpenUU/releases?per_page=15";
-    public const string GithubReleasesPage = "https://github.com/onekb/OpenUU/releases/latest";
+    public const string GithubLatestApi = "https://api.github.com/repos/x6nux-oss/OpenUU/releases/latest";
+    public const string GithubReleasesListApi = "https://api.github.com/repos/x6nux-oss/OpenUU/releases?per_page=30";
+    public const string GithubReleasesPage = "https://github.com/x6nux-oss/OpenUU/releases";
 
     private static readonly HttpClient SharedHttp = new()
     {
@@ -318,7 +403,6 @@ public sealed class AppUpdater : ObservableBase
         private set => SetField(ref _installErrorText, value);
     }
 
-    public Func<string>? CoordUrlProvider { get; set; }
     public Action? OnPrefsChanged { get; set; }
     public Action<string>? OnLog { get; set; }
     public Action<bool>? OnShowUpdateDialogRequested { get; set; }
@@ -423,101 +507,91 @@ public sealed class AppUpdater : ObservableBase
         try
         {
             var activeChannel = Channel;
-            string coordBase = (CoordUrlProvider?.Invoke() ?? "https://openuu.1kb.ren").Trim().TrimEnd('/');
-            var endpoints = new List<(string Url, bool IsList)>();
-            if (!string.IsNullOrEmpty(coordBase))
-            {
-                string suffix = activeChannel == UpdateChannel.Beta ? "?channel=beta" : "";
-                endpoints.Add(($"{coordBase}/v1/latest-release{suffix}", false));
-            }
-            endpoints.Add(activeChannel == UpdateChannel.Beta
-                ? (GithubReleasesListApi, true)
-                : (GithubLatestApi, false));
+            bool isList = activeChannel != UpdateChannel.Stable;
+            string url = isList ? GithubReleasesListApi : GithubLatestApi;
 
             string lastErr = L10n.T("upd.err.unreachable");
-            foreach (var (url, isList) in endpoints)
+            try
             {
-                try
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
+                req.Headers.TryAddWithoutValidation("User-Agent", $"OpenUU-Windows/{AppVersion.Current}");
+
+                using var resp = await SharedHttp.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token);
+                if (!resp.IsSuccessStatusCode)
+                    throw new HttpRequestException($"HTTP {(int)resp.StatusCode}");
+
+                string json = await resp.Content.ReadAsStringAsync(cts.Token);
+                GithubReleaseDto? dto;
+                if (isList)
                 {
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(7));
-                    using var req = new HttpRequestMessage(HttpMethod.Get, url);
-                    req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
-                    req.Headers.TryAddWithoutValidation("User-Agent", $"OpenUU-Windows/{AppVersion.Current}");
-
-                    using var resp = await SharedHttp.SendAsync(req, HttpCompletionOption.ResponseContentRead, cts.Token);
-                    if (!resp.IsSuccessStatusCode)
-                    {
-                        lastErr = $"HTTP {(int)resp.StatusCode}";
-                        continue;
-                    }
-
-                    string json = await resp.Content.ReadAsStringAsync(cts.Token);
-                    GithubReleaseDto? dto;
-                    if (isList)
-                    {
-                        var list = JsonSerializer.Deserialize<List<GithubReleaseDto>>(json);
-                        dto = SelectBestRelease(list, activeChannel);
-                    }
-                    else
-                    {
-                        var single = JsonSerializer.Deserialize<GithubReleaseDto>(json);
-                        dto = (single != null && !single.Draft) ? single : null;
-                    }
-                    if (dto == null || string.IsNullOrWhiteSpace(dto.TagName))
-                        continue;
-
-                    string rawTag = dto.TagName.Trim();
-                    string curVer = AppVersion.FullSemVer;
-                    string latestClean = rawTag.TrimStart('v', 'V');
-                    bool newer = AppVersion.IsNewer(curVer, rawTag);
-                    bool isPre = dto.Prerelease || rawTag.Contains('-');
-
-                    var asset = PickWindowsAsset(dto.Assets);
-                    string sha = (asset?.Digest ?? "")
-                        .Replace("sha256:", "", StringComparison.OrdinalIgnoreCase)
-                        .Trim()
-                        .ToLowerInvariant();
-
-                    var info = new ReleaseUpdateInfo
-                    {
-                        HasUpdate = newer && asset != null,
-                        IsPrerelease = isPre,
-                        CurrentVersion = curVer,
-                        LatestVersion = latestClean,
-                        TagName = rawTag.StartsWith('v') ? rawTag : $"v{rawTag}",
-                        Title = !string.IsNullOrWhiteSpace(dto.Name) ? dto.Name! : $"OpenUU {rawTag}",
-                        ReleaseNotes = (dto.Body ?? "").Trim(),
-                        PublishedAt = dto.PublishedAt ?? "",
-                        HtmlUrl = !string.IsNullOrWhiteSpace(dto.HtmlUrl) ? dto.HtmlUrl! : GithubReleasesPage,
-                        AssetName = asset?.Name ?? "",
-                        DownloadUrl = asset?.BrowserDownloadUrl ?? "",
-                        AssetSizeBytes = asset?.Size ?? 0,
-                        AssetSha256 = sha
-                    };
-
-                    LastCheckEpochSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                    OnPrefsChanged?.Invoke();
-                    ReleaseInfo = info;
-
-                    if (info.HasUpdate)
-                    {
-                        StatusSummary = L10n.F("upd.status.found", info.TagName, AppVersion.Display);
-                        OnLog?.Invoke(L10n.F("upd.log.found", info.TagName));
-                        if (!suppressDialog && (manual || !string.Equals(SkippedVersion, info.LatestVersion, StringComparison.OrdinalIgnoreCase)))
-                            OnShowUpdateDialogRequested?.Invoke(manual);
-                    }
-                    else
-                    {
-                        StatusSummary = L10n.F("upd.status.latest", AppVersion.Display);
-                        if (manual && !suppressDialog)
-                            OnShowUpdateDialogRequested?.Invoke(true);
-                    }
-                    return;
+                    var list = JsonSerializer.Deserialize<List<GithubReleaseDto>>(json);
+                    dto = SelectBestRelease(list, activeChannel);
                 }
-                catch (Exception ex)
+                else
                 {
-                    lastErr = ex.Message;
+                    var single = JsonSerializer.Deserialize<GithubReleaseDto>(json);
+                    dto = (single != null && !single.Draft) ? single : null;
                 }
+                if (dto == null || string.IsNullOrWhiteSpace(dto.TagName))
+                    throw new JsonException("No matching release");
+
+                string rawTag = dto.TagName.Trim();
+                string curVer = AppVersion.FullSemVer;
+                string latestClean = rawTag.TrimStart('v', 'V');
+                bool newer = AppVersion.IsNewerForChannel(curVer, AppVersion.BuildTag, rawTag, activeChannel);
+                bool isPre = rawTag.Contains('-') && !rawTag.StartsWith("dev-", StringComparison.OrdinalIgnoreCase);
+
+                var asset = PickWindowsAsset(dto.Assets);
+                if (asset == null)
+                    throw new JsonException(L10n.T("upd.err.no_asset"));
+                string sha = (asset.Digest ?? "")
+                    .Replace("sha256:", "", StringComparison.OrdinalIgnoreCase)
+                    .Trim()
+                    .ToLowerInvariant();
+
+                var info = new ReleaseUpdateInfo
+                {
+                    HasUpdate = newer,
+                    IsPrerelease = isPre,
+                    CurrentVersion = curVer,
+                    LatestVersion = latestClean,
+                    TagName = rawTag.StartsWith("dev-", StringComparison.OrdinalIgnoreCase)
+                        ? rawTag
+                        : (rawTag.StartsWith('v') ? rawTag : $"v{rawTag}"),
+                    Title = !string.IsNullOrWhiteSpace(dto.Name) ? dto.Name! : $"OpenUU {rawTag}",
+                    ReleaseNotes = (dto.Body ?? "").Trim(),
+                    PublishedAt = dto.PublishedAt ?? "",
+                    HtmlUrl = !string.IsNullOrWhiteSpace(dto.HtmlUrl) ? dto.HtmlUrl! : GithubReleasesPage,
+                    AssetName = asset.Name ?? "",
+                    DownloadUrl = asset.BrowserDownloadUrl ?? "",
+                    AssetSizeBytes = asset.Size,
+                    AssetSha256 = sha
+                };
+
+                LastCheckEpochSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                OnPrefsChanged?.Invoke();
+                ReleaseInfo = info;
+
+                if (info.HasUpdate)
+                {
+                    StatusSummary = L10n.F("upd.status.found", info.TagName, AppVersion.Display);
+                    OnLog?.Invoke(L10n.F("upd.log.found", info.TagName));
+                    if (!suppressDialog && (manual || !string.Equals(SkippedVersion, info.LatestVersion, StringComparison.OrdinalIgnoreCase)))
+                        OnShowUpdateDialogRequested?.Invoke(manual);
+                }
+                else
+                {
+                    StatusSummary = L10n.F("upd.status.latest", AppVersion.Display);
+                    if (manual && !suppressDialog)
+                        OnShowUpdateDialogRequested?.Invoke(true);
+                }
+                return;
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex.Message;
             }
 
             if (manual)
@@ -540,6 +614,16 @@ public sealed class AppUpdater : ObservableBase
         foreach (var item in list)
         {
             if (item == null || item.Draft || string.IsNullOrWhiteSpace(item.TagName)) continue;
+            if (PickWindowsAsset(item.Assets) == null) continue;
+            if (channel == UpdateChannel.Dev)
+            {
+                if (!item.Prerelease || !AppVersion.IsDevTag(item.TagName)) continue;
+                if (best == null || string.Compare(
+                        item.TagName, best.TagName, StringComparison.OrdinalIgnoreCase) > 0)
+                    best = item;
+                continue;
+            }
+            if (AppVersion.IsDevTag(item.TagName)) continue;
             if (channel == UpdateChannel.Stable && item.Prerelease) continue;
             if (best == null || (AppVersion.CompareSemVer(item.TagName, best.TagName) ?? 0) > 0)
                 best = item;
