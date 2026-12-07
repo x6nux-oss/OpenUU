@@ -392,8 +392,12 @@ enum LiveDockIconExtractor {
 
             // Only strip if the corners are either semi-transparent (Dock shelf without wallpaper) OR
             // consistent across corners (uniform shelf backdrop).
-            let maxCornerSpread = refSamples.map {
-                abs($0.r - refR) + abs($0.g - refG) + abs($0.b - refB) + abs($0.a - refA)
+            let maxCornerSpread = refSamples.map { sample -> Int in
+                let redDistance = abs(sample.r - refR)
+                let greenDistance = abs(sample.g - refG)
+                let blueDistance = abs(sample.b - refB)
+                let alphaDistance = abs(sample.a - refA)
+                return redDistance + greenDistance + blueDistance + alphaDistance
             }.max() ?? 999
 
             let shouldFloodStrip = (refA < 225) || (maxCornerSpread <= 60)
