@@ -610,6 +610,8 @@ enum ControlEventJson {
         max_bitrate_kbps: u32,
         prefer_hevc: bool,
         hevc_unsupported: bool,
+        supports_vp9: bool,
+        prefer_444: bool,
     },
     CongestionHint {
         window_id: u32,
@@ -668,9 +670,30 @@ enum ControlEventJson {
         rtt_ms: u32,
         remote_addr: String,
     },
+    VideoFeedback {
+        window_id: u32,
+        received_fps: u32,
+        render_queue_ms: u32,
+        display_queue_ms: u32,
+        skipped_frames: u32,
+        renderer_stalls: u32,
+    },
+    VideoQueue {
+        window_id: u32,
+        oldest_frame_age_ms: u32,
+        queued_frames: u32,
+        video_queue_windows: Vec<VideoQueueWindowJson>,
+    },
     Other {
         debug: String,
     },
+}
+
+#[derive(Serialize)]
+struct VideoQueueWindowJson {
+    window_id: u32,
+    oldest_frame_age_ms: u32,
+    queued_frames: u32,
 }
 
 fn envelope_to_json(env: &pb::ControlEnvelope) -> String {
@@ -743,7 +766,19 @@ fn envelope_to_json(env: &pb::ControlEnvelope) -> String {
             max_bitrate_kbps: sq.max_bitrate_kbps,
             prefer_hevc: sq.prefer_hevc,
             hevc_unsupported: sq.hevc_unsupported,
+            supports_vp9: sq.supports_vp9,
+            prefer_444: sq.prefer_444,
         },
+        Some(pb::control_envelope::Payload::VideoFeedback(f)) => {
+            ControlEventJson::VideoFeedback {
+                window_id: f.window_id,
+                received_fps: f.received_fps.min(1_000),
+                render_queue_ms: f.render_queue_ms.min(600_000),
+                display_queue_ms: f.display_queue_ms.min(600_000),
+                skipped_frames: f.skipped_frames.min(1_000_000),
+                renderer_stalls: f.renderer_stalls.min(1_000_000),
+            }
+        }
         Some(pb::control_envelope::Payload::Notification(n)) => ControlEventJson::Notification {
             app_bundle_id: n.app_bundle_id.clone(),
             title: n.title.clone(),
@@ -840,6 +875,24 @@ fn emit_control_json(cb: Option<OpenUUControlCallback>, ctx: SendPtr, evt: &Cont
                 cb(ctx.as_ptr(), cstr.as_ptr());
             }
         }
+    }
+}
+
+fn video_queue_event(snapshot: crate::transport::VideoQueueSnapshot) -> ControlEventJson {
+    ControlEventJson::VideoQueue {
+        window_id: 0,
+        oldest_frame_age_ms: snapshot.oldest_frame_age_ms,
+        queued_frames: snapshot.queued_frames,
+        video_queue_windows: snapshot
+            .windows
+            .into_iter()
+            .take(32)
+            .map(|w| VideoQueueWindowJson {
+                window_id: w.window_id,
+                oldest_frame_age_ms: w.oldest_frame_age_ms,
+                queued_frames: w.queued_frames,
+            })
+            .collect(),
     }
 }
 
@@ -955,6 +1008,33 @@ fn attach_session_callbacks(
             }
         }
     });
+
+    if session.is_host() {
+        let session_for_queue = Arc::clone(&session);
+        let alive_for_queue = Arc::clone(&session_alive);
+        let active_for_queue = Arc::clone(&active_session);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if !alive_for_queue.load(Ordering::Relaxed) {
+                    break;
+                }
+                let still_active = active_for_queue
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|cur| Arc::ptr_eq(cur, &session_for_queue)))
+                    .unwrap_or(false);
+                if !still_active {
+                    break;
+                }
+                emit_control_json(
+                    on_control,
+                    ctx,
+                    &video_queue_event(session_for_queue.video_queue_snapshot()),
+                );
+            }
+        });
+    }
 
     // Link path & RTT monitor (detects seamless Relay -> Direct P2P upgrade!)
     let active_for_link = Arc::clone(&active_session);
@@ -3349,6 +3429,64 @@ pub unsafe extern "C" fn openuu_send_stream_quality(
             max_bitrate_kbps,
             prefer_hevc: prefer_hevc && !hevc_unsupported,
             hevc_unsupported,
+            supports_vp9: false,
+            prefer_444: false,
+        }),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_send_stream_quality_with_codecs(
+    rt: *mut OpenUURuntime,
+    quality_mode: u32,
+    max_long_edge: u32,
+    max_fps: u32,
+    max_bitrate_kbps: u32,
+    prefer_hevc: bool,
+    hevc_unsupported: bool,
+    supports_vp9: bool,
+    prefer_444: bool,
+) -> i32 {
+    if rt.is_null() {
+        return -1;
+    }
+    send_control_async(
+        &*rt,
+        pb::control_envelope::Payload::StreamQuality(pb::StreamQualityRequest {
+            quality_mode,
+            max_long_edge,
+            max_fps,
+            max_bitrate_kbps,
+            prefer_hevc: prefer_hevc && !hevc_unsupported,
+            hevc_unsupported,
+            supports_vp9,
+            prefer_444: prefer_444 && supports_vp9,
+        }),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_send_video_feedback(
+    rt: *mut OpenUURuntime,
+    window_id: u32,
+    received_fps: u32,
+    render_queue_ms: u32,
+    display_queue_ms: u32,
+    skipped_frames: u32,
+    renderer_stalls: u32,
+) -> i32 {
+    if rt.is_null() {
+        return -1;
+    }
+    send_control_async(
+        &*rt,
+        pb::control_envelope::Payload::VideoFeedback(pb::VideoFeedback {
+            window_id,
+            received_fps: received_fps.min(1_000),
+            render_queue_ms: render_queue_ms.min(600_000),
+            display_queue_ms: display_queue_ms.min(600_000),
+            skipped_frames: skipped_frames.min(1_000_000),
+            renderer_stalls: renderer_stalls.min(1_000_000),
         }),
     )
 }
@@ -5561,6 +5699,79 @@ mod tests {
             assert_eq!(v["quality_mode"], 3);
             assert_eq!(v["prefer_hevc"], false);
             assert_eq!(v["hevc_unsupported"], true);
+            assert_eq!(v["supports_vp9"], false);
+            assert_eq!(v["prefer_444"], false);
+
+            // New ABI advertises VP9/4:4:4 capabilities in the same control message.
+            assert_eq!(
+                openuu_send_stream_quality_with_codecs(
+                    client_rt, 0, 3840, 120, 0, false, false, true, true,
+                ),
+                0
+            );
+            let mut enhanced: Option<serde_json::Value> = None;
+            for _ in 0..10 {
+                if let Ok(raw) = h_ctrl_rx.recv_timeout(Duration::from_millis(400)) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if v.get("type").and_then(|t| t.as_str()) == Some("stream_quality")
+                            && v["prefer_444"] == true
+                        {
+                            enhanced = Some(v);
+                            break;
+                        }
+                    }
+                }
+            }
+            let enhanced = enhanced.expect("host must receive enhanced stream_quality event");
+            assert_eq!(enhanced["supports_vp9"], true);
+            assert_eq!(enhanced["prefer_444"], true);
+            assert_eq!(enhanced["hevc_unsupported"], false);
+
+            // The old ABI keeps capability flags off for older callers.
+            assert_eq!(
+                openuu_send_stream_quality(client_rt, 0, 0, 60, 0, true, false),
+                0
+            );
+            let mut legacy: Option<serde_json::Value> = None;
+            for _ in 0..10 {
+                if let Ok(raw) = h_ctrl_rx.recv_timeout(Duration::from_millis(400)) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if v.get("type").and_then(|t| t.as_str()) == Some("stream_quality")
+                            && v["prefer_hevc"] == true
+                        {
+                            legacy = Some(v);
+                            break;
+                        }
+                    }
+                }
+            }
+            let legacy = legacy.expect("host must receive legacy stream_quality event");
+            assert_eq!(legacy["supports_vp9"], false);
+            assert_eq!(legacy["prefer_444"], false);
+
+            // Receiver feedback round-trips per window and is clamped by the core.
+            assert_eq!(
+                openuu_send_video_feedback(client_rt, 77, 59, 12, 7, 3, 2),
+                0
+            );
+            let mut feedback: Option<serde_json::Value> = None;
+            for _ in 0..10 {
+                if let Ok(raw) = h_ctrl_rx.recv_timeout(Duration::from_millis(400)) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if v.get("type").and_then(|t| t.as_str()) == Some("video_feedback") {
+                            feedback = Some(v);
+                            break;
+                        }
+                    }
+                }
+            }
+            let feedback = feedback.expect("host must receive video_feedback event");
+            assert_eq!(feedback["window_id"], 77);
+            assert_eq!(feedback["received_fps"], 59);
+            assert_eq!(feedback["render_queue_ms"], 12);
+            assert_eq!(feedback["display_queue_ms"], 7);
+            assert_eq!(feedback["skipped_frames"], 3);
+            assert_eq!(feedback["renderer_stalls"], 2);
 
             openuu_disconnect(client_rt);
             openuu_stop_host(host_rt);

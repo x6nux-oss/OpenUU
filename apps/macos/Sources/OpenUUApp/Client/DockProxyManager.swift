@@ -964,9 +964,17 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
         }
 
         let winTitle = (spec?.title.isEmpty == false) ? spec!.title : title
+        let renderer = fastVideoRouter.renderer(for: windowID)
+        let feedbackClient = ipcClient
+        renderer.setVideoFeedbackHandler { [weak feedbackClient] sample in
+            feedbackClient?.sendControl(ProxyToParentControl(kind: .videoFeedback, windowID: windowID, videoFeedback: sample))
+        }
+        renderer.setVideoRecoveryHandler { [weak feedbackClient] in
+            feedbackClient?.sendControl(ProxyToParentControl(kind: .requestVideoKeyframe, windowID: windowID))
+        }
         let controller = ProxyWindowController(
             bridge: inputSink,
-            renderer: fastVideoRouter.renderer(for: windowID),
+            renderer: renderer,
             title: winTitle,
             origin: initialOrigin,
             onDebugLog: { [weak self] logMsg in

@@ -1252,7 +1252,7 @@ private final class HoverTitlebarView: NSVisualEffectView {
 }
 
 /// Click-through translucent debug HUD in the bottom-left corner of the remote proxy window.
-/// Displays live FPS, bitrate, actual H.264 encoded resolution & dynamic scale factor (e.g. 2.0x Retina vs 1.25x Motion Boost),
+/// Displays live FPS, bitrate, actual encoded resolution and the ratio of encoded pixels to logical points,
 /// hardware VTDecompressionSession decode latency, and burst frame skip stats.
 @MainActor
 private final class DebugStatsHUDView: NSView {
@@ -1290,7 +1290,6 @@ private final class DebugStatsHUDView: NSView {
         let fpsText = isIdle ? L10n.t("proxy.hud_fps_idle") : L10n.f("proxy.hud_fps_active", s.fps, s.hostFPS)
         let bitrateText = isIdle ? "0.00 Mbps" : String(format: "%.2f Mbps", s.bitrateMbps)
         let gapText = isIdle ? L10n.t("proxy.hud_gap_idle") : L10n.f("proxy.hud_gap_active", s.maxGapMs)
-        let scaleMode = s.scaleRatio < 1.65 ? L10n.t("proxy.hud_scale_boost") : L10n.t("proxy.hud_scale_retina")
         let line1 = "● \(fpsText) | \(bitrateText) | \(gapText)"
         let line2 = L10n.f(
             "proxy.hud_line2",
@@ -1298,7 +1297,6 @@ private final class DebugStatsHUDView: NSView {
             s.encodedWidth,
             s.encodedHeight,
             s.scaleRatio,
-            scaleMode,
             s.avgDecodeMs
         )
         let frameKB = max(1, s.lastFrameBytes / 1024)

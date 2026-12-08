@@ -65,13 +65,33 @@ final class VirtualDisplayManager {
     func ensureVirtualDisplayReady(timeout: TimeInterval = 3.0) async -> Bool {
         guard ensureVirtualDisplay() else { return false }
         let deadline = Date().addingTimeInterval(timeout)
-        while displayBounds == nil, Date() < deadline {
+        let targetID = displayID
+        let targetResolution = resolution
+        func matchesTarget(_ mode: CGDisplayMode) -> Bool {
+            mode.width == Int(targetResolution.width) && mode.height == Int(targetResolution.height)
+                && mode.pixelWidth == Int(targetResolution.pixelWidth) && mode.pixelHeight == Int(targetResolution.pixelHeight)
+        }
+        func targetIsActive() -> Bool {
+            displayID == targetID && CGDisplayCopyDisplayMode(targetID).map(matchesTarget) == true
+        }
+        while displayID == targetID, displayBounds == nil, Date() < deadline {
             try? await Task.sleep(for: .milliseconds(50))
         }
-        return displayBounds != nil
+        guard displayID == targetID, displayBounds != nil else { return false }
+        if targetIsActive() { return true }
+        try? await Task.sleep(for: .milliseconds(500))
+        guard displayID == targetID else { return false }
+        if targetIsActive() { return true }
+        let modes = CGDisplayCopyAllDisplayModes(targetID, nil) as? [CGDisplayMode]
+        let mode = modes?.first(where: matchesTarget)
+        guard let mode, CGDisplaySetDisplayMode(targetID, mode, nil) == .success else { return false }
+        while displayID == targetID, !targetIsActive(), Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return targetIsActive()
     }
 
-    /// Creates a persistent 2x HiDPI virtual display if not already active.
+    /// Creates the configured virtual display if not already active.
     /// NOTE: returns as soon as the display object exists; use `ensureVirtualDisplayReady()` before moving windows.
     @discardableResult
     func ensureVirtualDisplay() -> Bool {
@@ -122,11 +142,11 @@ final class VirtualDisplayManager {
             return false
         }
 
-        guard let mode = createDisplayMode(modeClass: modeClass, width: resolution.width, height: resolution.height, refreshRate: 60.0) else {
+        guard let mode = createDisplayMode(modeClass: modeClass, width: resolution.width, height: resolution.height, refreshRate: 120.0) else {
             return false
         }
         let settings = settingsClass.init()
-        settings.setValue(NSNumber(value: 1), forKey: "hiDPI")
+        settings.setValue(NSNumber(value: resolution.isHiDPI ? 1 : 0), forKey: "hiDPI")
         settings.setValue([mode], forKey: "modes")
 
         let applySel = NSSelectorFromString("applySettings:")

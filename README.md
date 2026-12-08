@@ -170,8 +170,10 @@ Install `OpenUU-*-iOS-unsigned.ipa` with **AltStore**, **SideStore**, **Sideload
 - **Direct Connection Racing.** Hosts on the same LAN are discovered automatically. Over the internet OpenUU races **LAN QUIC → public IPv6 / port-forward → P2P NAT traversal (WebRTC P2P in the browser) → encrypted relay**. It reads LAN addresses straight from the OS network interfaces, so a TUN/VPN proxy such as Clash or Surge doesn't hide them.
 - **Phone and tablet controls.** Context menus and popups render in place even in Single-App Window Mode. New child windows get focus automatically, and a landscape tab bar lets you switch between them (`×` closes only that remote window). Fit / Fill, direct touch or virtual trackpad, `1×–5×` pinch zoom, and photo/file sending.
 - **Cross-OS shortcuts.** `Ctrl` and `⌘ Command` map automatically between macOS and Windows.
-- **Custom macOS virtual display.** In **Security & Quality**, select **Virtual Display Isolation** and enter a logical resolution such as `2560×1440`. The 2× HiDPI mode takes effect the next time Host Mode starts.
-- **macOS HiDPI downsampling.** Enable **HiDPI Downsampling** to fit a Retina source within 1080p before encoding. For example, a 16:10 desktop encodes at `1728×1080` under this limit. Turn it off for higher resolution on a fast LAN, then restart the desktop or window share.
+- **macOS virtual display resolution.** The `1K (1920×1080)` HiDPI preset renders at `3840×2160`. OpenUU captures the Retina backing pixels of a shared window on that display and uses Lanczos downsampling before encoding at up to the window's logical size. Other virtual display presets use 1×. Restart Host Mode to apply.
+- **macOS streaming controls.** Set the maximum video quality, a 1–16 Mbps encoder bitrate cap, and a frame rate limit of up to 120 FPS or Unlimited in **Security & Quality**. The controller starts on Auto and can switch quality in the active session.
+- **macOS adaptive streaming.** Per-window send backlog and receiver feedback adjust bitrate, frame rate and resolution as congestion builds, then recover gradually. Bounded refresh retries improve the final static image. When both Macs support VP9, software encoding provides hardware-encoder fallback and an optional **4:4:4** session toggle for colored text; other clients continue to use H.264 / HEVC. VP9 uses more CPU and may reduce the achievable frame rate.
+- **macOS HiDPI supersampling.** Enable **HiDPI Supersampling** for other Retina sources to capture native pixels, then encode at up to logical size within 1080p. The selected quality and network conditions can lower the output resolution. The setting applies the next time you start sharing.
 - **10 languages and three update channels.** The four native clients and the website speak Simplified Chinese, Traditional Chinese, English, Japanese, Korean, German, Spanish, French, Portuguese (Brazil) and Russian, switchable without a restart. The Web Client is in Simplified Chinese and English. Pick **Stable**, **Beta** or **Dev** in Settings.
 - **End-to-end security.** TLS 1.3 with Ed25519 channel-bound authentication, a zero-knowledge PIN proof (WebRTC DTLS in the browser), lockout after repeated wrong passwords, trusted-device lists, and optional virtual display isolation.
 
@@ -238,6 +240,8 @@ open ./build/OpenUU.app
 ```
 
 For local builds, set `OPENUU_CODESIGN_IDENTITY` to the name or fingerprint of the same signing identity in your Keychain before running the script.
+
+The macOS build script builds and statically links pinned `libvpx` for software VP9, targeting macOS 14. Its first build requires network access. Set `OPENUU_LIBVPX_PREFIX` to use an existing installation with `include/vpx`, `lib/libvpx.a`, `LICENSE`, and `PATENTS`. A direct `swift build` without an available library disables VP9 and keeps hardware H.264 / HEVC available. No FFmpeg installation is required at runtime.
 
 **Windows Client & Host**
 ```powershell

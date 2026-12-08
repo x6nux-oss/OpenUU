@@ -156,6 +156,15 @@ jobs:
           security list-keychains -d user -s "$keychain"
           printf 'OPENUU_CODESIGN_IDENTITY=%s\n' "$identity" >> "$GITHUB_ENV"
 
+      - name: Cache pinned libvpx
+        if: runner.os == 'macOS'
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/libvpx-1.17.0-macos-*
+            build/cache/libvpx-1.17.0.tar.gz
+          key: libvpx-1.17.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-libvpx-macos.sh') }}
+
       - name: Build macOS app
         if: runner.os == 'macOS'
         env:

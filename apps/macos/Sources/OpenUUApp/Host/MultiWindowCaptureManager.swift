@@ -73,7 +73,7 @@ final class MultiWindowCaptureManager {
     private var interactionSyncTask: Task<Void, Never>?
     private var lastTopology: [WindowTopologyItem] = []
 
-    var onEncodedFrame: ((_ codec: UInt8, _ flags: UInt8, _ windowID: UInt32, _ ptsUS: UInt64, _ width: UInt16, _ height: UInt16, _ data: Data) -> Void)?
+    var onEncodedFrame: ((_ codec: UInt8, _ flags: UInt8, _ windowID: UInt32, _ ptsUS: UInt64, _ width: UInt16, _ height: UInt16, _ data: Data) -> Bool)?
     var onEncodedAudio: ((_ codec: UInt8, _ flags: UInt8, _ channels: UInt8, _ sampleRate: UInt32, _ ptsUS: UInt64, _ data: Data) -> Void)?
     var onTopologyChanged: (([WindowTopologyItem]) -> Void)?
     var onStatus: ((String) -> Void)?
@@ -98,6 +98,18 @@ final class MultiWindowCaptureManager {
             }
         }
     }
+    var hostVideoQuality: HostVideoQuality = .auto {
+        didSet { updateHostVideoQuality() }
+    }
+    var hostBitrateLimitMbps = 0 {
+        didSet { updateHostVideoQuality() }
+    }
+    private func updateHostVideoQuality() {
+        for engine in engines.values {
+            engine.setHostVideoQuality(hostVideoQuality, bitrateLimitMbps: hostBitrateLimitMbps)
+        }
+    }
+
     var networkTier: StreamNetworkTier = .lan {
         didSet {
             guard networkTier != oldValue else { return }
@@ -131,6 +143,18 @@ final class MultiWindowCaptureManager {
             for engine in engines.values {
                 engine.handleCongestion()
             }
+        }
+    }
+
+    func handleVideoFeedback(windowID: UInt32, _ sample: VideoFeedbackSample) {
+        let targetID = windowID != 0 ? windowID : lastInteractedWindowID
+        engines[targetID]?.handleVideoFeedback(sample)
+    }
+
+    func updateVideoQueues(_ windows: [VideoQueueWindowSample]) {
+        let delays = Dictionary(windows.map { ($0.window_id, $0.oldest_frame_age_ms) }, uniquingKeysWith: max)
+        for (windowID, engine) in engines {
+            engine.handleVideoFeedback(VideoFeedbackSample(queueDelayMs: delays[windowID] ?? 0))
         }
     }
 
@@ -216,8 +240,10 @@ final class MultiWindowCaptureManager {
             engine.networkTier = networkTier
             engine.linkRTTMs = linkRTTMs
             engine.clientQuality = clientQuality
+            engine.hostVideoQuality = hostVideoQuality
+            engine.hostBitrateLimitMbps = hostBitrateLimitMbps
             engine.onEncodedFrame = { [weak self] codec, flags, winID, pts, w, h, data in
-                self?.onEncodedFrame?(codec, flags, winID, pts, w, h, data)
+                self?.onEncodedFrame?(codec, flags, winID, pts, w, h, data) ?? false
             }
             fullDesktopSize = CGSize(width: CGFloat(display.width), height: CGFloat(display.height))
             isSharingFullDesktop = true
@@ -551,16 +577,19 @@ final class MultiWindowCaptureManager {
         }
     }
 
-    private func startEngine(for window: SCWindow, isNormalWindow: Bool) async throws {
+    private func startEngine(for window: SCWindow, isNormalWindow: Bool, usesVirtualDisplayHiDPI: Bool) async throws {
         let engine = ScreenCaptureEngine()
         engine.dynamicResolutionEnabled = dynamicResolutionEnabled
         engine.hiDPIDownsamplingEnabled = hiDPIDownsamplingEnabled
+        engine.usesVirtualDisplayHiDPI = usesVirtualDisplayHiDPI
         engine.networkTier = networkTier
         engine.linkRTTMs = linkRTTMs
         engine.clientQuality = clientQuality
+        engine.hostVideoQuality = hostVideoQuality
+        engine.hostBitrateLimitMbps = hostBitrateLimitMbps
         let frameHandler = self.onEncodedFrame
         engine.onEncodedFrame = { codec, flags, winID, pts, w, h, data in
-            frameHandler?(codec, flags, winID, pts, w, h, data)
+            frameHandler?(codec, flags, winID, pts, w, h, data) ?? false
         }
         engine.onContentInsetDetected = { [weak self] winID, inset, croppedSize in
             Task { @MainActor [weak self] in
@@ -1384,9 +1413,13 @@ final class MultiWindowCaptureManager {
         // 2. Start engines for newly opened windows across all shared apps, and sync size for existing windows
         //    (including floating popovers such as WeChat's search dropdown, which expands dynamically while typing).
         var startedAny = false
+        let hiDPIDisplayBounds = virtualDisplayManager?.resolution.isHiDPI == true
+            ? virtualDisplayManager?.displayBounds?.insetBy(dx: -2, dy: -2)
+            : nil
         for win in appWindows {
+            let usesHiDPI = hiDPIDisplayBounds?.contains(win.frame) == true
             if trackedIDs.contains(win.windowID) {
-                engines[win.windowID]?.updateWindowLogicalSize(win.frame.size)
+                engines[win.windowID]?.updateWindowLogicalSize(win.frame.size, usesVirtualDisplayHiDPI: usesHiDPI)
                 continue
             }
             let isNormal = isNormalAppWindow(win)
@@ -1398,7 +1431,7 @@ final class MultiWindowCaptureManager {
                 }
             }
             do {
-                try await startEngine(for: win, isNormalWindow: isNormal)
+                try await startEngine(for: win, isNormalWindow: isNormal, usesVirtualDisplayHiDPI: usesHiDPI)
                 startedAny = true
                 let appName = win.owningApplication?.applicationName ?? "App"
                 OpenUULogger.shared.info("CAPTURE", "started win=\(win.windowID) app=\(appName) layer=\(win.windowLayer) normal=\(isNormal) frame=\(Int(win.frame.origin.x)),\(Int(win.frame.origin.y)) \(Int(win.frame.width))x\(Int(win.frame.height))")

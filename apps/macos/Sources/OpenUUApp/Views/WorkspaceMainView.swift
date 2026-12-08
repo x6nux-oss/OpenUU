@@ -944,6 +944,32 @@ private struct ActiveSessionQuickPanel: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
+                Picker(
+                    L10n.t("session.video_quality"),
+                    selection: Binding(
+                        get: { session.streamQuality },
+                        set: { session.setStreamQuality($0) }
+                    )
+                ) {
+                    ForEach(ClientStreamQuality.allCases) { quality in
+                        Text(L10n.t(quality.labelKey)).tag(quality)
+                    }
+                }
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .frame(width: 120)
+                .help(L10n.t("session.video_quality"))
+                .disabled(!session.phase.isConnected)
+                if SoftwareVideoCodecEnvironment.isAvailable {
+                    Toggle("4:4:4", isOn: Binding(
+                        get: { session.prefersChroma444 },
+                        set: { session.setPrefersChroma444($0) }
+                    ))
+                    .toggleStyle(.button)
+                    .controlSize(.small)
+                    .help(L10n.t("session.chroma444"))
+                    .disabled(!session.phase.isConnected)
+                }
                 Button {
                     session.isAudioMuted.toggle()
                 } label: {

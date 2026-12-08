@@ -179,7 +179,7 @@ int32_t openuu_send_audio_control(
 );
 
 /// Send adaptive or manual video stream quality preference (Client -> Host).
-/// `quality_mode`: 0=Auto, 1=High, 2=Balanced, 3=Smooth, 4=Low.
+/// `quality_mode`: 0=Auto, 1=High, 2=Balanced, 3=Smooth, 4=Low, 5=Original.
 /// Pass 0 for `max_long_edge` / `max_fps` / `max_bitrate_kbps` to use preset/auto defaults.
 /// Set `hevc_unsupported` to true when the client cannot decode HEVC so the Host locks to H.264.
 int32_t openuu_send_stream_quality(
@@ -190,6 +190,31 @@ int32_t openuu_send_stream_quality(
     uint32_t max_bitrate_kbps,
     bool prefer_hevc,
     bool hevc_unsupported
+);
+
+/// Send stream quality plus decoder capabilities (Client -> Host).
+/// `supports_vp9` / `prefer_444` let the Host negotiate VP9 and 4:4:4 without changing the old ABI.
+int32_t openuu_send_stream_quality_with_codecs(
+    OpenUURuntime *rt,
+    uint32_t quality_mode,
+    uint32_t max_long_edge,
+    uint32_t max_fps,
+    uint32_t max_bitrate_kbps,
+    bool prefer_hevc,
+    bool hevc_unsupported,
+    bool supports_vp9,
+    bool prefer_444
+);
+
+/// Send one receiver-side feedback sample (Client -> Host). Values are clamped by the core.
+int32_t openuu_send_video_feedback(
+    OpenUURuntime *rt,
+    uint32_t window_id,
+    uint32_t received_fps,
+    uint32_t render_queue_ms,
+    uint32_t display_queue_ms,
+    uint32_t skipped_frames,
+    uint32_t renderer_stalls
 );
 
 /// Send a mouse event (Client -> Host). event_type: 0=Move, 1=Down, 2=Up, 3=Drag.

@@ -129,8 +129,22 @@ struct ControlEventMessage: Codable, Sendable {
     let max_bitrate_kbps: UInt32?
     let prefer_hevc: Bool?
     let hevc_unsupported: Bool?
+    let supports_vp9: Bool?
+    let prefer_444: Bool?
+    let oldest_frame_age_ms: UInt32?
+    let video_queue_windows: [VideoQueueWindowSample]?
+    let received_fps: UInt32?
+    let render_queue_ms: UInt32?
+    let display_queue_ms: UInt32?
+    let skipped_frames: UInt32?
+    let renderer_stalls: UInt32?
     let windows: [WindowTopologyItem]?
     let apps: [RemoteAppSummary]?
+}
+
+struct VideoQueueWindowSample: Codable, Sendable {
+    let window_id: UInt32
+    let oldest_frame_age_ms: UInt32
 }
 
 struct EncodedVideoPacket: Sendable {
@@ -141,6 +155,15 @@ struct EncodedVideoPacket: Sendable {
     let width: UInt16
     let height: UInt16
     let data: Data
+    var receivedAtNS: UInt64 = DispatchTime.now().uptimeNanoseconds
+}
+
+struct VideoReceiverFeedback: Codable, Sendable {
+    let receivedFPS: UInt32
+    let renderQueueMs: UInt32
+    let displayQueueMs: UInt32
+    let skippedFrames: UInt32
+    let rendererStalls: UInt32
 }
 
 struct EncodedAudioPacket: Sendable {
@@ -300,6 +323,7 @@ final class OpenUUBridge: @unchecked Sendable {
         openuu_stop_host(runtime)
     }
 
+    @discardableResult
     func sendVideoFrame(
         codec: UInt8,
         flags: UInt8,
@@ -308,9 +332,9 @@ final class OpenUUBridge: @unchecked Sendable {
         width: UInt16,
         height: UInt16,
         data: Data
-    ) {
-        data.withUnsafeBytes { rawBuf in
-            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+    ) -> Bool {
+        return data.withUnsafeBytes { rawBuf in
+            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return false }
             let result = openuu_send_video_frame(
                 runtime,
                 codec,
@@ -325,6 +349,7 @@ final class OpenUUBridge: @unchecked Sendable {
             if ScreenCaptureEngine.videoTraceEnabled {
                 OpenUULogger.shared.debug("VIDEO_TRACE", "enqueue win=\(windowID) pts_us=\(timestampUS) bytes=\(data.count) result=\(result)")
             }
+            return result == 0
         }
     }
 
@@ -361,16 +386,27 @@ final class OpenUUBridge: @unchecked Sendable {
         maxFPS: UInt32 = 0,
         maxBitrateKbps: UInt32 = 0,
         preferHEVC: Bool = true,
-        hevcUnsupported: Bool = false
+        hevcUnsupported: Bool = false,
+        prefer444: Bool = false
     ) {
-        _ = openuu_send_stream_quality(
+        let supportsVP9 = SoftwareVideoCodecEnvironment.isAvailable
+        _ = openuu_send_stream_quality_with_codecs(
             runtime,
             qualityMode,
             maxLongEdge,
             maxFPS,
             maxBitrateKbps,
             preferHEVC && !hevcUnsupported,
-            hevcUnsupported
+            hevcUnsupported,
+            supportsVP9,
+            supportsVP9 && prefer444
+        )
+    }
+
+    func sendVideoFeedback(windowID: UInt32, _ feedback: VideoReceiverFeedback) {
+        _ = openuu_send_video_feedback(
+            runtime, windowID, feedback.receivedFPS, feedback.renderQueueMs,
+            feedback.displayQueueMs, feedback.skippedFrames, feedback.rendererStalls
         )
     }
 

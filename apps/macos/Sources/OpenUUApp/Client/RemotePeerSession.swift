@@ -23,6 +23,28 @@ enum RemoteSessionPhase: Equatable {
     }
 }
 
+enum ClientStreamQuality: UInt32, CaseIterable, Hashable, Identifiable {
+    case auto = 0
+    case standard = 4
+    case hd = 3
+    case superHD = 2
+    case bluRay = 1
+    case original = 5
+
+    var id: UInt32 { rawValue }
+
+    var labelKey: String {
+        switch self {
+        case .auto: "settings.video_quality.auto"
+        case .standard: "settings.video_quality.standard"
+        case .hd: "settings.video_quality.hd"
+        case .superHD: "settings.video_quality.superHD"
+        case .bluRay: "settings.video_quality.bluRay"
+        case .original: "settings.video_quality.original"
+        }
+    }
+}
+
 /// Represents ONE independent remote Host connection so a single OpenUU Client can simultaneously connect to,
 /// monitor, and control MULTIPLE remote Macs side-by-side without window ID or Dock icon collisions!
 @MainActor
@@ -54,6 +76,8 @@ final class RemotePeerSession: ObservableObject, Identifiable {
             }
         }
     }
+    @Published private(set) var streamQuality: ClientStreamQuality = .auto
+    @Published private(set) var prefersChroma444 = false
     @Published var muteHostSpeakers: Bool = true {
         didSet {
             if phase.isConnected {
@@ -162,6 +186,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                     self.phase = .connected
                     self.audioPlayer.setMuted(self.isAudioMuted)
                     self.bridge.sendAudioControl(enabled: !self.isAudioMuted, muteHost: self.muteHostSpeakers)
+                    self.sendVideoPreferences()
                     self.bridge.requestAppList()
                     let remoteDevID = self.bridge.getIdentitySnapshot()?.trusted_peers.first?.device_id ?? ""
                     self.onConnected?(self, rawName, remoteDevID)
@@ -180,6 +205,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                     self.cleanupSessionWindows()
                     self.connectingStartedAt = nil
                     self.phase = .idle
+                    self.resetQualityState()
                     self.onStateMutated?()
                 } else if self.phase.isConnecting {
                     self.onStateMutated?()
@@ -188,7 +214,8 @@ final class RemotePeerSession: ObservableObject, Identifiable {
         }
 
         bridge.onControlEvent = { [weak self] evt in
-            Task { @MainActor [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
                 guard let self else { return }
                 switch evt.type {
                 case "link_quality":
@@ -314,6 +341,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                 default:
                     break
                 }
+                }
             }
         }
 
@@ -365,6 +393,14 @@ final class RemotePeerSession: ObservableObject, Identifiable {
 
     func handleProxyControlMessage(appKey: String, msg: ProxyToParentControl) {
         switch msg.kind {
+        case .videoFeedback:
+            guard phase.isConnected, let windowID = msg.windowID,
+                  windowToDockKey[windowID] == appKey, let feedback = msg.videoFeedback else { return }
+            bridge.sendVideoFeedback(windowID: windowID, feedback)
+        case .requestVideoKeyframe:
+            guard phase.isConnected, let windowID = msg.windowID,
+                  windowToDockKey[windowID] == appKey else { return }
+            bridge.requestKeyframe(windowID: windowID)
         case .mouse:
             guard let winID = msg.windowID, let mType = msg.mouseType else { return }
             if mType == 1 {
@@ -587,6 +623,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
 
     func connect(password: String, autoOpenDesktop: Bool = false) {
         autoOpenFullDesktopOnConnect = autoOpenDesktop
+        resetQualityState()
         connectingStartedAt = Date()
         phase = .connecting
         lastLinkTier = nil
@@ -602,6 +639,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
         cleanupSessionWindows()
         connectingStartedAt = nil
         phase = .idle
+        resetQualityState()
         lastLinkTier = nil
         lastLinkRTT = 0
         linkBadge = ""
@@ -618,6 +656,29 @@ final class RemotePeerSession: ObservableObject, Identifiable {
             statusMessage = L10n.t("status.disconnected")
         }
         broadcastToSessionProxies(ParentToProxyControl(kind: .setLanguage, stringValue: AppLanguageManager.shared.selection.rawValue))
+    }
+
+    func setStreamQuality(_ quality: ClientStreamQuality) {
+        guard streamQuality != quality else { return }
+        streamQuality = quality
+        guard phase.isConnected else { return }
+        sendVideoPreferences()
+    }
+
+    func setPrefersChroma444(_ enabled: Bool) {
+        guard prefersChroma444 != enabled else { return }
+        prefersChroma444 = enabled
+        if phase.isConnected {
+            sendVideoPreferences()
+        }
+    }
+
+    private func sendVideoPreferences() {
+        bridge.sendStreamQuality(qualityMode: streamQuality.rawValue, prefer444: prefersChroma444)
+    }
+
+    private func resetQualityState() {
+        streamQuality = .auto
     }
 
     func clearError() {

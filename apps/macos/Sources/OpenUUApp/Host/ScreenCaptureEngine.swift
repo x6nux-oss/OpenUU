@@ -29,6 +29,31 @@ enum StreamQualityMode: UInt32, Sendable, Equatable {
     case balanced = 2
     case smooth = 3
     case low = 4
+    case original = 5
+}
+
+enum HostVideoQuality: String, CaseIterable, Sendable {
+    case auto, standard, hd, superHD, bluRay, original
+
+    var maxLongEdge: CGFloat? {
+        switch self {
+        case .auto, .original: nil
+        case .standard: 960
+        case .hd: 1280
+        case .superHD: 1920
+        case .bluRay: 2560
+        }
+    }
+
+    var bitrateLimitMbps: Int {
+        switch self {
+        case .auto, .original: 0
+        case .standard: 2
+        case .hd: 3
+        case .superHD: 6
+        case .bluRay: 10
+        }
+    }
 }
 
 struct ClientStreamQualityConfig: Sendable, Equatable {
@@ -38,8 +63,184 @@ struct ClientStreamQualityConfig: Sendable, Equatable {
     var maxBitrateKbps: Int = 0
     var preferHEVC: Bool = false
     var hevcUnsupported: Bool = false
+    var supportsVP9: Bool = false
+    var prefer444: Bool = false
 
     static let `default` = ClientStreamQualityConfig()
+}
+
+/// One feedback sample may carry sender-queue data, receiver stats, or both.
+/// `nil` means the sender queue was not sampled, so it must not affect baseline or recovery.
+struct VideoFeedbackSample: Sendable, Equatable {
+    let queueDelayMs: UInt32?
+    let receivedFPS: UInt32
+    let renderQueueMs: UInt32
+    let displayQueueMs: UInt32
+    let skippedFrames: UInt32
+    let rendererStalls: UInt32
+    private let receiverReported: Bool
+
+    init(
+        queueDelayMs: UInt32? = nil,
+        receivedFPS: UInt32 = 0,
+        renderQueueMs: UInt32 = 0,
+        displayQueueMs: UInt32 = 0,
+        skippedFrames: UInt32 = 0,
+        rendererStalls: UInt32 = 0
+    ) {
+        self.queueDelayMs = queueDelayMs
+        self.receivedFPS = receivedFPS
+        self.renderQueueMs = renderQueueMs
+        self.displayQueueMs = displayQueueMs
+        self.skippedFrames = skippedFrames
+        self.rendererStalls = rendererStalls
+        self.receiverReported = receivedFPS > 0 || renderQueueMs > 0 || displayQueueMs > 0
+            || skippedFrames > 0 || rendererStalls > 0
+    }
+
+    var hasReceiverFeedback: Bool { receiverReported }
+}
+
+/// Sender-side QoS: confirmed queue excess lowers bitrate first, then FPS, then resolution.
+/// Receiver backlog is handled separately and lowers FPS before touching network quality.
+struct VideoQoSState: Sendable {
+    static let queueExcessThresholdMs: UInt32 = 120
+    static let confirmations = 3
+    static let recoveryConfirmations = 3
+    static let holdSamples = 6
+
+    private(set) var bitrateScale = 1.0
+    private(set) var fpsScale = 1.0
+    private(set) var resolutionScale = 1.0
+    private(set) var receiverFPSScale = 1.0
+    private(set) var networkSampleCount = 0
+
+    private var networkBadSamples = 0
+    private var networkGoodSamples = 0
+    private var holdRemaining = 0
+    private var receiverBadSamples = 0
+    private var receiverGoodSamples = 0
+
+    @discardableResult
+    mutating func ingest(_ sample: VideoFeedbackSample) -> Bool {
+        var changed = false
+        if let queueDelayMs = sample.queueDelayMs {
+            networkSampleCount += 1
+            if queueDelayMs >= Self.queueExcessThresholdMs {
+                networkGoodSamples = 0
+                networkBadSamples += 1
+                if networkBadSamples >= Self.confirmations {
+                    networkBadSamples = 0
+                    holdRemaining = Self.holdSamples
+                    changed = reduceNetworkQuality()
+                }
+            } else {
+                networkBadSamples = 0
+                if holdRemaining > 0 {
+                    holdRemaining -= 1
+                } else {
+                    networkGoodSamples += 1
+                    if networkGoodSamples >= Self.recoveryConfirmations {
+                        networkGoodSamples = 0
+                        changed = recoverNetworkQuality() || changed
+                    }
+                }
+            }
+        }
+
+        guard sample.hasReceiverFeedback else { return changed }
+        let receiverBad = sample.rendererStalls > 0
+            || sample.skippedFrames > 0
+            || sample.displayQueueMs >= 180
+            || sample.renderQueueMs >= 320
+        let receiverGood = sample.rendererStalls == 0
+            && sample.skippedFrames == 0
+            && sample.displayQueueMs < 80
+            && sample.renderQueueMs < 120
+        if receiverBad {
+            receiverGoodSamples = 0
+            receiverBadSamples += 1
+            if receiverBadSamples >= Self.confirmations {
+                receiverBadSamples = 0
+                receiverFPSScale = max(0.5, receiverFPSScale * 0.8)
+                changed = true
+            }
+        } else if receiverGood {
+            receiverBadSamples = 0
+            receiverGoodSamples += 1
+            if receiverGoodSamples >= Self.recoveryConfirmations {
+                receiverGoodSamples = 0
+                if receiverFPSScale < 1 {
+                    receiverFPSScale = min(1, receiverFPSScale / 0.8)
+                    changed = true
+                }
+            }
+        }
+        return changed
+    }
+
+    private mutating func reduceNetworkQuality() -> Bool {
+        if bitrateScale > 0.56 {
+            bitrateScale = max(0.45, bitrateScale * 0.78)
+        } else if fpsScale > 0.55 {
+            fpsScale = max(0.5, fpsScale * 0.8)
+        } else if resolutionScale > 0.55 {
+            resolutionScale = max(0.5, resolutionScale * 0.85)
+        } else {
+            return false
+        }
+        return true
+    }
+
+    private mutating func recoverNetworkQuality() -> Bool {
+        if resolutionScale < 1 {
+            resolutionScale = min(1, resolutionScale / 0.85)
+        } else if fpsScale < 1 {
+            fpsScale = min(1, fpsScale / 0.8)
+        } else if bitrateScale < 1 {
+            bitrateScale = min(1, bitrateScale / 0.78)
+        } else {
+            return false
+        }
+        return true
+    }
+}
+
+/// Bounded retries for cached-frame refreshes. Delivery is accepted only for the current token.
+struct StaticRefreshState: Sendable {
+    static let maxAttempts = 3
+    private(set) var attempts = 0
+    private(set) var pendingToken: UInt64?
+    private var nextToken: UInt64 = 0
+
+    var hasPending: Bool { pendingToken != nil }
+
+    mutating func begin() -> UInt64? {
+        guard pendingToken == nil, attempts < Self.maxAttempts else { return nil }
+        attempts += 1
+        nextToken &+= 1
+        pendingToken = nextToken
+        return nextToken
+    }
+
+    @discardableResult
+    mutating func delivered(_ token: UInt64) -> Bool {
+        guard pendingToken == token else { return false }
+        pendingToken = nil
+        attempts = 0
+        return true
+    }
+
+    mutating func timedOut(_ token: UInt64) -> Bool {
+        guard pendingToken == token else { return false }
+        pendingToken = nil
+        return attempts < Self.maxAttempts
+    }
+
+    mutating func cancel() {
+        pendingToken = nil
+        attempts = 0
+    }
 }
 
 /// Captures a single macOS window via ScreenCaptureKit and hardware-encodes frames via VideoToolbox (H.264 / HEVC Annex-B).
@@ -50,6 +251,12 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     }
     private var stream: SCStream?
     private var compressionSession: VTCompressionSession?
+    private var softwareEncoder: SoftwareVideoEncoder?
+    private var softwareChroma: SoftwareVideoChroma?
+    private var softwareFallback = false
+    private var softwareUnavailable = false
+    private var lastSoftwarePTS: UInt64 = 0
+    private var encoderGeneration: UInt64 = 0
     private var encoderCache: [String: VTCompressionSession] = [:]
     private var activeEncoderWidth: Int32 = 0
     private var activeEncoderHeight: Int32 = 0
@@ -68,11 +275,16 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     private var isNativeMenuPopover: Bool = false
     private var hasDetectedAlphaTrim: Bool = false
     private var captureScaleFactor: CGFloat = 2.0
+    var usesVirtualDisplayHiDPI = false
     var dynamicResolutionEnabled: Bool = true
     var hiDPIDownsamplingEnabled = false
+    private var hiDPIDownsampler = HiDPIDownsampler()
     var networkTier: StreamNetworkTier = .lan
     var linkRTTMs: UInt32 = 0
     var clientQuality: ClientStreamQualityConfig = .default
+    var hostVideoQuality: HostVideoQuality = .auto
+    var hostBitrateLimitMbps = 0
+    private(set) var qosState = VideoQoSState()
     private var congestionLevel: Int = 0
     private var congestionDecayWorkItem: DispatchWorkItem?
     private var activeEncoderUsingHEVC: Bool = false
@@ -81,12 +293,51 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     private var lastEncodedPixelBuffer: CVPixelBuffer?
     private var lastEncodedPTS: CMTime = .invalid
     private var encodedFrameCount: UInt64 = 0
+    private var hasDeliveredFrame = false
     private var resizeDropBudget: Int = 0
-    private var expectedCaptureWidth: Int = 0
-    private var expectedCaptureHeight: Int = 0
+    private var expectedEncodeWidth: Int = 0
+    private var expectedEncodeHeight: Int = 0
     private var idleRefineWorkItem: DispatchWorkItem?
+    private var staticRefreshWorkItem: DispatchWorkItem?
+    private var staticRefreshState = StaticRefreshState()
 
-    var onEncodedFrame: ((_ codec: UInt8, _ flags: UInt8, _ windowID: UInt32, _ ptsUS: UInt64, _ width: UInt16, _ height: UInt16, _ data: Data) -> Void)?
+    var onEncodedFrame: ((_ codec: UInt8, _ flags: UInt8, _ windowID: UInt32, _ ptsUS: UInt64, _ width: UInt16, _ height: UInt16, _ data: Data) -> Bool)?
+
+    private var canUseVP9: Bool {
+        clientQuality.supportsVP9 && SoftwareVideoCodecEnvironment.isAvailable && !isFloatingPopover && !softwareUnavailable
+    }
+
+    private var requestedSoftwareChroma: SoftwareVideoChroma? {
+        guard canUseVP9 else { return nil }
+        if clientQuality.prefer444 { return .yuv444 }
+        return softwareFallback ? .yuv420 : nil
+    }
+
+    private var needsBGRACapture: Bool {
+        (isFloatingPopover && !isNativeMenuPopover) || softwareChroma == .yuv444
+    }
+
+    private var backingScale: CGFloat {
+        usesVirtualDisplayHiDPI ? 2 : max(1, captureScaleFactor)
+    }
+
+    private var usesHiDPISupersampling: Bool {
+        !isFloatingPopover && (usesVirtualDisplayHiDPI || (hiDPIDownsamplingEnabled && backingScale > 1))
+    }
+
+    func effectiveCaptureDimensions(for logicalSize: CGSize, encoding: (w: Int, h: Int)) -> (w: Int, h: Int) {
+        guard usesHiDPISupersampling else { return encoding }
+        return Self.ensureMinimumEncodeDimensions(
+            width: Int((logicalSize.width * backingScale).rounded()),
+            height: Int((logicalSize.height * backingScale).rounded()),
+            isPopover: false
+        )
+    }
+
+    private func applyCapturePixelFormat(_ config: SCStreamConfiguration) {
+        config.pixelFormat = needsBGRACapture ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        Self.applyCanonicalSRGBStreamConfig(config, isBGRA: needsBGRACapture)
+    }
     var onContentInsetDetected: ((_ windowID: UInt32, _ insetOrigin: CGPoint, _ croppedLogicalSize: CGSize) -> Void)?
 
     /// Ensures small floating popovers/context menus meet hardware H.264/HEVC encoder & decoder minimum dimensions.
@@ -101,10 +352,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         return (w, h)
     }
 
-    /// Computes steady, non-oscillating pixel dimensions for capture & H.264/HEVC encoding.
+    /// Computes steady pixel dimensions for encoding.
     /// Preserves native 2x Retina / 1x physical backing resolution up to clean tier & client-quality budgets.
-    private func effectiveEncodeDimensions(for logicalSize: CGSize) -> (w: Int, h: Int) {
-        let baseScale = max(1.0, captureScaleFactor)
+    func effectiveEncodeDimensions(for logicalSize: CGSize) -> (w: Int, h: Int) {
+        let baseScale = backingScale
         let nativeW = max(2.0, logicalSize.width * baseScale)
         let nativeH = max(2.0, logicalSize.height * baseScale)
 
@@ -118,7 +369,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             if dynamicResolutionEnabled {
                 switch networkTier {
                 case .lan:
-                    targetMaxPx = 3200.0
+                    let wantsOriginal = hostVideoQuality == .original || clientQuality.mode == .original
+                    targetMaxPx = wantsOriginal ? 3840.0 : 3200.0
                 case .wanDirect:
                     if linkRTTMs >= 140 || congestionLevel >= 2 {
                         targetMaxPx = 1280.0
@@ -146,7 +398,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             }
 
             switch clientQuality.mode {
-            case .auto:
+            case .auto, .original:
                 if congestionLevel >= 2 {
                     targetMaxPx = min(targetMaxPx, 1280.0)
                 } else if congestionLevel == 1 {
@@ -165,15 +417,22 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             if clientQuality.maxLongEdge > 0 {
                 targetMaxPx = min(targetMaxPx, CGFloat(max(640, clientQuality.maxLongEdge)))
             }
+            if let hostLimit = hostVideoQuality.maxLongEdge {
+                targetMaxPx = min(targetMaxPx, hostLimit)
+            }
 
             var outputScale = min(1, targetMaxPx / max(nativeW, nativeH))
+            if usesHiDPISupersampling {
+                outputScale = min(outputScale, 1 / baseScale)
+            }
             if hiDPIDownsamplingEnabled {
-                // Public option contract: fit the whole image within 1080p while preserving aspect ratio.
-                // A 16:10 Retina/virtual display therefore encodes 1728×1080.
                 let isLandscape = nativeW >= nativeH
                 let maxWidth: CGFloat = isLandscape ? 1920 : 1080
                 let maxHeight: CGFloat = isLandscape ? 1080 : 1920
                 outputScale = min(outputScale, maxWidth / nativeW, maxHeight / nativeH)
+            }
+            if qosState.resolutionScale < 1 {
+                outputScale *= qosState.resolutionScale
             }
             rawW = max(2, Int((nativeW * outputScale).rounded()) & ~1)
             rawH = max(2, Int((nativeH * outputScale).rounded()) & ~1)
@@ -202,14 +461,15 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         return reportedScale
     }
 
-    private func effectiveTargetFPS(baseFPS: Int) -> Int {
+    func effectiveTargetFPS(baseFPS: Int) -> Int {
+        let requested = baseFPS == 0 ? Int.max : max(20, baseFPS)
         var tierCap: Int
         switch networkTier {
         case .lan:
-            tierCap = max(20, min(60, baseFPS))
+            tierCap = requested
         case .wanDirect:
             let cap = (linkRTTMs >= 95 || congestionLevel >= 1) ? 30 : 45
-            tierCap = max(20, min(cap, baseFPS))
+            tierCap = min(cap, requested)
         case .wanRelay:
             let cap: Int
             if linkRTTMs >= 250 || congestionLevel >= 2 {
@@ -219,28 +479,26 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             } else {
                 cap = 24
             }
-            tierCap = min(cap, max(15, baseFPS))
+            tierCap = min(cap, requested)
         }
 
-        switch clientQuality.mode {
-        case .auto:
-            if congestionLevel >= 2 {
-                tierCap = min(tierCap, 24)
-            }
-        case .high:
-            tierCap = min(tierCap, 60)
-        case .balanced:
-            tierCap = min(tierCap, 45)
-        case .smooth:
-            tierCap = min(tierCap, 30)
-        case .low:
+        if congestionLevel >= 2 {
             tierCap = min(tierCap, 24)
         }
 
         if clientQuality.maxFPS > 0 {
             tierCap = min(tierCap, max(15, clientQuality.maxFPS))
         }
-        return max(15, tierCap)
+        let qosFPSScale = qosState.fpsScale * qosState.receiverFPSScale
+        if qosFPSScale < 0.999 {
+            let finiteCap = tierCap == Int.max ? 120 : tierCap
+            tierCap = max(15, Int((Double(finiteCap) * qosFPSScale).rounded()))
+        }
+        return tierCap == Int.max ? 0 : max(15, tierCap)
+    }
+
+    private func captureFrameInterval(fps: Int) -> CMTime {
+        return fps == 0 ? .zero : CMTime(value: 1, timescale: CMTimeScale(fps))
     }
 
     func startCapture(
@@ -269,6 +527,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.lastEncodedPixelBuffer = nil
         self.lastEncodedPTS = .invalid
         self.encodedFrameCount = 0
+        self.hasDeliveredFrame = false
         self.resizeDropBudget = 0
         let pixelScale = Self.effectivePixelScale(containing: window.frame, reported: filterScale)
         self.captureScaleFactor = min(scaleFactor, pixelScale)
@@ -282,24 +541,21 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.forceNextKeyframe = true
 
         let (encW, encH) = effectiveEncodeDimensions(for: window.frame.size)
-        self.expectedCaptureWidth = encW
-        self.expectedCaptureHeight = encH
+        self.expectedEncodeWidth = encW
+        self.expectedEncodeHeight = encH
         try activateEncoder(width: Int32(encW), height: Int32(encH), fps: fps)
 
         let effFPS = effectiveTargetFPS(baseFPS: fps)
-        let useBGRA = isFloatingPopover && !isNativeMenuPopover
         let config = SCStreamConfiguration()
-        config.width = encW
-        config.height = encH
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(effFPS))
+        let capture = effectiveCaptureDimensions(for: window.frame.size, encoding: (encW, encH))
+        config.width = capture.w
+        config.height = capture.h
+        config.minimumFrameInterval = captureFrameInterval(fps: effFPS)
         // For custom floating popovers (`0 < windowLayer < 100`, e.g. WeChat emoji picker), use BGRA so we can
         // auto-trim transparent custom shadow margins! For native menus (`>= 100`) and normal windows, use `420f`.
-        config.pixelFormat = useBGRA
-            ? kCVPixelFormatType_32BGRA
-            : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        Self.applyCanonicalSRGBStreamConfig(config, isBGRA: useBGRA)
+        applyCapturePixelFormat(config)
         config.showsCursor = false
-        config.queueDepth = 6
+        config.queueDepth = usesHiDPISupersampling ? 3 : 6
         config.scalesToFit = true
         if #available(macOS 14.0, *) {
             // Always force `.best` so ScreenCaptureKit samples from the crisp 2x Retina backing store instead of
@@ -311,7 +567,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             config.ignoreGlobalClipSingleWindow = true
             // Keep opaque backing for normal windows and native `NSMenu` context menus; keep transparent
             // only for custom app popovers (`0 < windowLayer < 100`) until shadow-trim check completes.
-            config.shouldBeOpaque = !useBGRA
+            config.shouldBeOpaque = !isFloatingPopover || isNativeMenuPopover
             config.presenterOverlayPrivacyAlertSetting = .never
         }
         if #available(macOS 14.2, *) {
@@ -345,7 +601,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard let self else { return }
                 let needsInitialFallback: Bool = self.captureQueue.sync {
-                    self.stream === scStream && self.encodedFrameCount == 0
+                    self.stream === scStream && !self.hasDeliveredFrame
                 }
                 guard needsInitialFallback else { return }
                 if let shotBuffer = try? await SCScreenshotManager.captureSampleBuffer(
@@ -354,7 +610,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
                 ) {
                     let wrapped = SendableSampleBuffer(value: shotBuffer)
                     self.captureQueue.async { [weak self] in
-                        guard let self, self.stream === scStream, self.encodedFrameCount == 0 else { return }
+                        guard let self, self.stream === scStream, !self.hasDeliveredFrame else { return }
                         self.forceNextKeyframe = true
                         self.encodeCapturedSampleBuffer(wrapped.value, ignoreIdleStatus: true)
                     }
@@ -396,6 +652,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.lastEncodedPixelBuffer = nil
         self.lastEncodedPTS = .invalid
         self.encodedFrameCount = 0
+        self.hasDeliveredFrame = false
         self.resizeDropBudget = 0
         let pixelScale = Self.effectivePixelScale(
             containing: CGDisplayBounds(display.displayID),
@@ -412,19 +669,19 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.forceNextKeyframe = true
 
         let (encW, encH) = effectiveEncodeDimensions(for: logicalSize)
-        self.expectedCaptureWidth = encW
-        self.expectedCaptureHeight = encH
+        self.expectedEncodeWidth = encW
+        self.expectedEncodeHeight = encH
         try activateEncoder(width: Int32(encW), height: Int32(encH), fps: fps)
 
         let effFPS = effectiveTargetFPS(baseFPS: fps)
         let config = SCStreamConfiguration()
-        config.width = encW
-        config.height = encH
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(effFPS))
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        Self.applyCanonicalSRGBStreamConfig(config, isBGRA: false)
+        let capture = effectiveCaptureDimensions(for: logicalSize, encoding: (encW, encH))
+        config.width = capture.w
+        config.height = capture.h
+        config.minimumFrameInterval = captureFrameInterval(fps: effFPS)
+        applyCapturePixelFormat(config)
         config.showsCursor = false
-        config.queueDepth = 6
+        config.queueDepth = usesHiDPISupersampling ? 3 : 6
         config.scalesToFit = true
         if #available(macOS 14.0, *) {
             config.captureResolution = .best
@@ -450,10 +707,12 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         }
     }
 
-    func updateWindowLogicalSize(_ logicalSize: CGSize) {
+    func updateWindowLogicalSize(_ logicalSize: CGSize, usesVirtualDisplayHiDPI: Bool) {
         captureQueue.async { [weak self] in
             guard let self else { return }
-            self.handleDetectedWindowLogicalSize(logicalSize, fps: self.currentFPS)
+            let hiDPIChanged = self.usesVirtualDisplayHiDPI != usesVirtualDisplayHiDPI
+            self.usesVirtualDisplayHiDPI = usesVirtualDisplayHiDPI
+            self.handleDetectedWindowLogicalSize(logicalSize, fps: self.currentFPS, forceReconfigure: hiDPIChanged)
         }
     }
 
@@ -487,8 +746,9 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.encodedHeight = UInt16(reportedH)
 
         let (encW, encH) = effectiveEncodeDimensions(for: newLogicalSize)
+        let capture = effectiveCaptureDimensions(for: newLogicalSize, encoding: (encW, encH))
         guard encW != Int(self.activeEncoderWidth) || encH != Int(self.activeEncoderHeight) ||
-              encW != self.expectedCaptureWidth || encH != self.expectedCaptureHeight || forceReconfigure else { return }
+              capture.w != cfg.width || capture.h != cfg.height || forceReconfigure else { return }
 
         if isFloatingPopover {
             self.pixelCropRect = nil
@@ -496,15 +756,23 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             self.hasDetectedAlphaTrim = isNativeMenuPopover
             self.resizeDropBudget = sizeChanged ? 6 : 0
         }
-        self.expectedCaptureWidth = encW
-        self.expectedCaptureHeight = encH
+        self.expectedEncodeWidth = encW
+        self.expectedEncodeHeight = encH
         self.forceNextKeyframe = true
-        cfg.width = encW
-        cfg.height = encH
+        self.cancelStaticRefresh()
+        cfg.width = capture.w
+        self.idleRefineWorkItem?.cancel()
+        self.lastEncodedPixelBuffer = nil
+        cfg.height = capture.h
+        cfg.queueDepth = usesHiDPISupersampling ? 3 : 6
+        cfg.minimumFrameInterval = captureFrameInterval(fps: effectiveTargetFPS(baseFPS: fps))
         self.invalidateAllEncoders()
         try? self.activateEncoder(width: Int32(encW), height: Int32(encH), fps: fps)
-        Task {
-            try? await stream.updateConfiguration(cfg)
+        applyCapturePixelFormat(cfg)
+        Task { [weak self] in
+            if (try? await stream.updateConfiguration(cfg)) != nil {
+                self?.requestKeyframe()
+            }
         }
     }
 
@@ -532,7 +800,19 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     func setClientQuality(_ quality: ClientStreamQualityConfig) {
         captureQueue.async { [weak self] in
             guard let self, self.clientQuality != quality else { return }
+            if self.clientQuality.supportsVP9 != quality.supportsVP9 || self.clientQuality.prefer444 != quality.prefer444 {
+                self.softwareUnavailable = false
+            }
             self.clientQuality = quality
+            self.reconcileLiveStreamParameters()
+        }
+    }
+
+    func setHostVideoQuality(_ quality: HostVideoQuality, bitrateLimitMbps: Int) {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            self.hostVideoQuality = quality
+            self.hostBitrateLimitMbps = bitrateLimitMbps
             self.reconcileLiveStreamParameters()
         }
     }
@@ -556,11 +836,17 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         }
     }
 
+    func handleVideoFeedback(_ sample: VideoFeedbackSample) {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            if self.qosState.ingest(sample) {
+                self.reconcileLiveStreamParameters()
+            }
+        }
+    }
+
     private func reconcileLiveStreamParameters() {
         let effFPS = effectiveTargetFPS(baseFPS: currentFPS)
-        if let cfg = currentConfig {
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(effFPS))
-        }
         let wantHEVC = !clientQuality.hevcUnsupported && !isFloatingPopover && (
             networkTier.prefersHEVC ||
             clientQuality.preferHEVC ||
@@ -568,14 +854,22 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             clientQuality.mode == .low
         )
         let (encW, encH) = effectiveEncodeDimensions(for: lastTrackedSize)
+        if let cfg = currentConfig {
+            cfg.minimumFrameInterval = captureFrameInterval(fps: effFPS)
+        }
+        let encodingModeChanged = (softwareEncoder == nil && compressionSession == nil) || requestedSoftwareChroma != softwareChroma
         let dimsOrCodecChanged =
-            encW != Int(activeEncoderWidth) ||
-            encH != Int(activeEncoderHeight) ||
-            wantHEVC != activeEncoderUsingHEVC
+            encW != expectedEncodeWidth || encH != expectedEncodeHeight ||
+            encodingModeChanged ||
+            (softwareEncoder == nil && wantHEVC != activeEncoderUsingHEVC)
 
         if dimsOrCodecChanged {
-            handleDetectedWindowLogicalSize(lastTrackedSize, fps: effFPS, forceReconfigure: true)
+            handleDetectedWindowLogicalSize(lastTrackedSize, fps: currentFPS, forceReconfigure: true)
         } else {
+            if let softwareEncoder {
+                let bitrate = computeTargetBitrate(width: activeEncoderWidth, height: activeEncoderHeight, fps: effFPS)
+                softwareEncoder.setBitrate(kbps: bitrate / 1_000)
+            }
             if let session = compressionSession, activeEncoderWidth > 0, activeEncoderHeight > 0 {
                 applyDynamicBitrateProperties(
                     session: session,
@@ -593,24 +887,11 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     func setTargetFPS(_ fps: Int) {
-        let clamped = max(20, min(60, fps))
+        let clamped = fps == 0 ? 0 : max(20, min(120, fps))
         captureQueue.async { [weak self] in
             guard let self, self.currentFPS != clamped else { return }
             self.currentFPS = clamped
-            let effFPS = self.effectiveTargetFPS(baseFPS: clamped)
-            guard let stream = self.stream, let cfg = self.currentConfig else { return }
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(effFPS))
-            if let session = self.compressionSession, self.activeEncoderWidth > 0, self.activeEncoderHeight > 0 {
-                self.applyDynamicBitrateProperties(
-                    session: session,
-                    width: self.activeEncoderWidth,
-                    height: self.activeEncoderHeight,
-                    fps: effFPS
-                )
-            }
-            Task {
-                try? await stream.updateConfiguration(cfg)
-            }
+            self.reconcileLiveStreamParameters()
         }
     }
 
@@ -619,19 +900,19 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         let peakBytesPerSec = max(60_000, Int(Double(targetBitrate) / 8.0 * 1.6))
         let dataRateLimits = [peakBytesPerSec as CFNumber, 1 as CFNumber] as CFArray
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (fps * 60) as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: ((fps == 0 ? 120 : fps) * 60) as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: targetBitrate as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits)
     }
 
-    private func computeTargetBitrate(width: Int32, height: Int32, fps: Int) -> Int {
+    func computeTargetBitrate(width: Int32, height: Int32, fps: Int) -> Int {
         let pixels = Int(width) * Int(height)
-        let fpsFactor = 0.25 + 0.75 * (Double(max(20, min(60, fps))) / 60.0)
+        let fpsFactor = 0.25 + 0.75 * (Double(fps == 0 ? 120 : max(20, min(120, fps))) / 60.0)
         var bps: Int
         switch networkTier {
         case .lan:
             let base60 = min(16_000_000, max(6_000_000, Int(Double(pixels) * 4.2)))
-            bps = max(4_000_000, Int(Double(base60) * fpsFactor))
+            bps = min(16_000_000, max(4_000_000, Int(Double(base60) * fpsFactor)))
         case .wanDirect:
             let base45 = min(6_500_000, max(2_400_000, Int(Double(pixels) * 2.1)))
             bps = max(1_800_000, Int(Double(base45) * fpsFactor))
@@ -641,7 +922,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         }
 
         switch clientQuality.mode {
-        case .auto:
+        case .auto, .original:
             if networkTier == .wanRelay && linkRTTMs >= 250 {
                 bps = min(bps, 1_300_000)
             } else if linkRTTMs >= 160 {
@@ -667,9 +948,13 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         } else if congestionLevel >= 2 {
             bps = Int(Double(bps) * 0.58)
         }
+        bps = Int(Double(bps) * qosState.bitrateScale)
 
         if clientQuality.maxBitrateKbps > 0 {
             bps = min(bps, max(350_000, clientQuality.maxBitrateKbps * 1_000))
+        }
+        for limit in [hostVideoQuality.bitrateLimitMbps, hostBitrateLimitMbps] where limit > 0 {
+            bps = min(bps, limit * 1_000_000)
         }
         return max(350_000, bps)
     }
@@ -679,11 +964,15 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     private func invalidateAllEncoders() {
+        encoderGeneration &+= 1
+        cancelStaticRefresh()
         for session in encoderCache.values {
             VTCompressionSessionInvalidate(session)
         }
         encoderCache.removeAll()
         compressionSession = nil
+        softwareEncoder = nil
+        softwareChroma = nil
         activeEncoderWidth = 0
         activeEncoderHeight = 0
     }
@@ -693,11 +982,14 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         session: VTCompressionSession,
         imageBuffer: CVPixelBuffer,
         presentationTimeStamp: CMTime,
-        frameProperties: CFDictionary?
+        frameProperties: CFDictionary?,
+        refreshToken: UInt64? = nil,
+        allowRecovery: Bool = true
     ) -> OSStatus {
         let startedAt = Self.videoTraceEnabled ? DispatchTime.now().uptimeNanoseconds : 0
         let reportedWidth = encodedWidth
         let reportedHeight = encodedHeight
+        let generation = encoderGeneration
         return VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: imageBuffer,
@@ -706,13 +998,32 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             frameProperties: frameProperties,
             infoFlagsOut: nil
         ) { [weak self] status, _, sampleBuffer in
-            guard status == noErr, let sampleBuffer, let self else { return }
+            guard let self else { return }
+            if status != noErr {
+                guard allowRecovery else { return }
+                self.captureQueue.async { [weak self] in
+                    guard let self, self.encoderGeneration == generation,
+                          let buffer = self.lastEncodedPixelBuffer else { return }
+                    if let refreshToken, self.staticRefreshState.pendingToken != refreshToken { return }
+                    self.recoverFromHardwareEncoderFailure(buffer, pts: self.lastEncodedPTS)
+                }
+                return
+            }
+            guard let sampleBuffer else { return }
             if startedAt != 0 {
                 let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
                 let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
                 OpenUULogger.shared.debug("VIDEO_TRACE", "encode win=\(self.targetWindowID) pts_s=\(pts) elapsed_ms=\(elapsed)")
             }
-            self.handleEncodedSampleBuffer(sampleBuffer, reportedWidth: reportedWidth, reportedHeight: reportedHeight)
+            let wrapped = SendableSampleBuffer(value: sampleBuffer)
+            self.captureQueue.async { [weak self] in
+                guard let self, self.encoderGeneration == generation else { return }
+                if let refreshToken, self.staticRefreshState.pendingToken != refreshToken { return }
+                let delivered = self.handleEncodedSampleBuffer(wrapped.value, reportedWidth: reportedWidth, reportedHeight: reportedHeight)
+                if let refreshToken, delivered {
+                    self.finishStaticRefresh(refreshToken)
+                }
+            }
         }
     }
 
@@ -723,24 +1034,13 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     private func requestKeyframeOnQueue() {
+        cancelStaticRefresh()
         self.forceNextKeyframe = true
         // Static windows and right-click context menus stop emitting SCStream frames once painted (.idle).
         // Immediately re-encode the latest captured buffer as an IDR keyframe so newly attached client surfaces
         // render static menus and dialogs instantaneously without waiting for screen damage!
-        if let session = self.compressionSession, let buf = self.lastEncodedPixelBuffer {
-            self.forceNextKeyframe = false
-            let baseSec = (self.lastEncodedPTS.isValid && self.lastEncodedPTS.timescale > 0)
-                ? self.lastEncodedPTS.seconds
-                : CFAbsoluteTimeGetCurrent()
-            let nextPTS = CMTime(seconds: baseSec + 0.002, preferredTimescale: 1_000_000)
-            self.lastEncodedPTS = nextPTS
-            let props = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
-            self.encodeFrame(
-                session: session,
-                imageBuffer: buf,
-                presentationTimeStamp: nextPTS,
-                frameProperties: props
-            )
+        if lastEncodedPixelBuffer != nil {
+            startStaticRefreshAttempt()
         } else if let activeStream = self.stream,
                   let filter = self.currentFilter,
                   let cfg = self.currentConfig {
@@ -761,6 +1061,50 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         }
     }
 
+    private func cancelStaticRefresh() {
+        staticRefreshWorkItem?.cancel()
+        staticRefreshWorkItem = nil
+        staticRefreshState.cancel()
+    }
+
+    private func beginIdleStaticRefresh() {
+        cancelStaticRefresh()
+        startStaticRefreshAttempt()
+    }
+
+    private func finishStaticRefresh(_ token: UInt64) {
+        if staticRefreshState.delivered(token) {
+            staticRefreshWorkItem?.cancel()
+            staticRefreshWorkItem = nil
+        }
+    }
+
+    private func startStaticRefreshAttempt() {
+        guard let buffer = lastEncodedPixelBuffer, softwareEncoder != nil || compressionSession != nil,
+              let token = staticRefreshState.begin() else { return }
+        let baseSec = (lastEncodedPTS.isValid && lastEncodedPTS.timescale > 0)
+            ? lastEncodedPTS.seconds
+            : CFAbsoluteTimeGetCurrent()
+        let nextPTS = CMTime(seconds: baseSec + 0.016, preferredTimescale: 1_000_000)
+        lastEncodedPTS = nextPTS
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.staticRefreshState.timedOut(token) else { return }
+            self.startStaticRefreshAttempt()
+        }
+        staticRefreshWorkItem = timeout
+        captureQueue.asyncAfter(deadline: .now() + .milliseconds(350), execute: timeout)
+        forceNextKeyframe = false
+        if softwareEncoder != nil {
+            if encodeSoftwareFrame(buffer, pts: nextPTS, forceKeyframe: true) {
+                finishStaticRefresh(token)
+            }
+        } else if let session = compressionSession {
+            let props = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+            encodeFrame(session: session, imageBuffer: buffer, presentationTimeStamp: nextPTS,
+                        frameProperties: props, refreshToken: token)
+        }
+    }
+
     func stopCapture() async {
         currentFilter = nil
         currentConfig = nil
@@ -772,16 +1116,22 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             self.congestionDecayWorkItem?.cancel()
             self.congestionDecayWorkItem = nil
             self.congestionLevel = 0
+            self.cancelStaticRefresh()
             self.idleRefineWorkItem?.cancel()
             self.idleRefineWorkItem = nil
             self.lastEncodedPixelBuffer = nil
             self.croppedPixelBuffer = nil
+            self.hiDPIDownsampler = HiDPIDownsampler()
             self.invalidateAllEncoders()
         }
     }
 
     private func activateEncoder(width: Int32, height: Int32, fps: Int, forceH264: Bool = false) throws {
         let effFPS = effectiveTargetFPS(baseFPS: fps)
+        if let chroma = requestedSoftwareChroma {
+            if activateSoftwareEncoder(width: width, height: height, fps: effFPS, chroma: chroma) { return }
+            softwareUnavailable = true
+        }
         // Always prefer universally-compatible H.264 for compact floating popovers/context menus so small
         // menu dimensions never hit hardware HEVC minimum-dimension quirks on Apple Silicon or mobile decoders.
         let wantHEVC = !forceH264 && !clientQuality.hevcUnsupported && !isFloatingPopover && (
@@ -837,6 +1187,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             )
         }
         guard status == noErr, let session else {
+            if canUseVP9, activateSoftwareEncoder(width: width, height: height, fps: effFPS, chroma: .yuv420) {
+                softwareFallback = true
+                return
+            }
             throw NSError(domain: "OpenUUEncoder", code: Int(status))
         }
 
@@ -864,6 +1218,56 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.activeEncoderUsingHEVC = usingHEVC
     }
 
+    private func activateSoftwareEncoder(width: Int32, height: Int32, fps: Int, chroma: SoftwareVideoChroma) -> Bool {
+        let bitrate = computeTargetBitrate(width: width, height: height, fps: fps)
+        let config = SoftwareVideoEncoder.Configuration(width: Int(width), height: Int(height),
+            fps: fps == 0 ? 60 : fps, bitrateKbps: bitrate / 1_000, chroma: chroma)
+        guard let encoder = try? SoftwareVideoEncoder(configuration: config) else { return false }
+        softwareEncoder = encoder
+        softwareChroma = chroma
+        activeEncoderWidth = width
+        activeEncoderHeight = height
+        lastSoftwarePTS = 0
+        return true
+    }
+
+    private func encodeSoftwareFrame(_ buffer: CVPixelBuffer, pts: CMTime, forceKeyframe: Bool) -> Bool {
+        guard let softwareEncoder, pts.seconds.isFinite,
+              CVPixelBufferGetWidth(buffer) == Int(activeEncoderWidth),
+              CVPixelBufferGetHeight(buffer) == Int(activeEncoderHeight),
+              softwareChroma != .yuv444 || CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return false }
+        lastSoftwarePTS = max(lastSoftwarePTS + 1, UInt64(max(0, pts.seconds * 1_000_000)))
+        guard let frame = softwareEncoder.encode(pixelBuffer: buffer, presentationTimeUS: lastSoftwarePTS, forceKeyframe: forceKeyframe),
+              let chroma = softwareChroma,
+              let payload = SoftwareVP9Wire.payload(width: Int(activeEncoderWidth), height: Int(activeEncoderHeight),
+                  bitstream: frame.data, chroma: chroma) else { return false }
+        let flags = SoftwareVP9Wire.flags(chroma: chroma) | (frame.isKeyframe ? 1 : 0)
+        let delivered = onEncodedFrame?(SoftwareVP9Wire.codecID, flags, targetWindowID,
+            frame.presentationTimeUS, encodedWidth, encodedHeight, payload) ?? false
+        if delivered { hasDeliveredFrame = true }
+        return delivered
+    }
+
+    func recoverFromHardwareEncoderFailure(_ buffer: CVPixelBuffer, pts: CMTime) {
+        let width = activeEncoderWidth > 0 ? activeEncoderWidth : Int32(CVPixelBufferGetWidth(buffer) & ~1)
+        let height = activeEncoderHeight > 0 ? activeEncoderHeight : Int32(CVPixelBufferGetHeight(buffer) & ~1)
+        invalidateAllEncoders()
+        forceNextKeyframe = true
+        if canUseVP9 {
+            softwareFallback = true
+            if activateSoftwareEncoder(width: width, height: height, fps: effectiveTargetFPS(baseFPS: currentFPS), chroma: .yuv420) {
+                forceNextKeyframe = !encodeSoftwareFrame(buffer, pts: pts, forceKeyframe: true)
+                return
+            }
+            softwareUnavailable = true
+        }
+        guard (try? activateEncoder(width: width, height: height, fps: currentFPS, forceH264: true)) != nil,
+              let session = compressionSession else { return }
+        let props = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+        forceNextKeyframe = encodeFrame(session: session, imageBuffer: buffer, presentationTimeStamp: pts,
+                                        frameProperties: props, allowRecovery: false) != noErr
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
         if Self.videoTraceEnabled {
@@ -877,7 +1281,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
 
     private func encodeCapturedSampleBuffer(_ sampleBuffer: CMSampleBuffer, ignoreIdleStatus: Bool) {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              compressionSession != nil else {
+              compressionSession != nil || softwareEncoder != nil else {
             return
         }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]]
@@ -893,10 +1297,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
 
         // Briefly skip pre-resize frames right after a dynamic popover resize (`resizeDropBudget > 0`),
         // but NEVER drop indefinitely on 1x external monitors where SCStream delivers native 1x buffers!
-        if isFloatingPopover && resizeDropBudget > 0 && expectedCaptureWidth > 0 && expectedCaptureHeight > 0 {
+        if isFloatingPopover && resizeDropBudget > 0 && expectedEncodeWidth > 0 && expectedEncodeHeight > 0 {
             let bufW = CVPixelBufferGetWidth(imageBuffer)
             let bufH = CVPixelBufferGetHeight(imageBuffer)
-            if abs(bufW - expectedCaptureWidth) > 2 || abs(bufH - expectedCaptureHeight) > 2 {
+            if abs(bufW - expectedEncodeWidth) > 2 || abs(bufH - expectedEncodeHeight) > 2 {
                 resizeDropBudget -= 1
                 return
             }
@@ -920,10 +1324,18 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         let bufferToEncode: CVPixelBuffer
         if let crop = pixelCropRect, let cropped = cropBGRAPixelBuffer(imageBuffer, crop: crop) {
             bufferToEncode = cropped
+        } else if usesHiDPISupersampling {
+            guard CVPixelBufferGetPixelFormatType(imageBuffer) == currentConfig?.pixelFormat,
+                  let scaled = hiDPIDownsampler.resize(imageBuffer, width: Int(activeEncoderWidth), height: Int(activeEncoderHeight)) else {
+                return
+            }
+            bufferToEncode = scaled
         } else {
             bufferToEncode = imageBuffer
         }
         Self.tagBufferWithCanonicalSRGB(bufferToEncode)
+        if staticRefreshState.attempts > 0 { forceNextKeyframe = true }
+        cancelStaticRefresh()
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         self.lastEncodedPixelBuffer = bufferToEncode
@@ -933,16 +1345,29 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         if wasFirstFrame && Self.videoTraceEnabled {
             let frameScale = attachments?.first?[.scaleFactor] as? NSNumber
             let contentScale = attachments?.first?[.contentScale] as? NSNumber
-            let bufferSize = "\(CVPixelBufferGetWidth(bufferToEncode))x\(CVPixelBufferGetHeight(bufferToEncode))"
+            let sourceSize = "\(CVPixelBufferGetWidth(imageBuffer))x\(CVPixelBufferGetHeight(imageBuffer))"
+            let outputSize = "\(CVPixelBufferGetWidth(bufferToEncode))x\(CVPixelBufferGetHeight(bufferToEncode))"
             OpenUULogger.shared.debug(
                 "VIDEO_TRACE",
                 "source win=\(targetWindowID) filter_scale=\(captureScaleFactor) frame_scale=\(frameScale?.stringValue ?? "unknown") " +
-                "content_scale=\(contentScale?.stringValue ?? "unknown") buffer=\(bufferSize) hidpi=\(hiDPIDownsamplingEnabled)"
+                "content_scale=\(contentScale?.stringValue ?? "unknown") captured=\(sourceSize) encoded=\(outputSize) hidpi=\(usesHiDPISupersampling)"
             )
         }
 
-        guard var activeSession = compressionSession else { return }
-        let wasForcedKeyframe = forceNextKeyframe
+        if softwareEncoder != nil {
+            let keyframe = forceNextKeyframe
+            if encodeSoftwareFrame(bufferToEncode, pts: pts, forceKeyframe: keyframe) {
+                forceNextKeyframe = false
+            }
+            if !isFloatingPopover {
+                idleRefineWorkItem?.cancel()
+                let item = DispatchWorkItem { [weak self] in self?.beginIdleStaticRefresh() }
+                idleRefineWorkItem = item
+                captureQueue.asyncAfter(deadline: .now() + .milliseconds(180), execute: item)
+            }
+            return
+        }
+        guard let activeSession = compressionSession else { return }
         var frameProps: CFDictionary?
         if forceNextKeyframe {
             forceNextKeyframe = false
@@ -955,22 +1380,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             frameProperties: frameProps
         )
         if encodeStatus != noErr {
-            invalidateAllEncoders()
-            let fallbackW = max(128, activeEncoderWidth > 0 ? activeEncoderWidth : Int32(CVPixelBufferGetWidth(bufferToEncode) & ~1))
-            let fallbackH = max(128, activeEncoderHeight > 0 ? activeEncoderHeight : Int32(CVPixelBufferGetHeight(bufferToEncode) & ~1))
-            if (try? activateEncoder(width: fallbackW, height: fallbackH, fps: currentFPS, forceH264: true)) != nil,
-               let retrySession = compressionSession {
-                activeSession = retrySession
-                let retryProps = (wasForcedKeyframe || wasFirstFrame)
-                    ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary)
-                    : nil
-                encodeFrame(
-                    session: activeSession,
-                    imageBuffer: bufferToEncode,
-                    presentationTimeStamp: pts,
-                    frameProperties: retryProps
-                )
-            }
+            recoverFromHardwareEncoderFailure(bufferToEncode, pts: pts)
         }
 
         // For static floating popovers/context menus, proactively echo a second frame shortly after Frame #1
@@ -982,25 +1392,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             }
         }
 
-        // Schedule a single post-motion low-QP refinement P-frame 180ms after screen motion stops so text
-        // snaps back to full Retina sharpness once fast scrolling/animation settles.
         if !isFloatingPopover {
             idleRefineWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
-                guard let self,
-                      let session = self.compressionSession,
-                      let buf = self.lastEncodedPixelBuffer else { return }
-                let baseSec = (self.lastEncodedPTS.isValid && self.lastEncodedPTS.timescale > 0)
-                    ? self.lastEncodedPTS.seconds
-                    : CFAbsoluteTimeGetCurrent()
-                let nextPTS = CMTime(seconds: baseSec + 0.016, preferredTimescale: 1_000_000)
-                self.lastEncodedPTS = nextPTS
-                self.encodeFrame(
-                    session: session,
-                    imageBuffer: buf,
-                    presentationTimeStamp: nextPTS,
-                    frameProperties: nil
-                )
+                self?.beginIdleStaticRefresh()
             }
             idleRefineWorkItem = item
             captureQueue.asyncAfter(deadline: .now() + .milliseconds(180), execute: item)
@@ -1195,8 +1590,9 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         }
     }
 
-    private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, reportedWidth: UInt16, reportedHeight: UInt16) {
-        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+    @discardableResult
+    private func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer, reportedWidth: UInt16, reportedHeight: UInt16) -> Bool {
+        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return false }
 
         var isKeyframe = false
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
@@ -1277,7 +1673,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             lengthAtOffsetOut: nil,
             totalLengthOut: &totalLength,
             dataPointerOut: &dataPointer
-        ) == kCMBlockBufferNoErr, let dataPointer else { return }
+        ) == kCMBlockBufferNoErr, let dataPointer else { return false }
 
         annexB.reserveCapacity(annexB.count + totalLength + 32)
         var offset = 0
@@ -1298,6 +1694,9 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         let ptsUS = pts.isValid && pts.timescale > 0 ? UInt64(max(0, pts.seconds * 1_000_000)) : 0
         let flags: UInt8 = isKeyframe ? 0x01 : 0x00
         let wireCodec: UInt8 = isHEVC ? 2 : 1
-        onEncodedFrame?(wireCodec, flags, targetWindowID, ptsUS, reportedWidth, reportedHeight, annexB)
+        guard let onEncodedFrame else { return false }
+        let delivered = onEncodedFrame(wireCodec, flags, targetWindowID, ptsUS, reportedWidth, reportedHeight, annexB)
+        if delivered { hasDeliveredFrame = true }
+        return delivered
     }
 }

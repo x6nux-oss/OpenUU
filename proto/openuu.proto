@@ -44,6 +44,9 @@ message ControlEnvelope {
 
     // 7. Browser WebRTC P2P Data-Plane Upgrade Signaling (Scheme B: iroh signaling + WebRTC P2P + iroh fallback)
     WebRtcSignal webrtc_signal = 62;
+
+    // 8. Receiver video feedback (2s cadence; ignored by older peers)
+    VideoFeedback video_feedback = 63;
   }
 }
 
@@ -139,12 +142,25 @@ message AudioControlRequest {
 }
 
 message StreamQualityRequest {
-  uint32 quality_mode = 1;     // 0 = Auto, 1 = High, 2 = Balanced, 3 = Smooth, 4 = Low
+  uint32 quality_mode = 1;     // 0 = Auto, 1 = High, 2 = Balanced, 3 = Smooth, 4 = Low, 5 = Original
   uint32 max_long_edge = 2;    // 0 = Auto, otherwise max encoded pixel long edge (e.g. 2560, 1920, 1280, 960)
   uint32 max_fps = 3;          // 0 = Auto, otherwise max FPS cap (e.g. 60, 45, 30, 24)
   uint32 max_bitrate_kbps = 4; // 0 = Auto, otherwise max bitrate cap in kbps
   bool prefer_hevc = 5;        // true = prefer HEVC for higher transmission efficiency
   bool hevc_unsupported = 6;   // true = client cannot decode HEVC; Host must lock encoder to H.264
+  bool supports_vp9 = 7;       // client can decode VP9
+  bool prefer_444 = 8;         // client prefers 4:4:4 chroma when both ends support it
+}
+
+// Receiver -> Host, at most once every ~2 seconds per window.
+// All values are local measurements; they are not compared across host clocks.
+message VideoFeedback {
+  uint32 window_id = 1;
+  uint32 received_fps = 2;
+  uint32 render_queue_ms = 3;
+  uint32 display_queue_ms = 4;
+  uint32 skipped_frames = 5;     // delta since the previous report
+  uint32 renderer_stalls = 6;    // delta since the previous report
 }
 
 message MouseEvent {

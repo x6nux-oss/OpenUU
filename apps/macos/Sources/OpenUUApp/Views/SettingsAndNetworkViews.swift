@@ -8,8 +8,6 @@ import SwiftUI
 struct SecurityAndQualityView: View {
     @ObservedObject var state: AppState
     @ObservedObject private var lang = AppLanguageManager.shared
-    @State private var virtualResolutionInput = ""
-    @State private var showInvalidVirtualResolution = false
 
     var body: some View {
         ScrollView {
@@ -80,8 +78,10 @@ struct SecurityAndQualityView: View {
                                 Text(L10n.t("settings.fps_30")).tag(30)
                                 Text(L10n.t("settings.fps_45")).tag(45)
                                 Text(L10n.t("settings.fps_60")).tag(60)
+                                Text("120 FPS").tag(120)
+                                Text(L10n.t("settings.fps_unlimited")).tag(0)
                             }
-                            .pickerStyle(.segmented)
+                            .pickerStyle(.menu)
                             .frame(maxWidth: 420)
                             Spacer()
                         }
@@ -108,25 +108,59 @@ struct SecurityAndQualityView: View {
                                 HStack {
                                     Text(L10n.t("settings.virtual_resolution"))
                                         .frame(width: 128, alignment: .leading)
-                                    TextField(VirtualDisplayResolution.standard.label, text: $virtualResolutionInput)
-                                        .accessibilityLabel(L10n.t("settings.virtual_resolution"))
-                                        .frame(width: 120)
-                                        .onSubmit(saveVirtualResolution)
-                                    Button(L10n.t("settings.virtual_resolution_save"), action: saveVirtualResolution)
+                                    Picker(L10n.t("settings.virtual_resolution"), selection: $state.virtualDisplayResolution) {
+                                        ForEach(VirtualDisplayResolution.presets, id: \.self) { resolution in
+                                            Text(resolution.pickerLabel).tag(resolution)
+                                        }
+                                        if !VirtualDisplayResolution.presets.contains(state.virtualDisplayResolution) {
+                                            Text(state.virtualDisplayResolution.label).tag(state.virtualDisplayResolution)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.menu)
                                     Button(L10n.t("settings.virtual_resolution_reset")) {
-                                        virtualResolutionInput = VirtualDisplayResolution.standard.label
-                                        saveVirtualResolution()
+                                        state.virtualDisplayResolution = .standard
                                     }
                                 }
-                                Text(L10n.t(showInvalidVirtualResolution ? "settings.virtual_resolution_invalid" : "settings.virtual_resolution_hint"))
+                                Text(L10n.t("settings.virtual_resolution_hint"))
                                     .font(.caption)
-                                    .foregroundStyle(showInvalidVirtualResolution ? Color.red : Color.secondary)
-                            }
-                            .onAppear {
-                                virtualResolutionInput = state.virtualDisplayResolution.label
-                                showInvalidVirtualResolution = false
+                                    .foregroundStyle(.secondary)
                             }
                         }
+
+                        HStack {
+                            Text(L10n.t("settings.video_quality"))
+                                .frame(width: 128, alignment: .leading)
+                            Picker(L10n.t("settings.video_quality"), selection: $state.hostVideoQuality) {
+                                ForEach(HostVideoQuality.allCases, id: \.self) { quality in
+                                    Text(L10n.t("settings.video_quality.\(quality.rawValue)")).tag(quality)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                        }
+
+                        HStack {
+                            Text(L10n.t("settings.video_bitrate"))
+                                .frame(width: 128, alignment: .leading)
+                            Stepper(value: $state.hostBitrateLimitMbps, in: 0...16) {
+                                if state.hostBitrateLimitMbps > 0 {
+                                    Text("\(state.hostBitrateLimitMbps) Mbps")
+                                } else if state.hostVideoQuality.bitrateLimitMbps > 0 {
+                                    Text(L10n.f("settings.video_bitrate_preset", state.hostVideoQuality.bitrateLimitMbps))
+                                } else {
+                                    Text(L10n.t("settings.video_quality.auto"))
+                                }
+                            }
+                            .accessibilityLabel(L10n.t("settings.video_bitrate"))
+                            Button(L10n.t("settings.video_quality.auto")) {
+                                state.hostBitrateLimitMbps = 0
+                            }
+                            .disabled(state.hostBitrateLimitMbps == 0)
+                        }
+                        Text(L10n.t("settings.video_bitrate_hint"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
 
                         Toggle(L10n.t("settings.dyn_res"), isOn: $state.dynamicResolutionBoost)
                             .toggleStyle(.checkbox)
@@ -295,16 +329,6 @@ struct SecurityAndQualityView: View {
             }
             .padding(22)
         }
-    }
-
-    private func saveVirtualResolution() {
-        guard let resolution = VirtualDisplayResolution(virtualResolutionInput) else {
-            showInvalidVirtualResolution = true
-            return
-        }
-        state.virtualDisplayResolution = resolution
-        virtualResolutionInput = resolution.label
-        showInvalidVirtualResolution = false
     }
 
     private func permissionRow(ok: Bool, title: String, onGrant: @escaping () -> Void) -> some View {

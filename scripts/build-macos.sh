@@ -14,10 +14,28 @@ if [ -f "$ROOT_DIR/.env.local" ]; then
   set +a
 fi
 
-echo "==> 1/3 Building openuu-core (Rust release staticlib)..."
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
+if [ -n "${OPENUU_LIBVPX_PREFIX:-}" ]; then
+  echo "==> 1/4 Using libvpx from $OPENUU_LIBVPX_PREFIX"
+else
+  echo "==> 1/4 Building libvpx 1.17.0 (macOS $MACOSX_DEPLOYMENT_TARGET static library)..."
+  OPENUU_LIBVPX_PREFIX="$("$ROOT_DIR/scripts/build-libvpx-macos.sh")"
+  export OPENUU_LIBVPX_PREFIX
+fi
+if [ ! -f "$OPENUU_LIBVPX_PREFIX/lib/libvpx.a" ] || [ ! -f "$OPENUU_LIBVPX_PREFIX/include/vpx/vpx_encoder.h" ]; then
+  echo "error: OPENUU_LIBVPX_PREFIX is missing libvpx static library or headers: $OPENUU_LIBVPX_PREFIX" >&2
+  exit 1
+fi
+if [ ! -f "$OPENUU_LIBVPX_PREFIX/LICENSE" ] || [ ! -f "$OPENUU_LIBVPX_PREFIX/PATENTS" ]; then
+  echo "error: libvpx LICENSE/PATENTS missing from $OPENUU_LIBVPX_PREFIX" >&2
+  exit 1
+fi
+
+echo "==> 2/4 Building openuu-core (Rust release staticlib)..."
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p openuu-core --release --offline
 
-echo "==> 2/3 Building OpenUUApp (macOS Swift release)..."
+echo "==> 3/4 Building OpenUUApp (macOS Swift release)..."
 swift build \
   --disable-sandbox \
   --cache-path /tmp/openuu-spm-cache \
@@ -27,7 +45,7 @@ swift build \
 BIN_PATH="$(swift build --disable-sandbox --cache-path /tmp/openuu-spm-cache --package-path "$ROOT_DIR/apps/macos" -c release --show-bin-path)/OpenUUApp"
 APP_DIR="$ROOT_DIR/build/OpenUU.app"
 
-echo "==> 3/3 Packaging standalone $APP_DIR ..."
+echo "==> 4/4 Packaging standalone $APP_DIR ..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" \
   "$APP_DIR/Contents/Resources/zh-Hans.lproj" \
@@ -41,6 +59,8 @@ mkdir -p "$APP_DIR/Contents/MacOS" \
   "$APP_DIR/Contents/Resources/pt-BR.lproj" \
   "$APP_DIR/Contents/Resources/ru.lproj"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/OpenUU"
+cp "$OPENUU_LIBVPX_PREFIX/LICENSE" "$APP_DIR/Contents/Resources/libvpx-LICENSE.txt"
+cp "$OPENUU_LIBVPX_PREFIX/PATENTS" "$APP_DIR/Contents/Resources/libvpx-PATENTS.txt"
 if [ -f "$ROOT_DIR/apps/macos/Resources/AppIcon.icns" ]; then
   cp "$ROOT_DIR/apps/macos/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi

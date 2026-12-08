@@ -148,7 +148,8 @@ final class FastVideoRouter: @unchecked Sendable {
     }
 }
 
-/// Hardware-accelerated H.264 renderer backed by `AVSampleBufferDisplayLayer` with a Client-clock VSync Frame Pacer.
+/// Hardware-accelerated H.264 / HEVC renderer backed by `AVSampleBufferDisplayLayer`.
+/// - Uses the existing Client-clock VSync pacer and smooths network bursts across display intervals.
 /// - Drives `displayLayer.controlTimebase` strictly from the Client Mac's local `CMClockGetHostTimeClock()` (rate = 1.0),
 ///   completely decoupling playback from the Host Mac's boot clock (zero clock-drift stalls).
 /// - Smoothly micro-paces Wi-Fi / QUIC packet bursts across consecutive VSync intervals (`+12ms` spacing, capped at `38ms` max lead)
@@ -163,10 +164,24 @@ final class VideoDisplayRenderer: @unchecked Sendable {
     private var lastSPS: Data?
     private var lastPPS: Data?
     private var lastCodec: UInt8 = 0
+    private var lastHostTimestampUS: UInt64 = 0
+    private var inputFrameIntervalSec = 1.0 / 60.0
     private var maxJitterLeadSec: Double = 0.038
     private let renderQueue = DispatchQueue(label: "ren.onekb.openuu.render", qos: .userInteractive)
 
     var onTelemetryUpdated: ((VideoStreamTelemetry) -> Void)?
+    private var onVideoFeedback: (@Sendable (VideoReceiverFeedback) -> Void)?
+    private var onVideoRecovery: (@Sendable () -> Void)?
+    private var lastRecoveryRequestNS: UInt64 = 0
+    private var softwareDecoder: SoftwareVideoDecoder?
+    private var softwareFormat: (width: Int, height: Int, chroma: SoftwareVideoChroma)?
+    private var feedbackStartNS: UInt64 = 0
+    private var feedbackFirstArrivalNS: UInt64 = 0
+    private var feedbackFrames: UInt32 = 0
+    private var feedbackSkipped: UInt32 = 0
+    private var feedbackRendererStalls: UInt32 = 0
+    private var feedbackRenderQueueMs: UInt32 = 0
+    private var feedbackDisplayQueueMs: UInt32 = 0
     private var statsWindowStartAt: CFAbsoluteTime = 0
     private var statsFramesInWindow: Int = 0
     private var statsBytesInWindow: Int = 0
@@ -231,11 +246,134 @@ final class VideoDisplayRenderer: @unchecked Sendable {
 
     func enqueue(packet: EncodedVideoPacket) {
         renderQueue.async { [weak self] in
-            self?.processAnnexB(packet: packet)
+            guard let self else { return }
+            let nowNS = DispatchTime.now().uptimeNanoseconds
+            self.collectFeedback(packet: packet, nowNS: nowNS)
+            defer { self.reportFeedbackIfDue(nowNS: nowNS, arrivalNS: packet.receivedAtNS) }
+            if packet.codec == SoftwareVP9Wire.codecID {
+                if !self.processVP9(packet) {
+                    self.feedbackSkipped += 1
+                    if nowNS - self.lastRecoveryRequestNS >= 1_000_000_000 {
+                        self.lastRecoveryRequestNS = nowNS
+                        self.onVideoRecovery?()
+                    }
+                }
+                return
+            }
+            guard packet.codec == 1 || packet.codec == 2 else {
+                self.statsSkippedFrames += 1
+                self.feedbackSkipped += 1
+                return
+            }
+            if self.softwareFormat != nil {
+                guard (packet.flags & 1) != 0 else { return }
+                self.softwareDecoder = nil
+                self.softwareFormat = nil
+                self.sbRenderer?.flush()
+                self.formatDescription = nil
+                self.lastScheduledPTS = 0
+            }
+            self.processAnnexB(packet: packet)
         }
     }
 
+    func setVideoFeedbackHandler(_ handler: @escaping @Sendable (VideoReceiverFeedback) -> Void) {
+        renderQueue.async { [weak self] in
+            self?.onVideoFeedback = handler
+        }
+    }
+
+    func setVideoRecoveryHandler(_ handler: @escaping @Sendable () -> Void) {
+        renderQueue.async { [weak self] in
+            self?.onVideoRecovery = handler
+        }
+    }
+
+    private func processVP9(_ packet: EncodedVideoPacket) -> Bool {
+        let started = CFAbsoluteTimeGetCurrent()
+        let keyframe = (packet.flags & 1) != 0
+        guard let frame = SoftwareVP9Wire.parse(payload: packet.data, flags: packet.flags) else { return false }
+        if softwareDecoder == nil || softwareFormat?.width != frame.width || softwareFormat?.height != frame.height
+            || softwareFormat?.chroma != frame.chroma {
+            guard keyframe, let decoder = try? SoftwareVideoDecoder(width: frame.width, height: frame.height, chroma: frame.chroma) else {
+                return false
+            }
+            softwareDecoder = decoder
+            softwareFormat = (frame.width, frame.height, frame.chroma)
+            sbRenderer?.flush()
+        }
+        guard let decoded = softwareDecoder?.decode(data: frame.bitstream, presentationTimeUS: packet.timestampUS, isKeyframe: keyframe),
+              let pixelBuffer = decoded.makePixelBuffer() else { return false }
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+        var description: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pixelBuffer, formatDescriptionOut: &description) == noErr,
+              let description else { return false }
+        let now = controlTimebase.map(CMTimebaseGetTime) ?? CMClockGetTime(CMClockGetHostTimeClock())
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: now, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pixelBuffer, formatDescription: description,
+              sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample else { return false }
+        if let renderer = sbRenderer {
+            if renderer.status == .failed { renderer.flush() }
+            if renderer.isReadyForMoreMediaData {
+                renderer.enqueue(sample)
+            } else {
+                feedbackRendererStalls += 1
+                feedbackSkipped += 1
+            }
+        }
+        let finished = CFAbsoluteTimeGetCurrent()
+        recordFrameTelemetry(packet: packet, formatDesc: description, decodeMs: (finished - started) * 1_000, wasSuppressed: false, now: finished)
+        return true
+    }
+
+    private func collectFeedback(packet: EncodedVideoPacket, nowNS: UInt64) {
+        if feedbackStartNS == 0 {
+            feedbackStartNS = nowNS
+        }
+        if feedbackFrames == 0 {
+            feedbackFirstArrivalNS = packet.receivedAtNS
+        }
+        feedbackFrames += 1
+        if nowNS >= packet.receivedAtNS {
+            let waitMs = UInt32(clamping: (nowNS - packet.receivedAtNS) / 1_000_000)
+            feedbackRenderQueueMs = max(feedbackRenderQueueMs, waitMs)
+        }
+    }
+
+    private func reportFeedbackIfDue(nowNS: UInt64, arrivalNS: UInt64) {
+        let elapsedNS = nowNS - feedbackStartNS
+        guard elapsedNS >= 2_000_000_000 else { return }
+        let arrivalSpanNS = arrivalNS > feedbackFirstArrivalNS ? arrivalNS - feedbackFirstArrivalNS : 0
+        let fps = arrivalSpanNS > 0 ? Double(feedbackFrames - 1) * 1_000_000_000 / Double(arrivalSpanNS) : 0
+        onVideoFeedback?(VideoReceiverFeedback(
+            receivedFPS: UInt32(min(1_000, fps)),
+            renderQueueMs: feedbackRenderQueueMs,
+            displayQueueMs: feedbackDisplayQueueMs,
+            skippedFrames: feedbackSkipped,
+            rendererStalls: feedbackRendererStalls
+        ))
+        feedbackStartNS = nowNS
+        feedbackFrames = 0
+        feedbackSkipped = 0
+        feedbackRendererStalls = 0
+        feedbackRenderQueueMs = 0
+        feedbackDisplayQueueMs = 0
+    }
+
+    private func updateInputFrameInterval(_ packet: EncodedVideoPacket) {
+        guard packet.timestampUS > lastHostTimestampUS else { return }
+        let delta = Double(packet.timestampUS - lastHostTimestampUS) / 1_000_000.0
+        if delta >= 0.002, delta <= 0.2 {
+            inputFrameIntervalSec = delta
+        }
+        lastHostTimestampUS = packet.timestampUS
+    }
+
     private func processAnnexB(packet: EncodedVideoPacket) {
+        updateInputFrameInterval(packet)
         let startTime = CFAbsoluteTimeGetCurrent()
         let data = packet.data
         let ranges = splitAnnexBRanges(data)
@@ -364,11 +502,16 @@ final class VideoDisplayRenderer: @unchecked Sendable {
                 shouldFlushBeforeEnqueue = true
                 scheduledSec = nowSec + 0.002
             } else {
-                let step = backlog > (maxJitterLeadSec * 0.52) ? 0.009 : 0.014
+                let nominalStep = max(0.004, min(0.033, inputFrameIntervalSec * 0.85))
+                let catchUpStep = max(0.003, min(nominalStep, inputFrameIntervalSec * 0.55))
+                let step = backlog > (maxJitterLeadSec * 0.52) ? catchUpStep : nominalStep
                 scheduledSec = min(nowSec + maxJitterLeadSec, lastScheduledPTS + step)
             }
         }
         lastScheduledPTS = scheduledSec
+        if scheduledSec.isFinite && nowSec.isFinite {
+            feedbackDisplayQueueMs = max(feedbackDisplayQueueMs, UInt32(max(0, (scheduledSec - nowSec) * 1_000)))
+        }
 
         var timing = CMSampleTimingInfo(
             duration: .invalid,
@@ -401,6 +544,9 @@ final class VideoDisplayRenderer: @unchecked Sendable {
         }
 
         if let renderer = sbRenderer {
+            if !renderer.isReadyForMoreMediaData || renderer.status == .failed {
+                feedbackRendererStalls += 1
+            }
             if renderer.status == .failed || shouldFlushBeforeEnqueue {
                 renderer.flush()
             }
@@ -469,7 +615,9 @@ final class VideoDisplayRenderer: @unchecked Sendable {
         let scale = Double(encW) / Double(logW)
 
         let snapshot = VideoStreamTelemetry(
-            codecName: packet.codec == 2 ? "HEVC" : "H.264",
+            codecName: packet.codec == SoftwareVP9Wire.codecID
+                ? ((packet.flags & SoftwareVP9Wire.flag444) != 0 ? "VP9 4:4:4" : "VP9")
+                : (packet.codec == 2 ? "HEVC" : "H.264"),
             fps: fps,
             hostFPS: hostFPS,
             maxGapMs: maxGapMsInWindow,

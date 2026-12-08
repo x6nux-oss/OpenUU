@@ -8,12 +8,18 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### English
 
+- Add macOS streaming quality and bitrate controls, up to 120 FPS or unlimited capture, and controller-side quality switching.
+- Adapt video quality to per-window send queues and receiver feedback; retry static-frame refresh and fall back to software VP9 when supported. Add an optional VP9 4:4:4 mode for macOS peers.
+- Add 1K HiDPI virtual-display supersampling: capture the 4K backing image and use Lanczos filtering before encoding at logical size. Correct the debug overlay's scale label.
 - Automate macOS ARM64 and Windows x64 releases from Stable and Beta tags and from branch pushes for Dev. Use `vX.Y.Z-pre.N` for new Beta tags and keep the 10 highest Beta versions by SemVer, including legacy `-exp.N` releases, and the latest five Dev releases.
 - Check `x6nux-oss/OpenUU` GitHub Releases for Stable, Beta, and Dev updates.
 - Size desktop single-app windows to the remote window once on open, within the local screen's limits. Send subsequent resize requests only during deliberate resizing on the controller.
 
 ### 简体中文
 
+- 新增 macOS 画质、码率与最高 120 FPS 或无上限帧率设置，控制端可在会话中切换画质。
+- 根据每个窗口的发送队列和接收端反馈自适应调整画质；静帧补刷失败时重试，双方支持时可回退至软件 VP9。macOS 双端新增可选的 VP9 4:4:4 模式。
+- 新增 1K HiDPI 虚拟副屏超采样：采集 4K 像素画面，用 Lanczos 滤波缩至逻辑尺寸后编码；修正调试浮窗的缩放比例标注。
 - 自动构建并发布 macOS ARM64 和 Windows x64。稳定版与 Beta 由标签触发，Dev 由分支提交推送触发。新 Beta 使用 `vX.Y.Z-pre.N` 标签，按语义版本号保留最高的 10 个 Beta（含旧 `-exp.N` 版本），并保留最近五个 Dev。
 - 稳定版、Beta 和 Dev 更新统一查询 `x6nux-oss/OpenUU` 的 GitHub Releases。
 - 桌面单应用窗口首次打开时按被控端逻辑尺寸对齐，并限制在控制端可用区域内。后续仅在控制端主动调整窗口时发送尺寸请求。

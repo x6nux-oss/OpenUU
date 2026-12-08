@@ -133,6 +133,8 @@ struct ProxyToParentControl: Codable, Sendable {
         case reopenRequested
         case openMainPanel
         case firstWindowShown
+        case videoFeedback
+        case requestVideoKeyframe
         case debugLog
         case willTerminate
     }
@@ -159,10 +161,11 @@ struct ProxyToParentControl: Codable, Sendable {
     var text: String? = nil
     var filePaths: [String]? = nil
     var blobID: String? = nil
+    var videoFeedback: VideoReceiverFeedback? = nil
 }
 
 enum DockProxyWireCodec {
-    private static let videoHeaderSize = 18
+    private static let videoHeaderSize = 26
 
     static func encodeFrame(kind: DockProxyFrameKind, payload: Data) -> Data {
         var out = Data(capacity: 5 + payload.count)
@@ -191,10 +194,12 @@ enum DockProxyWireCodec {
         var hLE = packet.height.littleEndian
         var winLE = packet.windowID.littleEndian
         var tsLE = packet.timestampUS.littleEndian
+        var receivedAtLE = packet.receivedAtNS.littleEndian
         withUnsafeBytes(of: &wLE) { out.append(contentsOf: $0) }
         withUnsafeBytes(of: &hLE) { out.append(contentsOf: $0) }
         withUnsafeBytes(of: &winLE) { out.append(contentsOf: $0) }
         withUnsafeBytes(of: &tsLE) { out.append(contentsOf: $0) }
+        withUnsafeBytes(of: &receivedAtLE) { out.append(contentsOf: $0) }
         out.append(packet.data)
         return out
     }
@@ -209,10 +214,12 @@ enum DockProxyWireCodec {
             var hLE: UInt16 = 0
             var winLE: UInt32 = 0
             var tsLE: UInt64 = 0
+            var receivedAtLE: UInt64 = 0
             memcpy(&wLE, base.advanced(by: 2), 2)
             memcpy(&hLE, base.advanced(by: 4), 2)
             memcpy(&winLE, base.advanced(by: 6), 4)
             memcpy(&tsLE, base.advanced(by: 10), 8)
+            memcpy(&receivedAtLE, base.advanced(by: 18), 8)
             let annexB = payload.subdata(in: videoHeaderSize..<payload.count)
             return EncodedVideoPacket(
                 codec: codec,
@@ -221,7 +228,8 @@ enum DockProxyWireCodec {
                 timestampUS: UInt64(littleEndian: tsLE),
                 width: UInt16(littleEndian: wLE),
                 height: UInt16(littleEndian: hLE),
-                data: annexB
+                data: annexB,
+                receivedAtNS: UInt64(littleEndian: receivedAtLE)
             )
         }
     }

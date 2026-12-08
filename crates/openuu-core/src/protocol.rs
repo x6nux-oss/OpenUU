@@ -39,6 +39,7 @@ impl TryFrom<u8> for StreamType {
 pub enum VideoCodec {
     H264 = 1,
     Hevc = 2,
+    Vp9 = 4,
 }
 
 impl TryFrom<u8> for VideoCodec {
@@ -48,6 +49,7 @@ impl TryFrom<u8> for VideoCodec {
         match value {
             1 => Ok(Self::H264),
             2 => Ok(Self::Hevc),
+            4 => Ok(Self::Vp9),
             other => Err(OpenUUError::Protocol(format!("unknown video codec: {other}"))),
         }
     }

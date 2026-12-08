@@ -70,11 +70,25 @@ final class AppState: ObservableObject {
         static let dynamicRes = "openuu.host.dynamicResolutionBoost"
         static let hiDPIDownsampling = "openuu.host.hiDPIDownsampling"
         static let targetFPS = "openuu.host.targetFPS"
+        static let videoQuality = "openuu.host.videoQuality"
+        static let videoBitrateLimit = "openuu.host.videoBitrateLimitMbps"
         static let debugHUD = "openuu.client.showDebugHUD"
         static let remoteAudioSync = "openuu.host.remoteAudioSync"
         static let muteHostAudio = "openuu.host.muteHostAudio"
         static let suppressAntiFraudWarning = "openuu.host.suppressAntiFraudWarning"
         static let autoStartHostOnLaunch = "openuu.host.autoStartOnLaunch"
+    }
+
+    /// Removed "无编码直传"; migrate its persisted value to the highest remaining tier.
+    nonisolated static func migratedHostVideoQuality(_ stored: String) -> HostVideoQuality? {
+        stored == "raw" ? .original : HostVideoQuality(rawValue: stored)
+    }
+
+    private nonisolated static func storedHostVideoQuality(_ stored: String) -> HostVideoQuality? {
+        if stored == "raw" {
+            UserDefaults.standard.set(HostVideoQuality.original.rawValue, forKey: PrefKey.videoQuality)
+        }
+        return migratedHostVideoQuality(stored)
     }
 
     enum CaptureScheme: String, CaseIterable, Identifiable {
@@ -141,12 +155,25 @@ final class AppState: ObservableObject {
         }
     }
     @Published var targetFPS: Int = {
-        let saved = UserDefaults.standard.integer(forKey: PrefKey.targetFPS)
-        return [30, 45, 60].contains(saved) ? saved : 45
+        let saved = UserDefaults.standard.object(forKey: PrefKey.targetFPS) as? Int ?? 45
+        return [0, 30, 45, 60, 120].contains(saved) ? saved : 45
     }() {
         didSet {
             captureManager.targetFPS = targetFPS
             UserDefaults.standard.set(targetFPS, forKey: PrefKey.targetFPS)
+        }
+    }
+    @Published var hostVideoQuality = UserDefaults.standard.string(forKey: PrefKey.videoQuality)
+        .flatMap(AppState.storedHostVideoQuality) ?? .auto {
+        didSet {
+            UserDefaults.standard.set(hostVideoQuality.rawValue, forKey: PrefKey.videoQuality)
+            captureManager.hostVideoQuality = hostVideoQuality
+        }
+    }
+    @Published var hostBitrateLimitMbps = min(16, max(0, UserDefaults.standard.integer(forKey: PrefKey.videoBitrateLimit))) {
+        didSet {
+            UserDefaults.standard.set(hostBitrateLimitMbps, forKey: PrefKey.videoBitrateLimit)
+            captureManager.hostBitrateLimitMbps = hostBitrateLimitMbps
         }
     }
     @Published var showDebugHUD: Bool = UserDefaults.standard.object(forKey: PrefKey.debugHUD) as? Bool ?? false {
@@ -405,6 +432,7 @@ final class AppState: ObservableObject {
                     guard let self else { return }
                     self.statusLog = L10n.f("log.host_prefix", L10n.translateCoreMessage(msg))
                     if msg.hasPrefix("client connected:") {
+                        self.lastHostLinkTier = nil
                         self.clientRequestedAudioEnabled = true
                         self.clientRequestedMuteHost = nil
                         self.captureManager.clientQuality = .default
@@ -462,11 +490,33 @@ final class AppState: ObservableObject {
                     maxFPS: Int(evt.max_fps ?? 0),
                     maxBitrateKbps: Int(evt.max_bitrate_kbps ?? 0),
                     preferHEVC: (evt.prefer_hevc ?? false) && !hevcUnsupported,
-                    hevcUnsupported: hevcUnsupported
+                    hevcUnsupported: hevcUnsupported,
+                    supportsVP9: evt.supports_vp9 ?? false,
+                    prefer444: evt.prefer_444 ?? false
                 )
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         self.captureManager.clientQuality = cfg
+                    }
+                }
+            case "video_queue":
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self.captureManager.updateVideoQueues(evt.video_queue_windows ?? [])
+                    }
+                }
+            case "video_feedback":
+                guard let windowID = evt.window_id, windowID != 0 else { return }
+                let sample = VideoFeedbackSample(
+                    receivedFPS: evt.received_fps ?? 0,
+                    renderQueueMs: evt.render_queue_ms ?? 0,
+                    displayQueueMs: evt.display_queue_ms ?? 0,
+                    skippedFrames: evt.skipped_frames ?? 0,
+                    rendererStalls: evt.renderer_stalls ?? 0
+                )
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self.captureManager.handleVideoFeedback(windowID: windowID, sample)
                     }
                 }
             case "congestion_hint":
@@ -574,6 +624,8 @@ final class AppState: ObservableObject {
         captureManager.dynamicResolutionEnabled = dynamicResolutionBoost
         captureManager.hiDPIDownsamplingEnabled = hiDPIDownsamplingEnabled
         captureManager.targetFPS = targetFPS
+        captureManager.hostVideoQuality = hostVideoQuality
+        captureManager.hostBitrateLimitMbps = hostBitrateLimitMbps
         virtualDisplayManager.onDisplayIDChanged = { [weak self] displayID in
             self?.inputInjector.setVirtualDisplayID(displayID)
         }

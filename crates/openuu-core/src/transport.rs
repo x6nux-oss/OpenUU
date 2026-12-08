@@ -2,7 +2,8 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Arc, Once};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -361,20 +362,157 @@ fn extract_quinn_peer_cert_fingerprint(conn: &Connection) -> Option<String> {
     Some(sha256_hex(first.as_ref()))
 }
 
+const VIDEO_QUEUE_MAX_WINDOWS: usize = 64;
+const VIDEO_QUEUE_MAX_FRAMES_PER_WINDOW: usize = 24;
+const VIDEO_QUEUE_RECOVERY_GRACE: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
+struct VideoQueueWindow {
+    enqueued: VecDeque<(u64, Instant)>,
+    empty_since: Option<Instant>,
+}
+
+#[derive(Default)]
+struct VideoQueueState {
+    windows: HashMap<u32, VideoQueueWindow>,
+    next_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoQueueWindowSnapshot {
+    pub window_id: u32,
+    pub oldest_frame_age_ms: u32,
+    pub queued_frames: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoQueueSnapshot {
+    pub oldest_frame_age_ms: u32,
+    pub queued_frames: u32,
+    pub windows: Vec<VideoQueueWindowSnapshot>,
+}
+
+#[derive(Default)]
+pub struct VideoQueueTracker {
+    state: Mutex<VideoQueueState>,
+}
+
+impl VideoQueueTracker {
+    fn note_enqueued(&self, window_id: u32, now: Instant) -> u64 {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        if !state.windows.contains_key(&window_id)
+            && state.windows.len() >= VIDEO_QUEUE_MAX_WINDOWS
+        {
+            let victim = state
+                .windows
+                .iter()
+                .min_by_key(|(_, w)| w.enqueued.front().map(|(_, at)| *at))
+                .map(|(id, _)| *id);
+            if let Some(victim) = victim {
+                state.windows.remove(&victim);
+            }
+        }
+        state.next_id += 1;
+        let id = state.next_id;
+        let entry = state.windows.entry(window_id).or_default();
+        entry.empty_since = None;
+        if entry.enqueued.len() >= VIDEO_QUEUE_MAX_FRAMES_PER_WINDOW {
+            return 0;
+        }
+        entry.enqueued.push_back((id, now));
+        id
+    }
+
+    fn note_completed(&self, window_id: u32, id: u64) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Some(entry) = state.windows.get_mut(&window_id) else {
+            return;
+        };
+        entry.enqueued.retain(|(queued_id, _)| *queued_id != id);
+        if entry.enqueued.is_empty() {
+            entry.empty_since = Some(Instant::now());
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.windows.clear();
+        }
+    }
+
+    pub fn snapshot(&self, now: Instant) -> VideoQueueSnapshot {
+        let Ok(state) = self.state.lock() else {
+            return VideoQueueSnapshot {
+                oldest_frame_age_ms: 0,
+                queued_frames: 0,
+                windows: Vec::new(),
+            };
+        };
+        let mut windows: Vec<VideoQueueWindowSnapshot> = state
+            .windows
+            .iter()
+            .filter_map(|(id, entry)| {
+                let oldest = entry.enqueued.front();
+                if oldest.is_none()
+                    && entry
+                        .empty_since
+                        .is_none_or(|empty| now.saturating_duration_since(empty) > VIDEO_QUEUE_RECOVERY_GRACE)
+                {
+                    return None;
+                }
+                Some(VideoQueueWindowSnapshot {
+                    window_id: *id,
+                    oldest_frame_age_ms: oldest
+                        .map(|(_, at)| now.saturating_duration_since(*at).as_millis().min(u32::MAX as u128) as u32)
+                        .unwrap_or(0),
+                    queued_frames: entry.enqueued.len().min(u32::MAX as usize) as u32,
+                })
+            })
+            .collect();
+        windows.sort_by_key(|w| std::cmp::Reverse(w.oldest_frame_age_ms));
+        VideoQueueSnapshot {
+            oldest_frame_age_ms: windows.first().map(|w| w.oldest_frame_age_ms).unwrap_or(0),
+            queued_frames: windows.iter().map(|w| w.queued_frames).sum(),
+            windows,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct QueuedVideoFrame {
+    bytes: Bytes,
+    window_id: u32,
+    queue_id: u64,
+}
+
 /// A live multiplexed QUIC session (used symmetrically by both Host and Client over LAN Quinn or WAN Iroh),
 /// with optional transparent WebRTC P2P data-plane upgrade (`str0m`) for browser clients.
 pub struct PeerSession {
     backend: SessionBackend,
+    is_host: bool,
     webrtc_bridge: Arc<std::sync::RwLock<Option<WebRtcBridgeHandle>>>,
     control_in_tx: mpsc::Sender<(Bytes, bool)>,
-    video_in_tx: mpsc::Sender<Bytes>,
+    video_in_tx: mpsc::Sender<QueuedVideoFrame>,
     audio_in_tx: mpsc::Sender<Bytes>,
+    video_queue: Arc<VideoQueueTracker>,
     dropped_pframe_windows: Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
     reset_on_next_idr_windows: Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
     idr_inflight: std::sync::atomic::AtomicBool,
 }
 
 impl PeerSession {
+    pub fn is_host(&self) -> bool {
+        self.is_host
+    }
+
+    pub fn video_queue_snapshot(&self) -> VideoQueueSnapshot {
+        self.video_queue.snapshot(Instant::now())
+    }
+
     pub fn link_telemetry(&self) -> LinkTelemetry {
         if let Ok(guard) = self.webrtc_bridge.read() {
             if let Some(handle) = guard.as_ref() {
@@ -428,10 +566,14 @@ impl PeerSession {
 
     /// Enqueue a hardware-encoded video frame in strict FIFO order on the caller thread (zero task-spawn race).
     pub fn try_send_video_frame(&self, frame: &VideoFrame) -> Result<()> {
-        let encoded = frame.encode_frame();
-        self.video_in_tx
-            .try_send(encoded)
-            .map_err(|_| OpenUUError::Protocol("video send queue full or closed".into()))
+        let queued = self.queue_video_frame(frame);
+        if let Err(error) = self.video_in_tx.try_send(queued) {
+            self.video_queue.note_completed(frame.window_id, error.into_inner().queue_id);
+            return Err(OpenUUError::Protocol(
+                "video send queue full or closed".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Congestion-aware video frame submission for live interactive streaming:
@@ -445,22 +587,36 @@ impl PeerSession {
     ) -> i32 {
         let win_id = frame.window_id;
         if frame.is_keyframe() {
-            if let Ok(mut set) = self.dropped_pframe_windows.lock() {
-                set.remove(&win_id);
-            }
-            let encoded = frame.encode_frame();
-            if self.video_in_tx.try_send(encoded.clone()).is_err() {
+            let queued = self.queue_video_frame(frame);
+            if let Err(error) = self.video_in_tx.try_send(queued.clone()) {
+                if let Ok(mut set) = self.dropped_pframe_windows.lock() {
+                    set.insert(win_id);
+                }
+                if let Ok(mut set) = self.reset_on_next_idr_windows.lock() {
+                    set.insert(win_id);
+                }
+                if matches!(error, mpsc::error::TrySendError::Closed(_)) {
+                    self.video_queue.note_completed(win_id, queued.queue_id);
+                    return 1;
+                }
                 if !self
                     .idr_inflight
                     .swap(true, std::sync::atomic::Ordering::AcqRel)
                 {
                     let sess = Arc::clone(self);
                     rt.spawn(async move {
-                        let _ = sess.video_in_tx.send(encoded).await;
+                        if let Err(error) = sess.video_in_tx.send(queued).await {
+                            sess.video_queue.note_completed(win_id, error.0.queue_id);
+                        }
                         sess.idr_inflight
                             .store(false, std::sync::atomic::Ordering::Release);
                     });
+                } else {
+                    self.video_queue.note_completed(win_id, queued.queue_id);
+                    return 1;
                 }
+            } else if let Ok(mut set) = self.dropped_pframe_windows.lock() {
+                set.remove(&win_id);
             }
             0
         } else {
@@ -486,11 +642,20 @@ impl PeerSession {
 
     /// Send a hardware-encoded video frame over the dedicated unidirectional Video Stream.
     pub async fn send_video_frame(&self, frame: &VideoFrame) -> Result<()> {
-        let encoded = frame.encode_frame();
-        self.video_in_tx
-            .send(encoded)
-            .await
-            .map_err(|_| OpenUUError::Protocol("video send stream closed".into()))
+        let queued = self.queue_video_frame(frame);
+        if let Err(error) = self.video_in_tx.send(queued).await {
+            self.video_queue.note_completed(frame.window_id, error.0.queue_id);
+            return Err(OpenUUError::Protocol("video send stream closed".into()));
+        }
+        Ok(())
+    }
+
+    fn queue_video_frame(&self, frame: &VideoFrame) -> QueuedVideoFrame {
+        QueuedVideoFrame {
+            bytes: frame.encode_frame(),
+            window_id: frame.window_id,
+            queue_id: self.video_queue.note_enqueued(frame.window_id, Instant::now()),
+        }
     }
 
     /// Enqueue an encoded audio frame in strict FIFO order on the caller thread.
@@ -570,6 +735,7 @@ impl PeerSession {
     }
 
     pub fn close(&self) {
+        self.video_queue.clear();
         if let Ok(mut guard) = self.webrtc_bridge.write() {
             if let Some(h) = guard.take() {
                 h.shutdown();
@@ -913,7 +1079,8 @@ async fn complete_host_handshake(
     }
 
     let is_web_peer = hello.os.eq_ignore_ascii_case("web");
-    let (session, channels) = spawn_session_loops(guard.take(), ctrl_tx, ctrl_rx, is_web_peer);
+    let (session, channels) =
+        spawn_session_loops(guard.take(), ctrl_tx, ctrl_rx, is_web_peer, true);
     Ok((session, channels, hello, verified_peer_key))
 }
 
@@ -1265,7 +1432,7 @@ async fn complete_client_handshake(
     }
 
     let verified_host_pk = verify_channel_auth_proof(&ack.public_key, &ack.device_id, guard.backend());
-    let (session, channels) = spawn_session_loops(guard.take(), ctrl_tx, ctrl_rx, false);
+    let (session, channels) = spawn_session_loops(guard.take(), ctrl_tx, ctrl_rx, false, false);
     Ok((session, channels, ack, verified_host_pk))
 }
 
@@ -1274,12 +1441,13 @@ fn spawn_session_loops(
     mut control_tx: BackendSendStream,
     mut control_rx: BackendRecvStream,
     is_web_host_peer: bool,
+    is_host: bool,
 ) -> (Arc<PeerSession>, IncomingChannels) {
     let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel::<pb::ControlEnvelope>(256);
     let (vid_out_tx, vid_out_rx) = mpsc::channel::<VideoFrame>(48);
     let (aud_out_tx, aud_out_rx) = mpsc::channel::<AudioFrame>(96);
     let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<(Bytes, bool)>(512);
-    let (vid_in_tx, mut vid_in_rx) = mpsc::channel::<Bytes>(12);
+    let (vid_in_tx, mut vid_in_rx) = mpsc::channel::<QueuedVideoFrame>(12);
     let (aud_in_tx, mut aud_in_rx) = mpsc::channel::<Bytes>(96);
     let dropped_pframe_windows = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<u32>::new()));
     let reset_on_next_idr_windows = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<u32>::new()));
@@ -1292,6 +1460,7 @@ fn spawn_session_loops(
             None
         }),
     );
+    let video_queue = Arc::new(VideoQueueTracker::default());
 
     // Dedicated signaling relay forwarder -> routes `WebRtcSignal` strictly over the QUIC/Iroh control stream
     let (signal_in_tx, mut signal_in_rx) = mpsc::channel::<Bytes>(64);
@@ -1334,10 +1503,11 @@ fn spawn_session_loops(
     let reset_idr_writer = Arc::clone(&reset_on_next_idr_windows);
     let bridge_for_video_tx = Arc::clone(&webrtc_bridge);
     let hold_for_video_tx = Arc::clone(&webrtc_hold_until);
+    let video_queue_writer = Arc::clone(&video_queue);
     tokio::spawn(async move {
         let mut video_streams: std::collections::HashMap<u32, BackendSendStream> =
             std::collections::HashMap::new();
-        let mut batch: Vec<Bytes> = Vec::with_capacity(16);
+        let mut batch: Vec<QueuedVideoFrame> = Vec::with_capacity(16);
         while let Some(first) = vid_in_rx.recv().await {
             batch.clear();
             batch.push(first);
@@ -1348,24 +1518,25 @@ fn spawn_session_loops(
             let mut reset_windows: std::collections::HashSet<u32> =
                 std::collections::HashSet::new();
             for i in 0..len {
-                let frame_bytes = &batch[i];
+                let entry = &batch[i];
+                let frame_bytes = &entry.bytes;
+                let win_id = entry.window_id;
                 if frame_bytes.len() < 7 {
+                    video_queue_writer.note_completed(win_id, entry.queue_id);
                     continue;
                 }
                 let is_idr = (frame_bytes[1] & 0x01) != 0;
-                let win_id = u32::from_be_bytes([
-                    frame_bytes[3],
-                    frame_bytes[4],
-                    frame_bytes[5],
-                    frame_bytes[6],
-                ]);
                 let win_slice = &frame_bytes[3..7];
                 if i + 1 < len {
                     let superseded_by_idr = batch[(i + 1)..].iter().any(|later| {
-                        later.len() >= 7 && (later[1] & 0x01) != 0 && &later[3..7] == win_slice
+                        later.window_id == win_id
+                            && later.bytes.len() >= 7
+                            && (later.bytes[1] & 0x01) != 0
+                            && &later.bytes[3..7] == win_slice
                     });
                     if superseded_by_idr {
                         reset_windows.insert(win_id);
+                        video_queue_writer.note_completed(win_id, entry.queue_id);
                         continue;
                     }
                 }
@@ -1377,6 +1548,7 @@ fn spawn_session_loops(
                     .and_then(|g| g.as_ref().map(|h| h.try_send_media(DC_KIND_VIDEO, frame_bytes.clone())))
                     .unwrap_or(false);
                 if sent_webrtc {
+                    video_queue_writer.note_completed(win_id, entry.queue_id);
                     continue;
                 }
 
@@ -1390,6 +1562,7 @@ fn spawn_session_loops(
                     .unwrap_or(Duration::ZERO);
                 if !hold_rem.is_zero() {
                     if !is_idr {
+                        video_queue_writer.note_completed(win_id, entry.queue_id);
                         continue;
                     }
                     // Brief yield for IDR to catch an imminent P2P open without stalling
@@ -1403,6 +1576,7 @@ fn spawn_session_loops(
                         })
                         .unwrap_or(false);
                     if sent_webrtc {
+                        video_queue_writer.note_completed(win_id, entry.queue_id);
                         continue;
                     }
                     let still_holding = hold_for_video_tx
@@ -1412,6 +1586,7 @@ fn spawn_session_loops(
                         .map(|until| Instant::now() < until)
                         .unwrap_or(false);
                     if still_holding {
+                        video_queue_writer.note_completed(win_id, entry.queue_id);
                         continue;
                     }
                 }
@@ -1435,11 +1610,15 @@ fn spawn_session_loops(
                     match backend_video_tx.open_uni().await {
                         Ok(mut s) => {
                             if s.write_all(&[StreamType::Video as u8]).await.is_err() {
+                                video_queue_writer.note_completed(win_id, entry.queue_id);
                                 break;
                             }
                             video_streams.insert(win_id, s);
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            video_queue_writer.note_completed(win_id, entry.queue_id);
+                            break;
+                        }
                     }
                 }
                 if let Some(s) = video_streams.get_mut(&win_id) {
@@ -1468,8 +1647,13 @@ fn spawn_session_loops(
                         }
                     }
                 }
+                video_queue_writer.note_completed(win_id, entry.queue_id);
+            }
+            for entry in &batch {
+                video_queue_writer.note_completed(entry.window_id, entry.queue_id);
             }
         }
+        video_queue_writer.clear();
     });
 
     // Audio stream writer: prefers WebRTC P2P DataChannel when open, falls back to QUIC stream (`0x02`).
@@ -1697,10 +1881,12 @@ fn spawn_session_loops(
 
     let session = Arc::new(PeerSession {
         backend,
+        is_host,
         webrtc_bridge,
         control_in_tx: ctrl_in_tx,
         video_in_tx: vid_in_tx,
         audio_in_tx: aud_in_tx,
+        video_queue,
         dropped_pframe_windows,
         reset_on_next_idr_windows,
         idr_inflight: std::sync::atomic::AtomicBool::new(false),
@@ -1985,6 +2171,40 @@ async fn read_audio_stream_loop(stream: &mut BackendRecvStream, tx: &mpsc::Sende
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn video_queue_keeps_oldest_frame_when_newer_submission_is_rejected() {
+        let queue = VideoQueueTracker::default();
+        let start = Instant::now();
+        let old_id = queue.note_enqueued(7, start);
+        let rejected_id = queue.note_enqueued(7, start + Duration::from_millis(50));
+        queue.note_completed(7, rejected_id);
+        let snapshot = queue.snapshot(start + Duration::from_millis(150));
+        assert_eq!(snapshot.queued_frames, 1);
+        assert_eq!(snapshot.oldest_frame_age_ms, 150);
+        queue.note_completed(7, old_id);
+        assert_eq!(
+            queue.snapshot(start + Duration::from_millis(150)).queued_frames,
+            0
+        );
+        assert!(queue.snapshot(Instant::now()).windows.iter().any(|w| w.window_id == 7));
+        assert!(queue
+            .snapshot(Instant::now() + VIDEO_QUEUE_RECOVERY_GRACE + Duration::from_secs(1))
+            .windows
+            .is_empty());
+        let oldest_id = queue.note_enqueued(8, start);
+        for _ in 0..VIDEO_QUEUE_MAX_FRAMES_PER_WINDOW {
+            queue.note_enqueued(8, start + Duration::from_millis(50));
+        }
+        assert_eq!(
+            queue.snapshot(start + Duration::from_millis(200)).oldest_frame_age_ms,
+            200
+        );
+        queue.note_completed(8, oldest_id);
+        assert_eq!(
+            queue.snapshot(start + Duration::from_millis(200)).oldest_frame_age_ms,
+            150
+        );
+    }
     use super::*;
     use crate::identity::TrustedPeer;
     use crate::protocol::{AudioCodec, VideoCodec, VIDEO_FLAG_KEYFRAME};
@@ -2013,6 +2233,14 @@ mod tests {
         let (host_session, mut host_ch, hello) = host_task.await.unwrap();
         assert_eq!(hello.device_name, "Client-Mac");
 
+        client_session
+            .control_in_tx
+            .send((Bytes::from_static(&[0, 0, 0, 3, 0xfa, 0x07, 0]), true))
+            .await
+            .unwrap();
+        let unknown = host_ch.control_rx.recv().await.unwrap();
+        assert!(unknown.payload.is_none());
+
         let text_env = pb::ControlEnvelope {
             seq: 2,
             payload: Some(pb::control_envelope::Payload::TextCommit(
@@ -2038,6 +2266,17 @@ mod tests {
         host_session.send_video_frame(&sample_frame).await.unwrap();
         let received_frame = client_ch.video_rx.recv().await.unwrap();
         assert_eq!(received_frame, sample_frame);
+
+        for flags in [VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_KEYFRAME | 0x04] {
+            let software_frame = VideoFrame {
+                codec: VideoCodec::Vp9,
+                flags,
+                payload: Bytes::from_static(&[0x05, 0xa0, 0x03, 0x84, 0x82, 0x49, 0x83]),
+                ..sample_frame.clone()
+            };
+            host_session.send_video_frame(&software_frame).await.unwrap();
+            assert_eq!(client_ch.video_rx.recv().await.unwrap(), software_frame);
+        }
 
         let sample_audio = AudioFrame {
             codec: AudioCodec::AacLc,
@@ -2492,5 +2731,166 @@ mod tests {
         host_sess.close();
         host_ep.close().await;
         client_ep.close().await;
+    }
+
+    #[test]
+    fn realtime_submit_rejections_keep_tracker_tokens_stable() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (client_session, host_session) = rt.block_on(async {
+            let host_id = DeviceIdentity::ephemeral("Queue-Host").unwrap();
+            let client_id = DeviceIdentity::ephemeral("Queue-Client").unwrap();
+            let pin = "319475";
+            let endpoint = bind_host_endpoint(&host_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = endpoint.local_addr().unwrap();
+            let host_task = tokio::spawn(async move {
+                accept_client_session(&endpoint, &host_id, Some(pin))
+                    .await
+                    .unwrap()
+            });
+            let (client_session, _client_ch, ack) =
+                connect_to_host(&client_id, addr, pin).await.unwrap();
+            assert!(ack.accepted);
+            let (host_session, _host_ch, _hello) = host_task.await.unwrap();
+            (client_session, host_session)
+        });
+
+        let (control_tx, _control_rx) = mpsc::channel::<(Bytes, bool)>(4);
+        let (video_tx, mut video_rx) = mpsc::channel::<QueuedVideoFrame>(1);
+        let (audio_tx, _audio_rx) = mpsc::channel::<Bytes>(4);
+        let tracker = Arc::new(VideoQueueTracker::default());
+        let session = Arc::new(PeerSession {
+            backend: host_session.backend.clone(),
+            is_host: true,
+            webrtc_bridge: Arc::new(std::sync::RwLock::new(None)),
+            control_in_tx: control_tx,
+            video_in_tx: video_tx,
+            audio_in_tx: audio_tx,
+            video_queue: Arc::clone(&tracker),
+            dropped_pframe_windows: Arc::new(std::sync::Mutex::new(Default::default())),
+            reset_on_next_idr_windows: Arc::new(std::sync::Mutex::new(Default::default())),
+            idr_inflight: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let frame = |keyframe: bool| VideoFrame {
+            codec: VideoCodec::H264,
+            flags: if keyframe { VIDEO_FLAG_KEYFRAME } else { 0 },
+            window_id: 70,
+            timestamp_us: 1,
+            width: 640,
+            height: 360,
+            payload: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
+        };
+
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(false)),
+            0
+        );
+        assert_eq!(session.video_queue_snapshot().queued_frames, 1);
+
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(false)),
+            1
+        );
+        assert_eq!(session.video_queue_snapshot().queued_frames, 1);
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(false)),
+            1
+        );
+        assert_eq!(session.video_queue_snapshot().queued_frames, 1);
+        assert!(session
+            .dropped_pframe_windows
+            .lock()
+            .unwrap()
+            .contains(&70));
+
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(true)),
+            0
+        );
+        let after_background_idr = session.video_queue_snapshot().queued_frames;
+        assert_eq!(after_background_idr, 2);
+        let before_gated_p = session.video_queue_snapshot().queued_frames;
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(false)),
+            1
+        );
+        assert_eq!(
+            session.video_queue_snapshot().queued_frames,
+            before_gated_p
+        );
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(true)),
+            1
+        );
+        assert_eq!(
+            session.video_queue_snapshot().queued_frames,
+            after_background_idr
+        );
+
+        rt.block_on(async {
+            video_rx.recv().await.expect("pending P-frame must be dequeued");
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+                if !session
+                    .idr_inflight
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    break;
+                }
+            }
+        });
+        assert!(!session
+            .idr_inflight
+            .load(std::sync::atomic::Ordering::Acquire));
+        let pending_idr = loop {
+            if let Ok(entry) = video_rx.try_recv() {
+                break entry;
+            }
+            rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            });
+        };
+        assert_eq!(pending_idr.window_id, 70);
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(false)),
+            1
+        );
+        let before_immediate_idr = session.video_queue_snapshot().queued_frames;
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(false)),
+            1
+        );
+        assert_eq!(
+            session.video_queue_snapshot().queued_frames,
+            before_immediate_idr
+        );
+        drop(pending_idr);
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(true)),
+            0
+        );
+        let immediate_idr = video_rx.try_recv().expect("immediate IDR must enter the queue");
+        drop(immediate_idr);
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(false)),
+            0
+        );
+
+        drop(video_rx);
+        let before_closed = session.video_queue_snapshot().queued_frames;
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(true)),
+            1
+        );
+        assert_eq!(
+            session.video_queue_snapshot().queued_frames,
+            before_closed
+        );
+
+        client_session.close();
+        host_session.close();
     }
 }
