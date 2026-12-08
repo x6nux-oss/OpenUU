@@ -67,6 +67,7 @@ struct ClientStreamQualityConfig: Sendable, Equatable {
     var hevcUnsupported: Bool = false
     var supportsVP9: Bool = false
     var prefer444: Bool = false
+    var preferredCodec: UInt32 = 0
 
     static let `default` = ClientStreamQualityConfig()
 }
@@ -271,6 +272,10 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     private var forceNextKeyframe = true
     private var currentFilter: SCContentFilter?
     private var currentConfig: SCStreamConfiguration?
+    private let privacyLock = NSLock()
+    private var privacyExcludedWindowIDs: Set<CGWindowID> = []
+    private var lastDesktopCaptureRequest: (display: SCDisplay, windowID: UInt32, fps: Int,
+                                            scaleFactor: CGFloat, excludeInputHUDs: Bool)?
     private var currentFPS: Int = 60
     private var lastTrackedSize: CGSize = .zero
     private var isDesktopCapture = false
@@ -310,10 +315,23 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         clientQuality.supportsVP9 && SoftwareVideoCodecEnvironment.isAvailable && !isFloatingPopover && !softwareUnavailable
     }
 
+    private func withPrivacyLock<T>(_ body: () -> T) -> T {
+        privacyLock.lock()
+        defer { privacyLock.unlock() }
+        return body()
+    }
+
     private var requestedSoftwareChroma: SoftwareVideoChroma? {
         guard canUseVP9 else { return nil }
+        if clientQuality.preferredCodec == 1 || clientQuality.preferredCodec == 2 { return nil }
         if clientQuality.prefer444 { return .yuv444 }
-        return softwareFallback ? .yuv420 : nil
+        return softwareFallback || clientQuality.preferredCodec == 4 ? .yuv420 : nil
+    }
+
+    private var wantsHEVC: Bool {
+        guard !clientQuality.hevcUnsupported, !isFloatingPopover, clientQuality.preferredCodec != 1 else { return false }
+        return clientQuality.preferredCodec == 2 || networkTier.prefersHEVC || clientQuality.preferHEVC ||
+            clientQuality.mode == .smooth || clientQuality.mode == .low
     }
 
     private var needsBGRACapture: Bool {
@@ -632,16 +650,32 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         excludeInputHUDs: Bool = true
     ) async throws {
         await stopCapture()
+        let privacyWindowIDs = withPrivacyLock { privacyExcludedWindowIDs }
+
         var excludedWindows: [SCWindow] = []
-        if excludeInputHUDs,
+        if excludeInputHUDs || !privacyWindowIDs.isEmpty,
            let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) {
-            excludedWindows = content.windows.filter { win in
-                let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
-                return bid.contains("cursoruiviewservice") ||
-                    bid == "com.apple.textinputswitcher" ||
-                    bid == "com.apple.textinputmenuagent" ||
-                    bid.contains(".inputmethod.")
+            if excludeInputHUDs {
+                excludedWindows = content.windows.filter { win in
+                    let bid = (win.owningApplication?.bundleIdentifier ?? "").lowercased()
+                    return bid.contains("cursoruiviewservice") ||
+                        bid == "com.apple.textinputswitcher" ||
+                        bid == "com.apple.textinputmenuagent" ||
+                        bid.contains(".inputmethod.")
+                }
             }
+            if !privacyWindowIDs.isEmpty {
+                let windowsByID = Dictionary(
+                    uniqueKeysWithValues: content.windows.map { ($0.windowID, $0) }
+                )
+                let overlays = privacyWindowIDs.compactMap { windowsByID[$0] }
+                guard overlays.count == privacyWindowIDs.count else {
+                    throw NSError(domain: "OpenUU.PrivacyScreen", code: 1)
+                }
+                excludedWindows.append(contentsOf: overlays)
+            }
+        } else if !privacyWindowIDs.isEmpty {
+            throw NSError(domain: "OpenUU.PrivacyScreen", code: 1)
         }
         let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
         let filterScale = CGFloat(max(1.0, filter.pointPixelScale))
@@ -701,8 +735,40 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
         try await scStream.startCapture()
         self.stream = scStream
+        withPrivacyLock {
+            lastDesktopCaptureRequest = (display, windowID, fps, scaleFactor, excludeInputHUDs)
+        }
 
         scheduleInitialScreenshotFallbacks(scStream: scStream, filter: filter, config: config)
+    }
+
+    /// 单窗口模式无需重建流；全桌面模式会按当前隐私黑窗 ID 重建 `SCContentFilter`。
+    @discardableResult
+    func setPrivacyExcludedWindowIDs(_ windowIDs: Set<CGWindowID>) async -> Bool {
+        let (changed, request) = withPrivacyLock { () -> (Bool, (display: SCDisplay, windowID: UInt32, fps: Int,
+                                                                  scaleFactor: CGFloat, excludeInputHUDs: Bool)?) in
+            let changed = privacyExcludedWindowIDs != windowIDs
+            privacyExcludedWindowIDs = windowIDs
+            return (changed, lastDesktopCaptureRequest)
+        }
+
+        guard changed, let request else { return true }
+        do {
+            try await startDesktopCapture(
+                display: request.display,
+                windowID: request.windowID,
+                fps: request.fps,
+                scaleFactor: request.scaleFactor,
+                excludeInputHUDs: request.excludeInputHUDs
+            )
+            return true
+        } catch {
+            OpenUULogger.shared.error(
+                "CAPTURE",
+                "privacy exclusion restart failed error=\(error.localizedDescription)"
+            )
+            return false
+        }
     }
 
     func checkWindowSizeNow() {
@@ -819,7 +885,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     func setClientQuality(_ quality: ClientStreamQualityConfig) {
         captureQueue.async { [weak self] in
             guard let self, self.clientQuality != quality else { return }
-            if self.clientQuality.supportsVP9 != quality.supportsVP9 || self.clientQuality.prefer444 != quality.prefer444 {
+            if self.clientQuality.supportsVP9 != quality.supportsVP9 || self.clientQuality.prefer444 != quality.prefer444 ||
+                self.clientQuality.preferredCodec != quality.preferredCodec {
                 self.softwareUnavailable = false
             }
             self.clientQuality = quality
@@ -866,12 +933,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
 
     private func reconcileLiveStreamParameters() {
         let effFPS = effectiveTargetFPS(baseFPS: currentFPS)
-        let wantHEVC = !clientQuality.hevcUnsupported && !isFloatingPopover && (
-            networkTier.prefersHEVC ||
-            clientQuality.preferHEVC ||
-            clientQuality.mode == .smooth ||
-            clientQuality.mode == .low
-        )
+        let wantHEVC = wantsHEVC
         let (encW, encH) = effectiveEncodeDimensions(for: lastTrackedSize)
         if let cfg = currentConfig {
             cfg.minimumFrameInterval = captureFrameInterval(fps: effFPS)
@@ -1127,6 +1189,9 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     func stopCapture() async {
+        withPrivacyLock {
+            lastDesktopCaptureRequest = nil
+        }
         currentFilter = nil
         currentConfig = nil
         if let stream {
@@ -1155,12 +1220,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         // Always prefer universally-compatible H.264 for compact floating popovers/context menus so small
         // menu dimensions never hit hardware HEVC minimum-dimension quirks on Apple Silicon or mobile decoders.
-        let wantHEVC = !forceH264 && !clientQuality.hevcUnsupported && !isFloatingPopover && (
-            networkTier.prefersHEVC ||
-            clientQuality.preferHEVC ||
-            clientQuality.mode == .smooth ||
-            clientQuality.mode == .low
-        )
+        let wantHEVC = !forceH264 && wantsHEVC
         let codecTag = wantHEVC ? "hevc" : "h264"
         let key = "\(codecTag)-\(width)x\(height)"
         if let cached = encoderCache[key] {

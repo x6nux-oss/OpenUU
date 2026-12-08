@@ -5,6 +5,7 @@ name = "openuu-web"
 version = "0.8.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/x6nux-oss/OpenUU"
 description = "Experimental OpenUU WebAssembly client core (iroh signaling/fallback + Protobuf codec)"
 
 [lib]

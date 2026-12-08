@@ -77,6 +77,7 @@ cat > "$APP_DIR/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" << 'EOF'
 "NSLocalNetworkUsageDescription" = "OpenUU 需要在局域网内自动发现并连接你的另一台 Mac。";
 "NSScreenCaptureUsageDescription" = "OpenUU 需要屏幕录制权限以实时捕获你选择的单个应用窗口。";
 "NSAudioCaptureUsageDescription" = "OpenUU 需要系统音频采集权限，以便在远控时将应用声音传到控制端并自动静音被控电脑外放。";
+"NSMicrophoneUsageDescription" = "OpenUU 需要麦克风权限，以便在远程会话中进行双向语音通话。";
 EOF
 
 cat > "$APP_DIR/Contents/Resources/zh-Hant.lproj/InfoPlist.strings" << 'EOF'
@@ -85,6 +86,7 @@ cat > "$APP_DIR/Contents/Resources/zh-Hant.lproj/InfoPlist.strings" << 'EOF'
 "NSLocalNetworkUsageDescription" = "OpenUU 需要在區域網路內自動發現並連接你的另一台 Mac。";
 "NSScreenCaptureUsageDescription" = "OpenUU 需要螢幕錄製權限以即時擷取你選擇的單個應用程式視窗。";
 "NSAudioCaptureUsageDescription" = "OpenUU 需要系統音訊擷取權限，以便在遠端控制時將應用程式聲音傳至控制端並自動靜音被控電腦喇叭。";
+"NSMicrophoneUsageDescription" = "OpenUU 需要麥克風權限，以便在遠端工作階段中進行雙向語音通話。";
 EOF
 
 cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" << 'EOF'
@@ -93,6 +95,7 @@ cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" << 'EOF'
 "NSLocalNetworkUsageDescription" = "OpenUU needs local network access to discover and connect to your other Mac.";
 "NSScreenCaptureUsageDescription" = "OpenUU needs Screen Recording permission to stream the application windows you select.";
 "NSAudioCaptureUsageDescription" = "OpenUU needs System Audio Recording permission to stream remote app audio and mute the host speaker while connected.";
+"NSMicrophoneUsageDescription" = "OpenUU needs microphone access for two-way voice during a remote session.";
 EOF
 
 cat > "$APP_DIR/Contents/Resources/ja.lproj/InfoPlist.strings" << 'EOF'
@@ -101,6 +104,7 @@ cat > "$APP_DIR/Contents/Resources/ja.lproj/InfoPlist.strings" << 'EOF'
 "NSLocalNetworkUsageDescription" = "OpenUU が同一ネットワーク上の他の Mac を自動検出し接続するために、ローカルネットワークへのアクセスが必要です。";
 "NSScreenCaptureUsageDescription" = "OpenUU が選択した単一アプリウィンドウをリアルタイムにキャプチャするため、画面収録権限が必要です。";
 "NSAudioCaptureUsageDescription" = "リモート操作中にアプリの音声を操作側へ送信し、ホスト側のスピーカーを自動ミュートするため、システムオーディオ録音権限が必要です。";
+"NSMicrophoneUsageDescription" = "リモートセッション中の双方向音声通話にマイクを使用するため、マイクへのアクセスが必要です。";
 EOF
 
 cat > "$APP_DIR/Contents/Resources/ko.lproj/InfoPlist.strings" << 'EOF'
@@ -109,6 +113,7 @@ cat > "$APP_DIR/Contents/Resources/ko.lproj/InfoPlist.strings" << 'EOF'
 "NSLocalNetworkUsageDescription" = "OpenUU가 로컬 네트워크에서 다른 Mac을 자동으로 찾고 연결하려면 로컬 네트워크 접근 권한이 필요합니다.";
 "NSScreenCaptureUsageDescription" = "OpenUU가 선택한 개별 앱 창을 실시간으로 전송하려면 화면 기록 권한이 필요합니다.";
 "NSAudioCaptureUsageDescription" = "원격 제어 중 앱 오디오를 컨트롤러로 전송하고 호스트 스피커를 자동 음소거하려면 시스템 오디오 녹음 권한이 필요합니다.";
+"NSMicrophoneUsageDescription" = "원격 세션에서 양방향 음성 통화를 위해 마이크에 접근해야 합니다.";
 EOF
 
 cat > "$APP_DIR/Contents/Resources/de.lproj/InfoPlist.strings" << 'EOF'
@@ -117,6 +122,7 @@ cat > "$APP_DIR/Contents/Resources/de.lproj/InfoPlist.strings" << 'EOF'
 "NSLocalNetworkUsageDescription" = "OpenUU benötigt Zugriff auf das lokale Netzwerk, um deinen anderen Mac zu finden und zu verbinden.";
 "NSScreenCaptureUsageDescription" = "OpenUU benötigt die Berechtigung „Bildschirmaufnahme“, um ausgewählte App-Fenster live zu übertragen.";
 "NSAudioCaptureUsageDescription" = "OpenUU benötigt die Berechtigung „Systemaudioaufnahme“, um App-Audio zu übertragen und den Host-Lautsprecher während der Verbindung stummzuschalten.";
+"NSMicrophoneUsageDescription" = "OpenUU benötigt Mikrofonzugriff für beidseitige Sprache während einer Remote-Sitzung.";
 EOF
 
 cat > "$APP_DIR/Contents/Resources/es.lproj/InfoPlist.strings" << 'EOF'
@@ -125,6 +131,7 @@ cat > "$APP_DIR/Contents/Resources/es.lproj/InfoPlist.strings" << 'EOF'
 "NSLocalNetworkUsageDescription" = "OpenUU necesita acceso a la red local para detectar y conectarse a tu otro Mac.";
 "NSScreenCaptureUsageDescription" = "OpenUU necesita permiso de Grabación de pantalla para transmitir las ventanas de aplicaciones que selecciones.";
 "NSAudioCaptureUsageDescription" = "OpenUU necesita permiso de Grabación de audio del sistema para transmitir el sonido remoto y silenciar el altavoz del anfitrión mientras está conectado.";
+"NSMicrophoneUsageDescription" = "OpenUU necesita acceso al micrófono para la voz bidireccional durante una sesión remota.";
 EOF
 
 cat > "$APP_DIR/Contents/Resources/fr.lproj/InfoPlist.strings" << 'EOF'
@@ -133,6 +140,7 @@ cat > "$APP_DIR/Contents/Resources/fr.lproj/InfoPlist.strings" << 'EOF'
 "NSLocalNetworkUsageDescription" = "OpenUU a besoin d'accéder au réseau local pour découvrir et se connecter à votre autre Mac.";
 "NSScreenCaptureUsageDescription" = "OpenUU a besoin de l'autorisation d'enregistrement de l'écran pour diffuser les fenêtres d'applications que vous sélectionnez.";
 "NSAudioCaptureUsageDescription" = "OpenUU a besoin de l'autorisation d'enregistrement audio système pour diffuser le son des applications à distance et couper le haut-parleur de l'hôte pendant la connexion.";
+"NSMicrophoneUsageDescription" = "OpenUU a besoin d'accéder au microphone pour la voix bidirectionnelle pendant une session distante.";
 EOF
 
 cat > "$APP_DIR/Contents/Resources/pt-BR.lproj/InfoPlist.strings" << 'EOF'
@@ -141,6 +149,7 @@ cat > "$APP_DIR/Contents/Resources/pt-BR.lproj/InfoPlist.strings" << 'EOF'
 "NSLocalNetworkUsageDescription" = "O OpenUU precisa de acesso à rede local para descobrir e conectar-se ao seu outro Mac.";
 "NSScreenCaptureUsageDescription" = "O OpenUU precisa da permissão de Gravação de Tela para transmitir as janelas de aplicativos selecionadas.";
 "NSAudioCaptureUsageDescription" = "O OpenUU precisa da permissão de Gravação de Áudio do Sistema para transmitir o áudio remoto do app e silenciar o alto-falante do host durante a conexão.";
+"NSMicrophoneUsageDescription" = "O OpenUU precisa de acesso ao microfone para voz bidirecional durante uma sessão remota.";
 EOF
 
 cat > "$APP_DIR/Contents/Resources/ru.lproj/InfoPlist.strings" << 'EOF'
@@ -149,6 +158,7 @@ cat > "$APP_DIR/Contents/Resources/ru.lproj/InfoPlist.strings" << 'EOF'
 "NSLocalNetworkUsageDescription" = "OpenUU требуется доступ к локальной сети для обнаружения и подключения к другим вашим Mac.";
 "NSScreenCaptureUsageDescription" = "OpenUU требуется разрешение на запись экрана для трансляции выбранных окон приложений.";
 "NSAudioCaptureUsageDescription" = "OpenUU требуется доступ к системному аудио, чтобы передавать звук приложений и отключать динамики хоста во время сеанса.";
+"NSMicrophoneUsageDescription" = "OpenUU требуется доступ к микрофону для двусторонней голосовой связи во время удалённого сеанса.";
 EOF
 
 cat > "$APP_DIR/Contents/Info.plist" << EOF
@@ -205,6 +215,8 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
     <string>OpenUU needs Screen Recording permission to stream the application windows you select.</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>OpenUU needs System Audio Recording permission to stream remote app audio and mute the host speaker while connected.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>OpenUU needs microphone access for two-way voice during a remote session.</string>
 </dict>
 </plist>
 EOF

@@ -553,6 +553,90 @@ struct AppSummaryJson {
     icon_png_b64: String,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+struct DisplaySummaryJson {
+    #[serde(default)]
+    display_id: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default)]
+    is_main: bool,
+    #[serde(default)]
+    is_virtual: bool,
+    #[serde(default)]
+    width_pt: u32,
+    #[serde(default)]
+    height_pt: u32,
+    #[serde(default)]
+    pixel_width: u32,
+    #[serde(default)]
+    pixel_height: u32,
+    #[serde(default)]
+    scale: f32,
+    #[serde(default)]
+    refresh_hz: u32,
+    #[serde(default)]
+    modes: Vec<DisplayModeJson>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct DisplayModeJson {
+    #[serde(default)]
+    width_pt: u32,
+    #[serde(default)]
+    height_pt: u32,
+    #[serde(default)]
+    pixel_width: u32,
+    #[serde(default)]
+    pixel_height: u32,
+    #[serde(default)]
+    refresh_hz: u32,
+    #[serde(default)]
+    hidpi: bool,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct DisplayCapabilitiesJson {
+    #[serde(default)]
+    list_displays: bool,
+    #[serde(default)]
+    select_display: bool,
+    #[serde(default)]
+    set_resolution: bool,
+    #[serde(default)]
+    set_hidpi: bool,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct DisplayTopologyJson {
+    #[serde(default)]
+    displays: Vec<DisplaySummaryJson>,
+    #[serde(default)]
+    selected_display_id: u32,
+    #[serde(default)]
+    capabilities: DisplayCapabilitiesJson,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct DisplaySelectionResultJson {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    error: String,
+    #[serde(default)]
+    display_id: u32,
+    #[serde(default)]
+    width_pt: u32,
+    #[serde(default)]
+    height_pt: u32,
+    #[serde(default)]
+    pixel_width: u32,
+    #[serde(default)]
+    pixel_height: u32,
+    #[serde(default)]
+    hidpi: bool,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ControlEventJson {
@@ -612,6 +696,7 @@ enum ControlEventJson {
         hevc_unsupported: bool,
         supports_vp9: bool,
         prefer_444: bool,
+        preferred_codec: u32,
     },
     CongestionHint {
         window_id: u32,
@@ -677,6 +762,26 @@ enum ControlEventJson {
         display_queue_ms: u32,
         skipped_frames: u32,
         renderer_stalls: u32,
+    },
+    DisplayListReq,
+    DesktopAction {
+        action_kind: i32,
+        action_enabled: bool,
+        action_text: String,
+        action_capabilities: u32,
+    },
+    DisplayTopology {
+        topology: DisplayTopologyJson,
+    },
+    SelectDisplay {
+        display_id: u32,
+        width_pt: u32,
+        height_pt: u32,
+        refresh_hz: u32,
+        hidpi: bool,
+    },
+    DisplaySelectionResult {
+        result: DisplaySelectionResultJson,
     },
     VideoQueue {
         window_id: u32,
@@ -768,6 +873,7 @@ fn envelope_to_json(env: &pb::ControlEnvelope) -> String {
             hevc_unsupported: sq.hevc_unsupported,
             supports_vp9: sq.supports_vp9,
             prefer_444: sq.prefer_444,
+            preferred_codec: sq.preferred_codec,
         },
         Some(pb::control_envelope::Payload::VideoFeedback(f)) => {
             ControlEventJson::VideoFeedback {
@@ -777,6 +883,82 @@ fn envelope_to_json(env: &pb::ControlEnvelope) -> String {
                 display_queue_ms: f.display_queue_ms.min(600_000),
                 skipped_frames: f.skipped_frames.min(1_000_000),
                 renderer_stalls: f.renderer_stalls.min(1_000_000),
+            }
+        }
+        Some(pb::control_envelope::Payload::DisplayListReq(_)) => ControlEventJson::DisplayListReq,
+        Some(pb::control_envelope::Payload::DesktopAction(action)) => {
+            if action.text.len() > 4096 || pb::desktop_action::Kind::try_from(action.kind).is_err() {
+                ControlEventJson::Other { debug: "invalid desktop action".into() }
+            } else {
+                ControlEventJson::DesktopAction {
+                    action_kind: action.kind,
+                    action_enabled: action.enabled,
+                    action_text: action.text.clone(),
+                    action_capabilities: action.capabilities,
+                }
+            }
+        }
+        Some(pb::control_envelope::Payload::DisplayTopology(t)) => {
+            let cap = t.capabilities.clone().unwrap_or_default();
+            ControlEventJson::DisplayTopology {
+                topology: DisplayTopologyJson {
+                    displays: t
+                        .displays
+                        .iter()
+                        .map(|d| DisplaySummaryJson {
+                            display_id: d.display_id,
+                            name: d.name.clone(),
+                            is_main: d.is_main,
+                            is_virtual: d.is_virtual,
+                            width_pt: d.width_pt,
+                            height_pt: d.height_pt,
+                            pixel_width: d.pixel_width,
+                            pixel_height: d.pixel_height,
+                            scale: d.scale,
+                            refresh_hz: d.refresh_hz,
+                            modes: d
+                                .modes
+                                .iter()
+                                .map(|m| DisplayModeJson {
+                                    width_pt: m.width_pt,
+                                    height_pt: m.height_pt,
+                                    pixel_width: m.pixel_width,
+                                    pixel_height: m.pixel_height,
+                                    refresh_hz: m.refresh_hz,
+                                    hidpi: m.hidpi,
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                    selected_display_id: t.selected_display_id,
+                    capabilities: DisplayCapabilitiesJson {
+                        list_displays: cap.list_displays,
+                        select_display: cap.select_display,
+                        set_resolution: cap.set_resolution,
+                        set_hidpi: cap.set_hidpi,
+                    },
+                },
+            }
+        }
+        Some(pb::control_envelope::Payload::SelectDisplay(s)) => ControlEventJson::SelectDisplay {
+            display_id: s.display_id,
+            width_pt: s.width_pt,
+            height_pt: s.height_pt,
+            refresh_hz: s.refresh_hz,
+            hidpi: s.hidpi,
+        },
+        Some(pb::control_envelope::Payload::DisplaySelectionResult(r)) => {
+            ControlEventJson::DisplaySelectionResult {
+                result: DisplaySelectionResultJson {
+                    ok: r.ok,
+                    error: r.error.clone(),
+                    display_id: r.display_id,
+                    width_pt: r.width_pt,
+                    height_pt: r.height_pt,
+                    pixel_width: r.pixel_width,
+                    pixel_height: r.pixel_height,
+                    hidpi: r.hidpi,
+                },
             }
         }
         Some(pb::control_envelope::Payload::Notification(n)) => ControlEventJson::Notification {
@@ -940,7 +1122,24 @@ fn attach_session_callbacks(
     let active_for_ctrl = Arc::clone(&active_session);
     tokio::spawn(async move {
         let _iroh_client_lease = iroh_client_lease;
-        while let Some(env) = channels.control_rx.recv().await {
+        while let Some(mut env) = channels.control_rx.recv().await {
+            let still_active = active_for_ctrl.lock().ok().is_some_and(|active| {
+                active.as_ref().is_some_and(|current| Arc::ptr_eq(current, &session_for_ctrl))
+            });
+            if !still_active {
+                break;
+            }
+            if let Some(pb::control_envelope::Payload::DesktopAction(action)) = &mut env.payload {
+                if action.kind == pb::desktop_action::Kind::SwitchSides as i32 {
+                    if !session_for_ctrl.is_host() {
+                        continue;
+                    }
+                    let Some(offer) = authenticated_switch_offer(&action.text, session_for_ctrl.authenticated_peer_key()) else {
+                        continue;
+                    };
+                    action.text = offer;
+                }
+            }
             if let Some(cb) = on_control {
                 let json = envelope_to_json(&env);
                 if let Ok(cstr) = CString::new(json) {
@@ -1071,6 +1270,31 @@ fn attach_session_callbacks(
             }
         }
     });
+}
+
+const REVERSE_TICKET_PREFIX: &str = "reverse+";
+
+fn authenticated_switch_offer(text: &str, authenticated_peer: Option<&str>) -> Option<String> {
+    let authenticated_peer = authenticated_peer?;
+    if text.len() > 4096 {
+        return None;
+    }
+    #[derive(Deserialize, Serialize)]
+    struct SwitchOffer {
+        target: String,
+        nonce: String,
+    }
+    let mut offer: SwitchOffer = serde_json::from_str(text).ok()?;
+    let mut ticket = OpenUUTicket::decode(&offer.target).ok()?;
+    if ticket.endpoint_id != authenticated_peer || uuid::Uuid::parse_str(&offer.nonce).is_err() {
+        return None;
+    }
+    ticket.lan_quic_port = 0;
+    ticket.cert_fingerprint.clear();
+    ticket.device_code.clear();
+    ticket.device_id.clear();
+    offer.target = format!("{REVERSE_TICKET_PREFIX}{}", ticket.encode().ok()?);
+    serde_json::to_string(&offer).ok()
 }
 
 #[no_mangle]
@@ -2241,7 +2465,13 @@ unsafe fn openuu_connect_smart_inner(
     let Ok(pin_str) = CStr::from_ptr(pin).to_str() else {
         return -3;
     };
-    let raw_target = target_str.trim().to_string();
+    let target_str = target_str.trim();
+    let reverse_ticket = target_str.strip_prefix(REVERSE_TICKET_PREFIX);
+    let require_iroh = reverse_ticket.is_some();
+    let raw_target = reverse_ticket.unwrap_or(target_str).to_string();
+    if require_iroh && !raw_target.starts_with(TICKET_PREFIX) {
+        return -4;
+    }
     if raw_target.is_empty() {
         return -4;
     }
@@ -2276,6 +2506,9 @@ unsafe fn openuu_connect_smart_inner(
             None
         };
         let lan_peer = discovery_arc.lock().ok().and_then(|g| {
+            if require_iroh {
+                return None;
+            }
             let d = g.as_ref()?;
             d.find_peer_by_code_or_id(&raw_target).or_else(|| {
                 let t = predecoded_ticket.as_ref()?;
@@ -2379,7 +2612,10 @@ unsafe fn openuu_connect_smart_inner(
         if raw_target.starts_with(TICKET_PREFIX) {
             emit_step("正在解析跨网连接串并提取候选路由...");
             match OpenUUTicket::decode(&raw_target) {
-                Ok(t) => {
+                Ok(mut t) => {
+                    if require_iroh {
+                        t.lan_quic_port = 0;
+                    }
                     saved_code = t.device_code.clone();
                     match t.to_endpoint_addr(&extra_relays) {
                         Ok(addr) => {
@@ -3431,6 +3667,7 @@ pub unsafe extern "C" fn openuu_send_stream_quality(
             hevc_unsupported,
             supports_vp9: false,
             prefer_444: false,
+            preferred_codec: 0,
         }),
     )
 }
@@ -3461,6 +3698,39 @@ pub unsafe extern "C" fn openuu_send_stream_quality_with_codecs(
             hevc_unsupported,
             supports_vp9,
             prefer_444: prefer_444 && supports_vp9,
+            preferred_codec: 0,
+        }),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_send_stream_quality_with_preference(
+    rt: *mut OpenUURuntime,
+    quality_mode: u32,
+    max_long_edge: u32,
+    max_fps: u32,
+    max_bitrate_kbps: u32,
+    prefer_hevc: bool,
+    hevc_unsupported: bool,
+    supports_vp9: bool,
+    prefer_444: bool,
+    preferred_codec: u32,
+) -> i32 {
+    if rt.is_null() {
+        return -1;
+    }
+    send_control_async(
+        &*rt,
+        pb::control_envelope::Payload::StreamQuality(pb::StreamQualityRequest {
+            quality_mode,
+            max_long_edge,
+            max_fps,
+            max_bitrate_kbps,
+            prefer_hevc: prefer_hevc && !hevc_unsupported,
+            hevc_unsupported,
+            supports_vp9,
+            prefer_444: prefer_444 && supports_vp9,
+            preferred_codec,
         }),
     )
 }
@@ -3684,6 +3954,154 @@ pub unsafe extern "C" fn openuu_send_window_topology_json(
     send_control_async(
         &*rt,
         pb::control_envelope::Payload::WindowTopology(pb::WindowTopologyUpdate { windows }),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_request_display_list(rt: *mut OpenUURuntime) -> i32 {
+    if rt.is_null() {
+        return -1;
+    }
+    send_control_async(
+        &*rt,
+        pb::control_envelope::Payload::DisplayListReq(pb::DisplayListRequest {}),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_send_desktop_action(
+    rt: *mut OpenUURuntime,
+    kind: i32,
+    enabled: bool,
+    text_utf8: *const c_char,
+    capabilities: u32,
+) -> i32 {
+    if rt.is_null() || text_utf8.is_null() || pb::desktop_action::Kind::try_from(kind).is_err() {
+        return -1;
+    }
+    let Ok(text) = CStr::from_ptr(text_utf8).to_str() else { return -2 };
+    if text.len() > 4096 {
+        return -2;
+    }
+    send_control_async(
+        &*rt,
+        pb::control_envelope::Payload::DesktopAction(pb::DesktopAction {
+            kind,
+            enabled,
+            text: text.to_owned(),
+            capabilities,
+        }),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_send_display_topology_json(
+    rt: *mut OpenUURuntime,
+    topology_json: *const c_char,
+) -> i32 {
+    if rt.is_null() || topology_json.is_null() {
+        return -1;
+    }
+    let Ok(json_str) = CStr::from_ptr(topology_json).to_str() else {
+        return -2;
+    };
+    let Ok(topology) = serde_json::from_str::<DisplayTopologyJson>(json_str) else {
+        return -3;
+    };
+    let displays = topology
+        .displays
+        .into_iter()
+        .map(|d| pb::HostDisplayInfo {
+            display_id: d.display_id,
+            name: d.name,
+            is_main: d.is_main,
+            is_virtual: d.is_virtual,
+            width_pt: d.width_pt,
+            height_pt: d.height_pt,
+            pixel_width: d.pixel_width,
+            pixel_height: d.pixel_height,
+            scale: d.scale,
+            refresh_hz: d.refresh_hz,
+            modes: d
+                .modes
+                .into_iter()
+                .map(|m| pb::DisplayModeInfo {
+                    width_pt: m.width_pt,
+                    height_pt: m.height_pt,
+                    pixel_width: m.pixel_width,
+                    pixel_height: m.pixel_height,
+                    refresh_hz: m.refresh_hz,
+                    hidpi: m.hidpi,
+                })
+                .collect(),
+        })
+        .collect();
+    let caps = topology.capabilities;
+    send_control_async(
+        &*rt,
+        pb::control_envelope::Payload::DisplayTopology(pb::DisplayTopology {
+            displays,
+            selected_display_id: topology.selected_display_id,
+            capabilities: Some(pb::DisplayCapabilities {
+                list_displays: caps.list_displays,
+                select_display: caps.select_display,
+                set_resolution: caps.set_resolution,
+                set_hidpi: caps.set_hidpi,
+            }),
+        }),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_send_select_display(
+    rt: *mut OpenUURuntime,
+    display_id: u32,
+    width_pt: u32,
+    height_pt: u32,
+    refresh_hz: u32,
+    hidpi: bool,
+) -> i32 {
+    if rt.is_null() {
+        return -1;
+    }
+    send_control_async(
+        &*rt,
+        pb::control_envelope::Payload::SelectDisplay(pb::SelectDisplayRequest {
+            display_id,
+            width_pt,
+            height_pt,
+            refresh_hz,
+            hidpi,
+        }),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_send_display_selection_result_json(
+    rt: *mut OpenUURuntime,
+    result_json: *const c_char,
+) -> i32 {
+    if rt.is_null() || result_json.is_null() {
+        return -1;
+    }
+    let Ok(json_str) = CStr::from_ptr(result_json).to_str() else {
+        return -2;
+    };
+    let Ok(result) = serde_json::from_str::<DisplaySelectionResultJson>(json_str) else {
+        return -3;
+    };
+    send_control_async(
+        &*rt,
+        pb::control_envelope::Payload::DisplaySelectionResult(pb::DisplaySelectionResult {
+            ok: result.ok,
+            error: result.error,
+            display_id: result.display_id,
+            width_pt: result.width_pt,
+            height_pt: result.height_pt,
+            pixel_width: result.pixel_width,
+            pixel_height: result.pixel_height,
+            hidpi: result.hidpi,
+        }),
     )
 }
 
@@ -4165,6 +4583,33 @@ mod tests {
 
     static FFI_ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    #[test]
+    fn desktop_switch_requires_ticket_bound_to_session_peer() {
+        let ticket = OpenUUTicket {
+            v: 1,
+            endpoint_id: "authenticated-peer".into(),
+            device_id: String::new(),
+            device_name: String::new(),
+            device_code: String::new(),
+            relay_urls: Vec::new(),
+            direct_addrs: Vec::new(),
+            lan_quic_port: 39481,
+            cert_fingerprint: String::new(),
+        };
+        let offer = serde_json::json!({
+            "target": ticket.encode().unwrap(),
+            "nonce": uuid::Uuid::new_v4().to_string(),
+        }).to_string();
+        let sanitized: serde_json::Value = serde_json::from_str(
+            &authenticated_switch_offer(&offer, Some("authenticated-peer")).unwrap()
+        ).unwrap();
+        let target = sanitized["target"].as_str().unwrap();
+        let reverse_ticket = OpenUUTicket::decode(target.strip_prefix(REVERSE_TICKET_PREFIX).unwrap()).unwrap();
+        assert_eq!(reverse_ticket.lan_quic_port, 0);
+        assert!(authenticated_switch_offer(&offer, Some("different-peer")).is_none());
+        assert!(authenticated_switch_offer(&offer, None).is_none());
+    }
+
     extern "C" fn test_ctrl_cb(ctx: *mut c_void, json_ptr: *const c_char) {
         unsafe {
             let tx = &*(ctx as *const std_mpsc::Sender<String>);
@@ -4372,6 +4817,22 @@ mod tests {
             assert_eq!(got_sr, 48_000);
             assert_eq!(got_ts, 321_000);
             assert_eq!(got_bytes, sample_aac);
+
+            let chat = CString::new("你好，远程会话").unwrap();
+            assert_eq!(openuu_send_desktop_action(client_rt, 2, false, chat.as_ptr(), 0), 0);
+            let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let action: serde_json::Value = serde_json::from_str(&received).unwrap();
+            assert_eq!(action["type"], "desktop_action");
+            assert_eq!(action["action_kind"], 2);
+            assert_eq!(action["action_text"], "你好，远程会话");
+            assert_ne!(openuu_send_desktop_action(client_rt, 999, false, chat.as_ptr(), 0), 0);
+
+            assert_eq!(openuu_set_audio_callback(host_rt, Some(test_audio_cb), aud_tx_ptr), 0);
+            let voice_pcm = [1u8, 0, 2, 0];
+            assert_eq!(openuu_send_audio_frame(client_rt, 1, 0x04, 1, 16_000, 20_000, voice_pcm.as_ptr(), voice_pcm.len()), 0);
+            let (codec, channels, sample_rate, timestamp, bytes) = aud_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!((codec, channels, sample_rate, timestamp), (1, 1, 16_000, 20_000));
+            assert_eq!(bytes, voice_pcm);
 
             openuu_disconnect(client_rt);
             openuu_stop_host(host_rt);

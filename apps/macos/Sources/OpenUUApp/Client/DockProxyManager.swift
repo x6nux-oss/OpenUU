@@ -521,6 +521,8 @@ final class DockProxyManager {
             <string>14.0</string>
             <key>NSHighResolutionCapable</key>
             <true/>
+            <key>NSMicrophoneUsageDescription</key>
+            <string>OpenUU needs microphone access for two-way voice during a remote session.</string>
         </dict>
         </plist>
         """
@@ -561,6 +563,11 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
     private var showDebugHUD = false
     private var debugHUDPosition: VideoHUDPosition = .bottomLeft
     private var streamQuality: ClientStreamQuality = .auto
+    private var clipboardSyncEnabled = true
+    private var displayTopology: HostDisplayTopology?
+    private var preferredCodec: UInt32 = 0
+    private var desktopCapabilities: UInt32 = 0
+    private var desktopActionState: UInt32 = 0
     private var prefersChroma444 = false
     private var isAudioMuted = false
     private var isTerminatingProgrammatically = false
@@ -781,6 +788,23 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
     // MARK: - Parent -> Child Control Dispatch
 
     private func handleParentControl(_ msg: ParentToProxyControl) {
+        if let capabilities = msg.desktopCapabilities {
+            desktopCapabilities = capabilities
+            desktopActionState = msg.desktopActionState ?? 0
+            for ctrl in proxyWindows.values { ctrl.setDesktopActions(capabilities, state: desktopActionState) }
+        }
+        if let topology = msg.displayTopology {
+            displayTopology = topology
+            for ctrl in proxyWindows.values { ctrl.setDisplayTopology(topology) }
+        }
+        if let codec = msg.preferredCodec {
+            preferredCodec = codec
+            for ctrl in proxyWindows.values { ctrl.setPreferredCodec(codec) }
+        }
+        if let enabled = msg.clipboardSyncEnabled {
+            clipboardSyncEnabled = enabled
+            for ctrl in proxyWindows.values { ctrl.setClipboardSyncEnabled(enabled) }
+        }
         if let position = msg.debugHUDPosition {
             debugHUDPosition = position
             for ctrl in proxyWindows.values { ctrl.setDebugHUDPosition(position) }
@@ -848,7 +872,7 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
                 }
             }
 
-        case .setVideoPreferences:
+        case .setVideoPreferences, .setClipboardSync, .setDisplayTopology, .desktopCapabilities:
             break
 
         case .setAudioMuted:
@@ -1001,6 +1025,10 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
         controller.setDebugHUDVisible(showDebugHUD)
         controller.setDebugHUDPosition(debugHUDPosition)
         controller.setVideoPreferences(streamQuality, prefersChroma444: prefersChroma444)
+        controller.setClipboardSyncEnabled(clipboardSyncEnabled)
+        controller.setDisplayTopology(displayTopology)
+        controller.setPreferredCodec(preferredCodec)
+        controller.setDesktopActions(desktopCapabilities, state: desktopActionState)
         controller.onDisplayControl = { [weak self] message in self?.ipcClient.sendControl(message) }
         controller.setAudioMuted(isAudioMuted)
         controller.onToggleAudioMute = { [weak self] in
@@ -1054,6 +1082,9 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
     }
 
     private func applyWindowSpec(_ spec: ParentToProxyWindowSpec, to controller: ProxyWindowController) {
+        if MultiWindowCaptureManager.isDesktopWindowID(spec.windowID) {
+            controller.identifyRemoteWindowIfNeeded(spec.windowID)
+        }
         if !spec.title.isEmpty {
             controller.updateWindowTitle(spec.title)
         }

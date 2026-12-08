@@ -47,6 +47,13 @@ message ControlEnvelope {
 
     // 8. Receiver video feedback (2s cadence; ignored by older peers)
     VideoFeedback video_feedback = 63;
+
+    // 9. 被控端显示器选择与远端分辨率（旧客户端会忽略未知字段）
+    DisplayListRequest display_list_req = 64;
+    DisplayTopology display_topology = 65;
+    SelectDisplayRequest select_display = 66;
+    DisplaySelectionResult display_selection_result = 67;
+    DesktopAction desktop_action = 68;
   }
 }
 
@@ -150,6 +157,7 @@ message StreamQualityRequest {
   bool hevc_unsupported = 6;   // true = client cannot decode HEVC; Host must lock encoder to H.264
   bool supports_vp9 = 7;       // client can decode VP9
   bool prefer_444 = 8;         // client prefers 4:4:4 chroma when both ends support it
+  uint32 preferred_codec = 9;  // 0=Auto, 1=H.264, 2=HEVC, 4=VP9
 }
 
 // Receiver -> Host, at most once every ~2 seconds per window.
@@ -161,6 +169,86 @@ message VideoFeedback {
   uint32 display_queue_ms = 4;
   uint32 skipped_frames = 5;     // delta since the previous report
   uint32 renderer_stalls = 6;    // delta since the previous report
+}
+
+message DisplayCapabilities {
+  bool list_displays = 1;
+  bool select_display = 2;
+  bool set_resolution = 3;
+  bool set_hidpi = 4;
+}
+
+message HostDisplayInfo {
+  uint32 display_id = 1;
+  string name = 2;
+  bool is_main = 3;
+  bool is_virtual = 4;
+  uint32 width_pt = 5;           // 逻辑宽（pt）
+  uint32 height_pt = 6;          // 逻辑高（pt）
+  uint32 pixel_width = 7;        // 实际 backing 宽
+  uint32 pixel_height = 8;       // 实际 backing 高
+  float scale = 9;               // pixel_width / width_pt
+  uint32 refresh_hz = 10;
+  repeated DisplayModeInfo modes = 11; // Host 实际可切换的合法模式
+}
+
+message DisplayModeInfo {
+  uint32 width_pt = 1;
+  uint32 height_pt = 2;
+  uint32 pixel_width = 3;
+  uint32 pixel_height = 4;
+  uint32 refresh_hz = 5;
+  bool hidpi = 6;
+}
+
+message DisplayTopology {
+  repeated HostDisplayInfo displays = 1;
+  uint32 selected_display_id = 2; // 0 表示尚未选择，Host 使用主显示器
+  DisplayCapabilities capabilities = 3;
+}
+
+message DisplayListRequest {}
+
+message DesktopAction {
+  enum Kind {
+    QUERY = 0;
+    CAPABILITIES = 1;
+    CHAT = 2;
+    LOCK = 3;
+    RESTART = 4;
+    LOCK_ON_DISCONNECT = 5;
+    VIRTUAL_DISPLAY = 6;
+    RESULT = 7;
+    VOICE = 8;
+    VOICE_RESPONSE = 9;
+    BLOCK_LOCAL_INPUT = 10;
+    PRIVACY = 11;
+    SWITCH_SIDES = 12;
+    SWITCH_SIDES_COMPLETE = 13;
+  }
+  Kind kind = 1;
+  bool enabled = 2;
+  string text = 3;
+  uint32 capabilities = 4;
+}
+
+message SelectDisplayRequest {
+  uint32 display_id = 1;          // 0 = 主显示器
+  uint32 width_pt = 2;            // 0 = 保持当前分辨率
+  uint32 height_pt = 3;
+  uint32 refresh_hz = 4;          // 0 = 保持当前刷新率
+  bool hidpi = 5;                 // 仅 Host 实际支持时生效
+}
+
+message DisplaySelectionResult {
+  bool ok = 1;
+  string error = 2;
+  uint32 display_id = 3;
+  uint32 width_pt = 4;
+  uint32 height_pt = 5;
+  uint32 pixel_width = 6;
+  uint32 pixel_height = 7;
+  bool hidpi = 8;
 }
 
 message MouseEvent {

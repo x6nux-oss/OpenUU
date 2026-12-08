@@ -254,7 +254,7 @@ let l10nStrings_ja: [String: String] = [
     "net.log_level_label": "レベル",
     "net.copy_report": "診断レポートをコピー",
     "net.open_log_dir": "ログフォルダを開く",
-    "net.selfhost_prompt": "プライベートな OpenUU WAN シグナリング（Coord）および NAT越え・リレー（Relay）サーバーの構築を手伝ってください。\nリポジトリ：https://github.com/onekb/OpenUU （まず `deploy/` ディレクトリと `README.md` を確認してください）。\n\n構築要件：\n1. VPS／クラウドサーバー構成は `deploy/docker-compose.yml`、`deploy/Dockerfile.coord`、`deploy/Caddyfile` を参照してください。パブリックIP非公開構成は `deploy/cloudflare-worker` と `deploy/cloudflare-relay-worker`（Cloudflare Workers + D1 + Tunnel）を参照してください。\n2. 作業前に、サーバーの SSH 情報および Coord / Relay 用サブドメインの DNS 設定（または自己署名 TLS / Cloudflare 方式）を確認してください。\n3. コンテナのビルドと起動、HTTPS 証明書の発行、必要ポートの開放（TCP 80/443、UDP 443/3478/7842）、リレー認証 Bearer Token の設定を行い、`/health` が正常に応答することを検証してください。\n4. 完了後、OpenUU の「ネットワークとログ」画面に貼り付ける3項目（Coord URL、Relay URL、Relay Auth Token）を出力してください。",
+    "net.selfhost_prompt": "プライベートな OpenUU WAN シグナリング（Coord）および NAT越え・リレー（Relay）サーバーの構築を手伝ってください。\nリポジトリ：https://github.com/x6nux-oss/OpenUU （まず `deploy/` ディレクトリと `README.md` を確認してください）。\n\n構築要件：\n1. VPS／クラウドサーバー構成は `deploy/docker-compose.yml`、`deploy/Dockerfile.coord`、`deploy/Caddyfile` を参照してください。パブリックIP非公開構成は `deploy/cloudflare-worker` と `deploy/cloudflare-relay-worker`（Cloudflare Workers + D1 + Tunnel）を参照してください。\n2. 作業前に、サーバーの SSH 情報および Coord / Relay 用サブドメインの DNS 設定（または自己署名 TLS / Cloudflare 方式）を確認してください。\n3. コンテナのビルドと起動、HTTPS 証明書の発行、必要ポートの開放（TCP 80/443、UDP 443/3478/7842）、リレー認証 Bearer Token の設定を行い、`/health` が正常に応答することを検証してください。\n4. 完了後、OpenUU の「ネットワークとログ」画面に貼り付ける3項目（Coord URL、Relay URL、Relay Auth Token）を出力してください。",
     "log.level.debug": "すべて (DEBUG+)",
     "log.level.info": "情報 (INFO+)",
     "log.level.warn": "警告 (WARN+)",

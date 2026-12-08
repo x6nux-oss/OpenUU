@@ -37,6 +37,8 @@ public sealed class MultiWindowCaptureManager : IDisposable
 
     private bool _isSharingFullDesktop;
     private (int W, int H) _fullDesktopLogicalSize = (1920, 1080);
+    private uint _desktopDisplayId;
+    private WindowsDisplayTarget? _desktopTarget;
     private DispatcherTimer? _pollTimer;
     private CancellationTokenSource? _fastSyncCts;
     private ulong _interactionSeq;
@@ -56,10 +58,27 @@ public sealed class MultiWindowCaptureManager : IDisposable
         set => AudioStreamer.OnEncodedAudio = value;
     }
     public Action<IReadOnlyList<WindowTopologyItem>>? OnTopologyChanged { get; set; }
+    public Action<RemoteDisplayTopology>? OnDisplayTopology { get; set; }
+    internal Action<WindowsDisplayTarget>? OnDesktopDisplayChanged { get; set; }
     public Action<string>? OnStatus { get; set; }
     public Action? OnSecureDesktopBlocked { get; set; }
 
     public int ActiveStreamCount => _engines.Count;
+    public uint DesktopDisplayId => _desktopDisplayId;
+
+    /// <summary>
+    /// 当前会话能否启用隐私屏：窗口共享的 PrintWindow 采集天然不包含独立遮挡层；
+    /// 全桌面共享只有 DXGI 采集路径能通过 WDA_EXCLUDEFROMCAPTURE 排除遮挡层。
+    /// </summary>
+    public bool PrivacyCaptureSupported =>
+        PrivacyShield.IsSupported &&
+        _isSharingFullDesktop &&
+        _engines.TryGetValue(FullDesktopWindowId, out var desktopEngine) && desktopEngine.CanExcludeCaptureOverlay;
+
+    public void SetPrivacyCaptureActive(bool active)
+    {
+        if (_engines.TryGetValue(FullDesktopWindowId, out var engine)) engine.PrivacyCaptureActive = active;
+    }
 
     public void SetAudioPreferences(bool enabled, bool muteHost)
     {
@@ -168,11 +187,20 @@ public sealed class MultiWindowCaptureManager : IDisposable
         EnsurePolling();
     }
 
-    private void StartFullDesktopSharing()
+    private void StartFullDesktopSharing(WindowsDisplayTarget? target = null)
     {
+        target ??= WindowsDisplayCatalog.ResolveTarget(_desktopDisplayId);
+        if (target == null)
+        {
+            OpenUULogger.Shared.Warn("CAPTURE", "started full_desktop failed: no active display");
+            return;
+        }
+
         if (_engines.Remove(FullDesktopWindowId, out var old))
             old.Dispose();
 
+        _desktopDisplayId = target.Id;
+        _desktopTarget = target;
         var eng = new ScreenCaptureEngine
         {
             DynamicResolutionEnabled = _dynamicResolutionEnabled,
@@ -187,12 +215,66 @@ public sealed class MultiWindowCaptureManager : IDisposable
                 OnStatus?.Invoke(L10n.T("host.secure_desktop_blocked"));
             }
         };
-        _fullDesktopLogicalSize = eng.StartDesktopCapture(FullDesktopWindowId, _targetFps);
+        _fullDesktopLogicalSize = eng.StartDesktopCapture(target, FullDesktopWindowId, _targetFps);
         _isSharingFullDesktop = true;
         _engines[FullDesktopWindowId] = eng;
         PublishTopology(_lastTrackedWindows, force: true);
-        OpenUULogger.Shared.Info("CAPTURE", $"started full_desktop res={_fullDesktopLogicalSize.W}x{_fullDesktopLogicalSize.H} fps={_targetFps}");
+        OpenUULogger.Shared.Info("CAPTURE", $"started full_desktop display={target.Id} origin={target.Left},{target.Top} res={_fullDesktopLogicalSize.W}x{_fullDesktopLogicalSize.H} dpi={target.DpiScale:0.##} fps={_targetFps}");
         OnStatus?.Invoke(L10n.F("host.cap_start_desktop", _fullDesktopLogicalSize.W, _fullDesktopLogicalSize.H));
+        OnDesktopDisplayChanged?.Invoke(target);
+        PublishDisplayTopology();
+    }
+
+    public RemoteDisplayTopology BuildDisplayTopology()
+        => WindowsDisplayCatalog.Snapshot(_desktopDisplayId).Topology;
+
+    public void PublishDisplayTopology()
+        => OnDisplayTopology?.Invoke(BuildDisplayTopology());
+
+    /// <summary>
+    /// Applies a display/mode selection from the client and rebuilds the full-desktop capture engine
+    /// so the stream actually comes from the newly selected monitor.
+    /// </summary>
+    internal WindowsDisplaySelection SelectDesktopDisplay(
+        uint displayId,
+        uint widthPt,
+        uint heightPt,
+        uint refreshHz,
+        bool hiDpi)
+    {
+        if (!_isSharingFullDesktop)
+        {
+            return new WindowsDisplaySelection(
+                new RemoteDisplaySelectionResult(
+                    Ok: false,
+                    Error: "full desktop is not being shared",
+                    DisplayId: displayId),
+                null);
+        }
+
+        var selection = WindowsDisplayCatalog.Select(displayId, widthPt, heightPt, refreshHz, hiDpi);
+        if (selection.Target is not { } target)
+            return selection;
+
+        bool needsRebuild = _desktopTarget == null ||
+                            _desktopTarget.Id != target.Id ||
+                            _desktopTarget.Left != target.Left ||
+                            _desktopTarget.Top != target.Top ||
+                            _desktopTarget.Width != target.Width ||
+                            _desktopTarget.Height != target.Height ||
+                            _desktopTarget.RefreshHz != target.RefreshHz ||
+                            Math.Abs(_desktopTarget.DpiScale - target.DpiScale) > 0.001;
+        if (needsRebuild)
+        {
+            StartFullDesktopSharing(target);
+        }
+        else
+        {
+            _desktopDisplayId = target.Id;
+            PublishDisplayTopology();
+        }
+
+        return selection;
     }
 
     public void StopWindow(uint windowId)

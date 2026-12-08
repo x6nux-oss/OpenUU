@@ -78,6 +78,16 @@ final class RemotePeerSession: ObservableObject, Identifiable {
     }
     @Published private(set) var streamQuality: ClientStreamQuality = .auto
     @Published private(set) var prefersChroma444 = false
+    private(set) var clipboardSyncEnabled = true
+    private var displayTopology: HostDisplayTopology?
+    private var preferredCodec: UInt32 = 0
+    private var desktopCapabilities: UInt32 = 0
+    private var desktopActionState: UInt32 = 0
+    private var desktopChat: DesktopSessionChat?
+    private let desktopVoice = DesktopVoiceSession()
+    private var switchOfferNonce: String?
+    var makeSwitchOffer: (() -> DesktopSwitchOffer?)?
+    var onSwitchSidesConnected: (() -> Void)?
     @Published var muteHostSpeakers: Bool = true {
         didSet {
             if phase.isConnected {
@@ -178,6 +188,9 @@ final class RemotePeerSession: ObservableObject, Identifiable {
     }
 
     private func setupBridgeCallbacks() {
+        desktopVoice.onChange = { [weak self] in
+            self?.updateDesktopAction(.voice, enabled: self?.desktopVoice.engaged == true)
+        }
         bridge.onStatus = { [weak self] msg in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -196,8 +209,12 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                     self.bridge.sendAudioControl(enabled: !self.isAudioMuted, muteHost: self.muteHostSpeakers)
                     self.sendVideoPreferences()
                     self.bridge.requestAppList()
+                    self.bridge.requestDisplayList()
+                    self.bridge.sendDesktopAction(.query)
                     let remoteDevID = self.bridge.getIdentitySnapshot()?.trusted_peers.first?.device_id ?? ""
                     self.onConnected?(self, rawName, remoteDevID)
+                    self.onSwitchSidesConnected?()
+                    self.onSwitchSidesConnected = nil
                     if self.autoOpenFullDesktopOnConnect {
                         self.autoOpenFullDesktopOnConnect = false
                         self.openFullDesktop()
@@ -226,6 +243,15 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                 MainActor.assumeIsolated {
                 guard let self else { return }
                 switch evt.type {
+                case "display_topology":
+                    if let topology = evt.topology {
+                        self.displayTopology = topology
+                        self.broadcastToSessionProxies(ParentToProxyControl(kind: .setDisplayTopology, displayTopology: topology))
+                    }
+                case "display_selection_result":
+                    if let result = evt.result, !result.ok { self.onStatusLog?(result.error) }
+                case "desktop_action":
+                    self.handleDesktopAction(evt)
                 case "link_quality":
                     let modeRaw = evt.link_mode ?? "lan"
                     let rtt = evt.rtt_ms ?? 0
@@ -366,8 +392,12 @@ final class RemotePeerSession: ObservableObject, Identifiable {
         }
 
         let player = audioPlayer
-        bridge.onAudioFrame = { packet in
-            player.enqueue(packet)
+        bridge.onAudioFrame = { [weak self] packet in
+            if packet.flags & 0x04 != 0 {
+                Task { @MainActor in self?.desktopVoice.receive(packet) }
+            } else {
+                player.enqueue(packet)
+            }
         }
     }
 
@@ -382,7 +412,12 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                 thirdBoolValue: isWanMode,
                 debugHUDPosition: debugHUDPosition,
                 streamQuality: streamQuality,
-                prefersChroma444: prefersChroma444
+                prefersChroma444: prefersChroma444,
+                clipboardSyncEnabled: clipboardSyncEnabled,
+                displayTopology: displayTopology,
+                preferredCodec: preferredCodec,
+                desktopCapabilities: desktopCapabilities,
+                desktopActionState: desktopActionState
             ),
             to: appKey
         )
@@ -466,7 +501,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
             }
 
         case .beforePasteShortcut:
-            onBeforePasteShortcut?()
+            if clipboardSyncEnabled { onBeforePasteShortcut?() }
 
         case .toggleAudioMute:
             isAudioMuted.toggle()
@@ -481,6 +516,55 @@ final class RemotePeerSession: ObservableObject, Identifiable {
             if let prefer444 = msg.prefersChroma444, SoftwareVideoCodecEnvironment.isAvailable {
                 setPrefersChroma444(prefer444)
             }
+            if let codec = msg.preferredCodec, [UInt32(0), 1, 2, 4].contains(codec),
+               codec != 4 || SoftwareVideoCodecEnvironment.isAvailable {
+                preferredCodec = codec
+                sendVideoPreferences()
+            }
+
+        case .selectDisplay:
+            guard phase.isConnected, let requestWindowID = msg.windowID,
+                  MultiWindowCaptureManager.isDesktopWindowID(requestWindowID),
+                  windowToDockKey[requestWindowID] == appKey,
+                  let id = msg.displayID, let displayTopology else { return }
+            if id == MultiWindowCaptureManager.allDisplaysSelectionID {
+                guard displayTopology.capabilities.select_display, msg.displayMode == nil else { return }
+                bridge.selectDisplay(id)
+                return
+            }
+            guard let display = displayTopology.displays.first(where: { $0.display_id == id }) else { return }
+            if let mode = msg.displayMode {
+                guard displayTopology.capabilities.set_resolution, display.modes.contains(mode) else { return }
+            } else if !displayTopology.capabilities.select_display { return }
+            bridge.selectDisplay(id, mode: msg.displayMode)
+
+        case .openFullDesktop:
+            guard phase.isConnected, let id = msg.windowID, windowToDockKey[id] == appKey else { return }
+            openFullDesktop()
+
+        case .desktopAction:
+            guard phase.isConnected, let id = msg.windowID, windowToDockKey[id] == appKey,
+                  let action = msg.desktopAction, desktopCapabilities & action.capability != 0 else { return }
+            switch action {
+            case .chat:
+                sessionChat().show()
+            case .voice:
+                desktopVoice.toggle(over: bridge)
+            case .switchSides:
+                if let offer = makeSwitchOffer?(), let text = offer.encode(), bridge.sendDesktopAction(.switchSides, text: text) {
+                    switchOfferNonce = offer.nonce
+                }
+            case .lock, .restart, .lockOnDisconnect, .virtualDisplay, .blockLocalInput, .privacy:
+                bridge.sendDesktopAction(action, enabled: msg.desktopActionEnabled == true)
+            default:
+                break
+            }
+
+        case .setClipboardSync:
+            guard phase.isConnected, let windowID = msg.windowID, windowToDockKey[windowID] == appKey,
+                  let enabled = msg.clipboardSyncEnabled else { return }
+            clipboardSyncEnabled = enabled
+            broadcastToSessionProxies(ParentToProxyControl(kind: .setClipboardSync, clipboardSyncEnabled: enabled))
 
         case .cancelIncomingBlob:
             if let blobID = msg.blobID, !blobID.isEmpty {
@@ -541,7 +625,8 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                 dockProxyManager.removeDockIcon(for: dockKey(for: bid))
             }
         }
-        if closedID == MultiWindowCaptureManager.fullDesktopWindowID {
+        if MultiWindowCaptureManager.isDesktopWindowID(closedID),
+           !windowToDockKey.keys.contains(where: { MultiWindowCaptureManager.isDesktopWindowID($0) }) {
             openedBundleIDs.remove(MultiWindowCaptureManager.fullDesktopBundleID)
             dockProxyManager.removeDockIcon(for: dockKey(for: MultiWindowCaptureManager.fullDesktopBundleID))
         }
@@ -557,7 +642,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
             return
         }
 
-        if winID == MultiWindowCaptureManager.fullDesktopWindowID {
+        if MultiWindowCaptureManager.isDesktopWindowID(winID) {
             let desktopBid = MultiWindowCaptureManager.fullDesktopBundleID
             let desktopKey = dockKey(for: desktopBid)
             let desktopTitle = remoteApps.first(where: { $0.bundle_id == desktopBid })?.name ?? L10n.f("device.full_desktop_short", alias)
@@ -646,6 +731,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
     func connect(password: String, autoOpenDesktop: Bool = false) {
         autoOpenFullDesktopOnConnect = autoOpenDesktop
         resetQualityState()
+        displayTopology = nil
         connectingStartedAt = Date()
         phase = .connecting
         lastLinkTier = nil
@@ -696,14 +782,68 @@ final class RemotePeerSession: ObservableObject, Identifiable {
     }
 
     private func sendVideoPreferences() {
-        bridge.sendStreamQuality(qualityMode: streamQuality.rawValue, prefer444: prefersChroma444)
+        bridge.sendStreamQuality(qualityMode: streamQuality.rawValue, prefer444: prefersChroma444, preferredCodec: preferredCodec)
         broadcastToSessionProxies(ParentToProxyControl(
-            kind: .setVideoPreferences, streamQuality: streamQuality, prefersChroma444: prefersChroma444
+            kind: .setVideoPreferences, streamQuality: streamQuality, prefersChroma444: prefersChroma444,
+            preferredCodec: preferredCodec
         ))
     }
 
     private func resetQualityState() {
         streamQuality = .auto
+        preferredCodec = 0
+        desktopCapabilities = 0
+        desktopActionState = 0
+        desktopChat?.reset()
+        desktopChat = nil
+        desktopVoice.stop()
+        switchOfferNonce = nil
+        onSwitchSidesConnected = nil
+    }
+
+    private func sessionChat() -> DesktopSessionChat {
+        if let desktopChat { return desktopChat }
+        let chat = DesktopSessionChat()
+        chat.onSend = { [weak self] in self?.bridge.sendDesktopAction(.chat, text: $0) == true }
+        desktopChat = chat
+        return chat
+    }
+
+    private func handleDesktopAction(_ event: ControlEventMessage) {
+        guard phase.isConnected, let action = event.action_kind else { return }
+        switch action {
+        case .capabilities:
+            desktopCapabilities = event.action_capabilities ?? 0
+        case .lockOnDisconnect, .virtualDisplay, .blockLocalInput, .privacy:
+            if event.action_enabled == true { desktopActionState |= action.capability }
+            else { desktopActionState &= ~action.capability }
+        case .chat:
+            if let text = event.action_text, !text.isEmpty { sessionChat().receive(text) }
+            return
+        case .voice, .voiceResponse:
+            let enabled = event.action_enabled == true
+            Task { await desktopVoice.handle(action, enabled: enabled, bridge: bridge) }
+            return
+        case .switchSidesComplete:
+            guard let switchOfferNonce, switchOfferNonce == event.action_text else { return }
+            self.switchOfferNonce = nil
+            if event.action_enabled == true { disconnect() }
+            return
+        case .result:
+            if let text = event.action_text, !text.isEmpty { onStatusLog?(text) }
+            return
+        default:
+            return
+        }
+        broadcastToSessionProxies(ParentToProxyControl(kind: .desktopCapabilities,
+            desktopCapabilities: desktopCapabilities, desktopActionState: desktopActionState))
+    }
+
+    private func updateDesktopAction(_ action: DesktopSessionAction, enabled: Bool) {
+        if enabled { desktopActionState |= action.capability }
+        else { desktopActionState &= ~action.capability }
+        broadcastToSessionProxies(ParentToProxyControl(kind: .desktopCapabilities,
+            desktopCapabilities: desktopCapabilities, desktopActionState: desktopActionState))
     }
 
     func clearError() {
@@ -770,7 +910,12 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                 thirdBoolValue: isWanMode,
                 debugHUDPosition: debugHUDPosition,
                 streamQuality: streamQuality,
-                prefersChroma444: prefersChroma444
+                prefersChroma444: prefersChroma444,
+                clipboardSyncEnabled: clipboardSyncEnabled,
+                displayTopology: displayTopology,
+                preferredCodec: preferredCodec,
+                desktopCapabilities: desktopCapabilities,
+                desktopActionState: desktopActionState
             ),
             to: appKey
         )
@@ -863,7 +1008,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
 
     private func bindBundleID(for item: WindowTopologyItem) {
         if windowToBundleID[item.window_id] != nil { return }
-        if item.window_id == MultiWindowCaptureManager.fullDesktopWindowID {
+        if MultiWindowCaptureManager.isDesktopWindowID(item.window_id) {
             windowToBundleID[item.window_id] = MultiWindowCaptureManager.fullDesktopBundleID
             return
         }
@@ -1012,7 +1157,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
             let dockTitle = displayWindowTitle(item.title)
             let bid = windowToBundleID[item.window_id]
 
-            if item.window_id == MultiWindowCaptureManager.fullDesktopWindowID {
+            if MultiWindowCaptureManager.isDesktopWindowID(item.window_id) {
                 let desktopBid = MultiWindowCaptureManager.fullDesktopBundleID
                 let key = dockKey(for: desktopBid)
                 let icon = compositedIcons[desktopBid] ?? resolveCompositedIcon(for: item)

@@ -10,6 +10,7 @@ final class InputInjector: @unchecked Sendable {
     private var targetPID: pid_t = 0
     private var fallbackFrame: CGRect = .zero
     private var virtualDisplayID: CGDirectDisplayID = 0
+    private var desktopDisplayID: CGDirectDisplayID = 0
     private var windowContentInsets: [CGWindowID: CGPoint] = [:]
     private let injectQueue = DispatchQueue(label: "ren.onekb.openuu.input", qos: .userInteractive)
     private var savedHostCursorPosition: CGPoint?
@@ -44,6 +45,10 @@ final class InputInjector: @unchecked Sendable {
         injectQueue.async { [weak self] in
             self?.virtualDisplayID = displayID
         }
+    }
+
+    func setDesktopDisplayID(_ displayID: CGDirectDisplayID) {
+        injectQueue.async { [weak self] in self?.desktopDisplayID = displayID }
     }
 
     func setContentInset(for windowID: CGWindowID, inset: CGPoint) {
@@ -219,8 +224,9 @@ final class InputInjector: @unchecked Sendable {
         }
 
         let effectiveWinID = CGWindowID(msg.window_id ?? targetWindowID)
-        if effectiveWinID == MultiWindowCaptureManager.fullDesktopWindowID {
-            processFullDesktopControlEvent(msg)
+        if MultiWindowCaptureManager.isDesktopWindowID(effectiveWinID) {
+            let displayID = HostDesktopDisplayMap.shared.displayID(for: effectiveWinID) ?? desktopDisplayID
+            processFullDesktopControlEvent(msg, displayID: displayID)
             return
         }
         guard let resolved = resolveWindowTarget(for: effectiveWinID) else {
@@ -422,8 +428,9 @@ final class InputInjector: @unchecked Sendable {
     }
 
     /// Direct full-screen desktop input injection (mouse, scroll, keyboard, Unicode IME) onto the Host main display.
-    private func processFullDesktopControlEvent(_ msg: ControlEventMessage) {
-        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+    private func processFullDesktopControlEvent(_ msg: ControlEventMessage, displayID: CGDirectDisplayID) {
+        let selectedID = CGDisplayCopyDisplayMode(displayID) == nil ? CGMainDisplayID() : displayID
+        let mainBounds = CGDisplayBounds(selectedID)
         let flags = cgFlags(from: msg.modifiers ?? 0)
 
         switch msg.type {

@@ -210,7 +210,7 @@ struct SettingsLogsSheet: View {
     @State private var wanSaveMessage: String?
     @State private var copiedDeployPrompt = false
 
-    private static let githubRepoURL = "https://github.com/onekb/OpenUU"
+    private static let githubRepoURL = "https://github.com/x6nux-oss/OpenUU"
     private static var selfHostAIPrompt: String {
         L10n.t("settings.selfhost_prompt")
     }

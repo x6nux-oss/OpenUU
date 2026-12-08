@@ -131,6 +131,18 @@ struct ControlEventMessage: Codable, Sendable {
     let hevc_unsupported: Bool?
     let supports_vp9: Bool?
     let prefer_444: Bool?
+    let preferred_codec: UInt32?
+    let topology: HostDisplayTopology?
+    let result: HostDisplaySelectionResult?
+    let display_id: UInt32?
+    let width_pt: UInt32?
+    let height_pt: UInt32?
+    let refresh_hz: UInt32?
+    let hidpi: Bool?
+    let action_kind: DesktopSessionAction?
+    let action_enabled: Bool?
+    let action_text: String?
+    let action_capabilities: UInt32?
     let oldest_frame_age_ms: UInt32?
     let video_queue_windows: [VideoQueueWindowSample]?
     let received_fps: UInt32?
@@ -387,10 +399,11 @@ final class OpenUUBridge: @unchecked Sendable {
         maxBitrateKbps: UInt32 = 0,
         preferHEVC: Bool = true,
         hevcUnsupported: Bool = false,
-        prefer444: Bool = false
+        prefer444: Bool = false,
+        preferredCodec: UInt32 = 0
     ) {
         let supportsVP9 = SoftwareVideoCodecEnvironment.isAvailable
-        _ = openuu_send_stream_quality_with_codecs(
+        _ = openuu_send_stream_quality_with_preference(
             runtime,
             qualityMode,
             maxLongEdge,
@@ -399,7 +412,8 @@ final class OpenUUBridge: @unchecked Sendable {
             preferHEVC && !hevcUnsupported,
             hevcUnsupported,
             supportsVP9,
-            supportsVP9 && prefer444
+            supportsVP9 && prefer444,
+            preferredCodec
         )
     }
 
@@ -526,6 +540,30 @@ final class OpenUUBridge: @unchecked Sendable {
 
     func requestAppList() {
         _ = openuu_request_app_list(runtime)
+    }
+
+    func requestDisplayList() {
+        _ = openuu_request_display_list(runtime)
+    }
+
+    @discardableResult
+    func sendDesktopAction(_ kind: DesktopSessionAction, enabled: Bool = false, text: String = "", capabilities: UInt32 = 0) -> Bool {
+        text.withCString { openuu_send_desktop_action(runtime, kind.rawValue, enabled, $0, capabilities) == 0 }
+    }
+
+    func selectDisplay(_ id: UInt32, mode: HostDisplayModeInfo? = nil) {
+        _ = openuu_send_select_display(runtime, id, mode?.width_pt ?? 0, mode?.height_pt ?? 0,
+                                        mode?.refresh_hz ?? 0, mode?.hidpi ?? false)
+    }
+
+    func sendDisplayTopology(_ topology: HostDisplayTopology) {
+        guard let data = try? JSONEncoder().encode(topology) else { return }
+        String(decoding: data, as: UTF8.self).withCString { _ = openuu_send_display_topology_json(runtime, $0) }
+    }
+
+    func sendDisplaySelectionResult(_ result: HostDisplaySelectionResult) {
+        guard let data = try? JSONEncoder().encode(result) else { return }
+        String(decoding: data, as: UTF8.self).withCString { _ = openuu_send_display_selection_result_json(runtime, $0) }
     }
 
     func sendAppList(_ apps: [RemoteAppSummary]) {

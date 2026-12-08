@@ -494,6 +494,7 @@ struct QueuedVideoFrame {
 pub struct PeerSession {
     backend: SessionBackend,
     is_host: bool,
+    authenticated_peer_key: Option<String>,
     webrtc_bridge: Arc<std::sync::RwLock<Option<WebRtcBridgeHandle>>>,
     control_in_tx: mpsc::Sender<(Bytes, bool)>,
     video_in_tx: mpsc::Sender<QueuedVideoFrame>,
@@ -505,6 +506,10 @@ pub struct PeerSession {
 }
 
 impl PeerSession {
+    pub fn authenticated_peer_key(&self) -> Option<&str> {
+        self.authenticated_peer_key.as_deref()
+    }
+
     pub fn is_host(&self) -> bool {
         self.is_host
     }
@@ -1079,8 +1084,9 @@ async fn complete_host_handshake(
     }
 
     let is_web_peer = hello.os.eq_ignore_ascii_case("web");
-    let (session, channels) =
-        spawn_session_loops(guard.take(), ctrl_tx, ctrl_rx, is_web_peer, true);
+    let (session, channels) = spawn_session_loops(
+        guard.take(), ctrl_tx, ctrl_rx, is_web_peer, true, verified_peer_key.clone(),
+    );
     Ok((session, channels, hello, verified_peer_key))
 }
 
@@ -1432,7 +1438,9 @@ async fn complete_client_handshake(
     }
 
     let verified_host_pk = verify_channel_auth_proof(&ack.public_key, &ack.device_id, guard.backend());
-    let (session, channels) = spawn_session_loops(guard.take(), ctrl_tx, ctrl_rx, false, false);
+    let (session, channels) = spawn_session_loops(
+        guard.take(), ctrl_tx, ctrl_rx, false, false, verified_host_pk.clone(),
+    );
     Ok((session, channels, ack, verified_host_pk))
 }
 
@@ -1442,6 +1450,7 @@ fn spawn_session_loops(
     mut control_rx: BackendRecvStream,
     is_web_host_peer: bool,
     is_host: bool,
+    authenticated_peer_key: Option<String>,
 ) -> (Arc<PeerSession>, IncomingChannels) {
     let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel::<pb::ControlEnvelope>(256);
     let (vid_out_tx, vid_out_rx) = mpsc::channel::<VideoFrame>(48);
@@ -1882,6 +1891,7 @@ fn spawn_session_loops(
     let session = Arc::new(PeerSession {
         backend,
         is_host,
+        authenticated_peer_key,
         webrtc_bridge,
         control_in_tx: ctrl_in_tx,
         video_in_tx: vid_in_tx,
@@ -2764,6 +2774,7 @@ mod tests {
         let session = Arc::new(PeerSession {
             backend: host_session.backend.clone(),
             is_host: true,
+            authenticated_peer_key: None,
             webrtc_bridge: Arc::new(std::sync::RwLock::new(None)),
             control_in_tx: control_tx,
             video_in_tx: video_tx,

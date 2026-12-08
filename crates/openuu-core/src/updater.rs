@@ -579,7 +579,7 @@ mod tests {
             "tag_name": "v0.8.0",
             "name": "OpenUU v0.8.0",
             "body": "### 新增\n- 支持一键无感更新",
-            "html_url": "https://github.com/onekb/OpenUU/releases/tag/v0.8.0",
+            "html_url": "https://github.com/x6nux-oss/OpenUU/releases/tag/v0.8.0",
             "published_at": "2026-11-23T08:00:00Z",
             "draft": false,
             "prerelease": false,
@@ -587,23 +587,23 @@ mod tests {
                 {
                     "name": "OpenUU-v0.8.0-macOS-arm64.dmg",
                     "size": 24117248,
-                    "browser_download_url": "https://github.com/onekb/OpenUU/releases/download/v0.8.0/OpenUU-v0.8.0-macOS-arm64.dmg",
+                    "browser_download_url": "https://github.com/x6nux-oss/OpenUU/releases/download/v0.8.0/OpenUU-v0.8.0-macOS-arm64.dmg",
                     "digest": "sha256:abcdef0123456789"
                 },
                 {
                     "name": "OpenUU-v0.8.0-Windows-x64.zip",
                     "size": 68157440,
-                    "browser_download_url": "https://github.com/onekb/OpenUU/releases/download/v0.8.0/OpenUU-v0.8.0-Windows-x64.zip"
+                    "browser_download_url": "https://github.com/x6nux-oss/OpenUU/releases/download/v0.8.0/OpenUU-v0.8.0-Windows-x64.zip"
                 },
                 {
                     "name": "OpenUU-v0.8.0-Android-arm64.apk",
                     "size": 19922944,
-                    "browser_download_url": "https://github.com/onekb/OpenUU/releases/download/v0.8.0/OpenUU-v0.8.0-Android-arm64.apk"
+                    "browser_download_url": "https://github.com/x6nux-oss/OpenUU/releases/download/v0.8.0/OpenUU-v0.8.0-Android-arm64.apk"
                 },
                 {
                     "name": "OpenUU-v0.8.0-iOS-unsigned.ipa",
                     "size": 14680064,
-                    "browser_download_url": "https://github.com/onekb/OpenUU/releases/download/v0.8.0/OpenUU-v0.8.0-iOS-unsigned.ipa"
+                    "browser_download_url": "https://github.com/x6nux-oss/OpenUU/releases/download/v0.8.0/OpenUU-v0.8.0-iOS-unsigned.ipa"
                 }
             ]
         }"####;

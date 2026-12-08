@@ -24,6 +24,9 @@ public sealed class InputInjector : IDisposable
     private long _lastDesktopSyncTickMs;
     private string _lastCursorKind = "";
 
+    private sealed record DesktopGeometry(int Left, int Top, double DpiScale);
+    private volatile DesktopGeometry _desktopGeometry = new(0, 0, 1.0);
+
     public bool IsCurrentProcessAdmin { get; set; }
     public bool IsRunningAsSystem { get; set; }
     public bool SilentMode { get; set; } = true;
@@ -50,6 +53,15 @@ public sealed class InputInjector : IDisposable
     {
         if (_disposed) return;
         _queue.TryAdd(() => ProcessControlEvent(msg));
+    }
+
+    /// <summary>
+    /// Selects which monitor full-desktop input is injected into: client coordinates are logical
+    /// pixels relative to that monitor, so they must be scaled by its DPI and offset by its origin.
+    /// </summary>
+    public void SetDesktopDisplayGeometry(int left, int top, double dpiScale)
+    {
+        _desktopGeometry = new DesktopGeometry(left, top, dpiScale > 0.1 ? dpiScale : 1.0);
     }
 
     public void PasteDroppedFiles(uint windowId, IReadOnlyList<string> filePaths)
@@ -258,8 +270,10 @@ public sealed class InputInjector : IDisposable
             return;
         }
 
-        double dpi = Win32Interop.GetDpiScale(IntPtr.Zero);
-        if (dpi <= 0.1) dpi = 1.0;
+        var geometry = _desktopGeometry;
+        double dpi = geometry.DpiScale;
+        int originX = geometry.Left;
+        int originY = geometry.Top;
 
         switch (msg.Type)
         {
@@ -267,8 +281,8 @@ public sealed class InputInjector : IDisposable
             {
                 int type = msg.EventType ?? 0;
                 if (type == 4) return;
-                int px = (int)Math.Round((msg.X ?? 0f) * dpi);
-                int py = (int)Math.Round((msg.Y ?? 0f) * dpi);
+                int px = originX + (int)Math.Round((msg.X ?? 0f) * dpi);
+                int py = originY + (int)Math.Round((msg.Y ?? 0f) * dpi);
                 uint button = msg.Button ?? 0;
 
                 if (type == 0 || type == 3)
@@ -298,8 +312,8 @@ public sealed class InputInjector : IDisposable
             }
             case "scroll":
             {
-                int px = (int)Math.Round((msg.X ?? 0f) * dpi);
-                int py = (int)Math.Round((msg.Y ?? 0f) * dpi);
+                int px = originX + (int)Math.Round((msg.X ?? 0f) * dpi);
+                int py = originY + (int)Math.Round((msg.Y ?? 0f) * dpi);
                 SendMouseAbsolute(px, py, Win32Interop.MOUSEEVENTF_MOVE, 0);
                 EmitScroll(msg.DeltaX ?? 0f, msg.DeltaY ?? 0f, msg.IsContinuous ?? true);
                 break;

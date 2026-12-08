@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import UniformTypeIdentifiers
 
 /// Dedicated `NSWindow` subclass for remote proxy windows so `MainPanelCoordinator` can cleanly distinguish
 /// remote app windows from OpenUU's own main control panel window during Dock clicks and app activation.
@@ -102,12 +103,21 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         interactiveView.refreshLocalizedStrings()
     }
 
+    func identifyRemoteWindowIfNeeded(_ windowID: UInt32) {
+        guard MultiWindowCaptureManager.isDesktopWindowID(windowID),
+              currentWindowID == 0 || currentWindowID == windowID else { return }
+        currentWindowID = windowID
+        interactiveView.remoteWindowID = windowID
+    }
+
     func closeProgrammatically() {
         isClosingProgrammatically = true
+        interactiveView.stopSessionRecording()
         window?.close()
     }
 
     func windowWillClose(_ notification: Notification) {
+        interactiveView.stopSessionRecording()
         if !isClosingProgrammatically, currentWindowID != 0 {
             onWindowClosedByUser?(currentWindowID)
         }
@@ -139,7 +149,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     func windowDidResize(_ notification: Notification) {
         guard !isFloatingPopover, isLiveResizing, !isApplyingProgrammaticFrame,
               let win = window, currentWindowID != 0,
-              currentWindowID != MultiWindowCaptureManager.fullDesktopWindowID else {
+              !MultiWindowCaptureManager.isDesktopWindowID(currentWindowID) else {
             return
         }
         let now = CFAbsoluteTimeGetCurrent()
@@ -159,7 +169,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         guard !isFloatingPopover, isLiveResizing, let win = window, currentWindowID != 0 else { return }
         isLiveResizing = false
         lastUserResizeEndedAt = CFAbsoluteTimeGetCurrent()
-        let isFullDesktop = currentWindowID == MultiWindowCaptureManager.fullDesktopWindowID
+        let isFullDesktop = MultiWindowCaptureManager.isDesktopWindowID(currentWindowID)
         if !isFullDesktop {
             let finalSize = win.contentView?.bounds.size ?? resizeStartContentSize
             if let finalSize, finalSize != lastSentRemoteResizeSize,
@@ -291,7 +301,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         guard window?.styleMask.contains(.fullScreen) != true else { return }
 
         let followsHostSize = !interactiveView.scalesVideoToFit &&
-            (isFloatingPopover || windowID == MultiWindowCaptureManager.fullDesktopWindowID)
+            (isFloatingPopover || MultiWindowCaptureManager.isDesktopWindowID(windowID))
         let recentlyResizedByUser = isLiveResizing || (CFAbsoluteTimeGetCurrent() - lastUserResizeEndedAt < 0.7)
         if (!hasAutoSized || (followsHostSize && sizeChanged && !recentlyResizedByUser)), let win = window {
             let wasFirstAutoSize = !hasAutoSized
@@ -382,6 +392,23 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         interactiveView.setAudioMuted(muted)
     }
 
+    func setClipboardSyncEnabled(_ enabled: Bool) {
+        interactiveView.setClipboardSyncEnabled(enabled)
+    }
+
+    func setDisplayTopology(_ topology: HostDisplayTopology?) {
+        interactiveView.displayTopology = topology
+    }
+
+    func setPreferredCodec(_ codec: UInt32) {
+        interactiveView.preferredCodec = codec
+    }
+
+    func setDesktopActions(_ capabilities: UInt32, state: UInt32) {
+        interactiveView.desktopCapabilities = capabilities
+        interactiveView.desktopActionState = state
+    }
+
     func deliverDragOutItems(_ items: [DragOutItemDescriptor]) -> Bool {
         interactiveView.deliverDragOutItems(items)
     }
@@ -397,12 +424,83 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     var onDisplayControl: ((ProxyToParentControl) -> Void)?
     var streamQuality: ClientStreamQuality = .auto
     var prefersChroma444 = false
-    private var fitsVideoToWindow = false
+    var displayTopology: HostDisplayTopology?
+    var preferredCodec: UInt32 = 0
+    var desktopCapabilities: UInt32 = 0
+    var desktopActionState: UInt32 = 0
+    private enum VideoScaleMode {
+        case original
+        case fit
+        case custom
+    }
+    private enum ToolbarPlacement: CaseIterable {
+        case top
+        case bottom
+        case left
+        case right
+    }
+    private enum CommonShortcut: CaseIterable {
+        case copy
+        case paste
+        case cut
+        case selectAll
+        case undo
+        case redo
+        case closeWindow
+        case tabSwitcher
+        case spotlight
+        case escape
+
+        var title: String {
+            switch self {
+            case .copy: return "⌘C"
+            case .paste: return "⌘V"
+            case .cut: return "⌘X"
+            case .selectAll: return "⌘A"
+            case .undo: return "⌘Z"
+            case .redo: return "⇧⌘Z"
+            case .closeWindow: return "⌘W"
+            case .tabSwitcher: return "⌘Tab"
+            case .spotlight: return "⌘Space"
+            case .escape: return "Esc"
+            }
+        }
+
+        var keyCode: UInt32 {
+            switch self {
+            case .copy: return 8
+            case .paste: return 9
+            case .cut: return 7
+            case .selectAll: return 0
+            case .undo, .redo: return 6
+            case .closeWindow: return 13
+            case .tabSwitcher: return 48
+            case .spotlight: return 49
+            case .escape: return 53
+            }
+        }
+
+        var modifiers: UInt32 {
+            switch self {
+            case .redo: return 8 | 1
+            case .escape: return 0
+            default: return 8
+            }
+        }
+    }
+
+    private var videoScaleMode: VideoScaleMode = .original
+    private var customVideoScale: CGFloat = 1.0
+    private var toolbarPlacement: ToolbarPlacement = .top
+    private(set) var isViewOnly = false
+    private var clipboardSyncEnabled = true
+    private var reverseScrollWheel = false
+    private var swapMouseButtons = false
     private var isToolbarPinned = false
     private var isDisplayMenuOpen = false
     var remoteWindowID: UInt32 = 0 {
         didSet {
-            hoverBar.setFullDesktopMode(remoteWindowID == MultiWindowCaptureManager.fullDesktopWindowID)
+            hoverBar.setFullDesktopMode(MultiWindowCaptureManager.isDesktopWindowID(remoteWindowID))
             if remoteWindowID != oldValue { needsLayout = true }
         }
     }
@@ -412,18 +510,29 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         }
     }
     var usesRemoteWindowSize: Bool {
-        !isFloatingPopover && remoteWindowID != 0 && remoteWindowID != MultiWindowCaptureManager.fullDesktopWindowID
+        !isFloatingPopover && remoteWindowID != 0 &&
+            !MultiWindowCaptureManager.isDesktopWindowID(remoteWindowID)
     }
     var scalesVideoToFit: Bool {
-        fitsVideoToWindow || window?.styleMask.contains(.fullScreen) == true
+        videoScaleMode != .original || window?.styleMask.contains(.fullScreen) == true
     }
     private var remoteVideoRect: CGRect {
-        if scalesVideoToFit {
+        if window?.styleMask.contains(.fullScreen) == true {
             return AVMakeRect(aspectRatio: remoteLogicalSize, insideRect: bounds)
         }
-        guard usesRemoteWindowSize else { return bounds }
-        return CGRect(x: bounds.minX, y: bounds.maxY - remoteLogicalSize.height,
-                      width: remoteLogicalSize.width, height: remoteLogicalSize.height)
+        switch videoScaleMode {
+        case .original:
+            guard usesRemoteWindowSize else { return bounds }
+            return CGRect(x: bounds.minX, y: bounds.maxY - remoteLogicalSize.height,
+                          width: remoteLogicalSize.width, height: remoteLogicalSize.height)
+        case .fit:
+            return AVMakeRect(aspectRatio: remoteLogicalSize, insideRect: bounds)
+        case .custom:
+            let width = max(1, remoteLogicalSize.width * customVideoScale)
+            let height = max(1, remoteLogicalSize.height * customVideoScale)
+            return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2,
+                          width: width, height: height)
+        }
     }
     var isFloatingPopover: Bool = false {
         didSet {
@@ -458,7 +567,12 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private var isLocalLeftMouseDown = false
     private var didStartLocalDragOut = false
     private var activeRemoteButtons: Set<UInt32> = []
+    private var activeRemoteKeys: [UInt32: UInt32] = [:]
     private var lastRemotePoint: (x: Float, y: Float) = (0, 0)
+    private var sessionRecorder: SessionRecorder?
+    private var recordingSampleTimer: Timer?
+    private var isSamplingRecordingFrame = false
+    private(set) var isRecording = false
 
     init(bridge: any ProxyInputSink, renderer: VideoDisplayRenderer, onDebugLog: ((String) -> Void)? = nil) {
         self.bridge = bridge
@@ -494,8 +608,8 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             self?.window?.close()
         }
         hoverBar.onCloseRemoteClicked = { [weak self] in
-            guard let self, self.remoteWindowID != 0,
-                  self.remoteWindowID != MultiWindowCaptureManager.fullDesktopWindowID else { return }
+            guard let self, !self.isViewOnly, self.remoteWindowID != 0,
+                  !MultiWindowCaptureManager.isDesktopWindowID(self.remoteWindowID) else { return }
             // Bit 256 (`0x100`) marks an explicit "Close THIS Window" button click (backward-compatible with `8` = Cmd).
             self.bridge.sendKey(windowID: self.remoteWindowID, keyCode: 13 /* W */, isDown: true, isRepeat: false, modifiers: 8 | 256)
             self.bridge.sendKey(windowID: self.remoteWindowID, keyCode: 13 /* W */, isDown: false, isRepeat: false, modifiers: 8 | 256)
@@ -513,6 +627,108 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 
     func setAudioMuted(_ muted: Bool) {
         hoverBar.setAudioMuted(muted)
+    }
+
+    func setClipboardSyncEnabled(_ enabled: Bool) {
+        clipboardSyncEnabled = enabled
+    }
+
+    func setViewOnly(_ enabled: Bool) {
+        guard enabled != isViewOnly else { return }
+        isViewOnly = enabled
+        if enabled {
+            releaseActiveRemoteButtons()
+            releaseActiveRemoteKeys()
+            markedTextStorage = NSAttributedString()
+            pendingDragOutItems.removeAll()
+            dropOverlay.isHidden = true
+        }
+    }
+
+    func stopSessionRecording() {
+        guard isRecording || sessionRecorder != nil else { return }
+        let recorder = sessionRecorder
+        finishRecordingState()
+        recorder?.finish()
+    }
+
+    private func toggleSessionRecording() {
+        if isRecording {
+            stopSessionRecording()
+            return
+        }
+
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.quickTimeMovie]
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.title = localized("保存会话录像", "Save Session Recording")
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        panel.nameFieldStringValue = "OpenUU-\(formatter.string(from: Date())).mov"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        startSessionRecording(to: url)
+    }
+
+    private func startSessionRecording(to url: URL) {
+        stopSessionRecording()
+
+        let recorder = SessionRecorder(outputURL: url)
+        recorder.onError = { [weak self] message in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.finishRecordingState()
+                self.onDebugLog?("Recording error: \(message)")
+            }
+        }
+        recorder.onFinished = { [weak self] completed in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.finishRecordingState()
+                self.onDebugLog?(completed
+                    ? "Recording saved: \(url.path)"
+                    : "Recording failed: \(url.path)")
+            }
+        }
+
+        sessionRecorder = recorder
+        isRecording = true
+        onDebugLog?("Recording started: \(url.path)")
+        recordingSampleTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.sampleRecordingFrame()
+            }
+        }
+    }
+
+    private func sampleRecordingFrame() {
+        guard isRecording, !isSamplingRecordingFrame, let recorder = sessionRecorder else { return }
+        isSamplingRecordingFrame = true
+        let hostTime = ProcessInfo.processInfo.systemUptime
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isSamplingRecordingFrame = false
+            guard self.isRecording, self.sessionRecorder === recorder else { return }
+            guard let pixelBuffer = await self.renderer.copyDisplayedPixelBuffer() else { return }
+            recorder.append(pixelBuffer: pixelBuffer, hostTime: hostTime)
+        }
+    }
+
+    private func finishRecordingState() {
+        recordingSampleTimer?.invalidate()
+        recordingSampleTimer = nil
+        isSamplingRecordingFrame = false
+        isRecording = false
+        sessionRecorder = nil
+    }
+
+    private func localized(_ chinese: String, _ english: String) -> String {
+        switch L10n.current {
+        case .zhHans, .zhHant:
+            return chinese
+        default:
+            return english
+        }
     }
 
     func refreshLocalizedStrings() {
@@ -549,6 +765,23 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         case fullscreen, fit, pin, refresh, stats, color
         case quality(ClientStreamQuality)
         case statsPosition(VideoHUDPosition)
+        case scaleMode(VideoScaleMode)
+        case customScale
+        case adjustWindow
+        case viewOnly(Bool)
+        case screenshot
+        case toggleRecording
+        case shortcut(CommonShortcut)
+        case toolbarPlacement(ToolbarPlacement)
+        case reverseScroll(Bool)
+        case swapMouseButtons(Bool)
+        case clipboardSync(Bool)
+        case sendClipboardText
+        case sendFile
+        case openFullDesktop
+        case selectDisplay(UInt32, HostDisplayModeInfo?)
+        case codec(UInt32)
+        case desktopAction(DesktopSessionAction, Bool)
     }
 
     private func showDisplayMenu(from button: NSView) {
@@ -556,6 +789,9 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         menu.autoenablesItems = false
         let qualityMenu = NSMenu()
         let positionMenu = NSMenu()
+        let scaleMenu = NSMenu()
+        let shortcutMenu = NSMenu()
+        let toolbarMenu = NSMenu()
         func add(_ menu: NSMenu, title: String, action: DisplayAction, checked: Bool = false, enabled: Bool = true) {
             let item = NSMenuItem(title: title, action: #selector(runDisplayAction(_:)), keyEquivalent: "")
             item.target = self
@@ -566,14 +802,101 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         }
         let isFullscreen = window?.styleMask.contains(.fullScreen) == true
         add(menu, title: L10n.t(isFullscreen ? "proxy.toolbar_exit_fullscreen" : "proxy.toolbar_fullscreen"), action: .fullscreen)
-        add(menu, title: L10n.t("proxy.toolbar_fit"), action: .fit, checked: scalesVideoToFit, enabled: !isFullscreen)
         add(menu, title: L10n.t("proxy.toolbar_pin"), action: .pin, checked: isToolbarPinned)
+        menu.addItem(.separator())
+        add(scaleMenu, title: localized("原始大小", "Original Size"), action: .scaleMode(.original),
+            checked: videoScaleMode == .original)
+        add(scaleMenu, title: localized("适应窗口", "Fit to Window"), action: .scaleMode(.fit),
+            checked: videoScaleMode == .fit)
+        add(scaleMenu, title: localized("自定义…", "Custom…"), action: .customScale,
+            checked: videoScaleMode == .custom)
+        let scaleItem = menu.addItem(withTitle: localized("显示缩放", "Display Scaling"), action: nil, keyEquivalent: "")
+        scaleItem.submenu = scaleMenu
+        add(menu, title: localized("调整本地窗口", "Adjust Local Window"), action: .adjustWindow, enabled: !isFullscreen)
+        if MultiWindowCaptureManager.isDesktopWindowID(remoteWindowID) {
+            if let topology = displayTopology, !topology.displays.isEmpty {
+                let displayMenu = NSMenu()
+                if topology.displays.count > 1, topology.capabilities.select_display {
+                    add(displayMenu, title: localized("所有显示器", "All Displays"),
+                        action: .selectDisplay(MultiWindowCaptureManager.allDisplaysSelectionID, nil),
+                        checked: topology.selected_display_id == MultiWindowCaptureManager.allDisplaysSelectionID,
+                        enabled: !isViewOnly)
+                    displayMenu.addItem(.separator())
+                }
+                for display in topology.displays where display.display_id != MultiWindowCaptureManager.allDisplaysSelectionID {
+                    let name = "\(display.name) · \(display.width_pt)×\(display.height_pt)"
+                    let modes = NSMenu()
+                    if topology.capabilities.select_display {
+                        add(modes, title: localized("切换到此显示器", "Switch to this Display"),
+                            action: .selectDisplay(display.display_id, nil), checked: display.display_id == topology.selected_display_id,
+                            enabled: !isViewOnly)
+                    }
+                    if topology.capabilities.set_resolution {
+                        for mode in display.modes {
+                            let rate = mode.refresh_hz > 0 ? " · \(mode.refresh_hz) Hz" : ""
+                            let hidpi = mode.hidpi ? " · HiDPI" : ""
+                            add(modes, title: "\(mode.width_pt)×\(mode.height_pt)\(rate)\(hidpi)",
+                                action: .selectDisplay(display.display_id, mode), enabled: !isViewOnly)
+                        }
+                    }
+                    if !modes.items.isEmpty {
+                        displayMenu.addItem(withTitle: name, action: nil, keyEquivalent: "").submenu = modes
+                    }
+                }
+                if !displayMenu.items.isEmpty {
+                    menu.addItem(withTitle: localized("远端显示器", "Remote Displays"), action: nil, keyEquivalent: "").submenu = displayMenu
+                }
+            }
+        } else {
+            add(menu, title: localized("打开远程桌面", "Open Remote Desktop"), action: .openFullDesktop, enabled: !isViewOnly)
+        }
+        menu.addItem(.separator())
+        add(menu, title: localized("仅查看（拦截远端输入）", "View Only (Block Remote Input)"), action: .viewOnly(!isViewOnly),
+            checked: isViewOnly)
+        add(menu, title: localized("截图并复制到剪贴板", "Screenshot to Clipboard"), action: .screenshot)
+        add(menu, title: localized(isRecording ? "停止会话录像" : "开始会话录像",
+                                   isRecording ? "Stop Session Recording" : "Start Session Recording"),
+            action: .toggleRecording)
+        add(menu, title: localized("剪贴板同步", "Clipboard Sync"), action: .clipboardSync(!clipboardSyncEnabled),
+            checked: clipboardSyncEnabled)
+        add(menu, title: localized("发送本机剪贴板文字", "Send Local Clipboard Text"), action: .sendClipboardText,
+            enabled: !isViewOnly)
+        add(menu, title: localized("选择文件并传输", "Choose Files to Transfer"), action: .sendFile,
+            enabled: !isViewOnly)
+        let sessionMenu = NSMenu()
+        let actions: [(DesktopSessionAction, String)] = [
+            (.chat, localized("聊天…", "Chat…")),
+            (.voice, desktopActionState & DesktopSessionAction.voice.capability != 0
+                ? localized("结束语音通话", "End Voice Call") : localized("语音通话…", "Voice Call…")),
+            (.lock, localized("锁定远端屏幕", "Lock Remote Screen")),
+            (.lockOnDisconnect, localized("断开时锁屏", "Lock on Disconnect")),
+            (.restart, localized("重启远端…", "Restart Remote…")),
+            (.virtualDisplay, localized("会话虚拟显示器", "Session Virtual Display")),
+            (.blockLocalInput, localized("屏蔽被控端本地输入", "Block Remote Device’s Local Input")),
+            (.privacy, localized("隐私模式", "Privacy Mode")),
+            (.switchSides, localized("交换控制方向…", "Switch Sides…")),
+        ]
+        for (action, title) in actions where desktopCapabilities & action.capability != 0 {
+            let selected = desktopActionState & action.capability != 0
+            add(sessionMenu, title: title, action: .desktopAction(action, !selected), checked: selected,
+                enabled: !isViewOnly || action == .chat || action == .voice)
+        }
+        if !sessionMenu.items.isEmpty {
+            menu.addItem(withTitle: localized("会话操作", "Session Actions"), action: nil, keyEquivalent: "").submenu = sessionMenu
+        }
         menu.addItem(.separator())
         for quality in ClientStreamQuality.allCases {
             add(qualityMenu, title: L10n.t(quality.labelKey), action: .quality(quality), checked: quality == streamQuality)
         }
         let qualityItem = menu.addItem(withTitle: L10n.t("session.video_quality"), action: nil, keyEquivalent: "")
         qualityItem.submenu = qualityMenu
+        let codecMenu = NSMenu()
+        let codecs: [(UInt32, String)] = [(0, L10n.t(ClientStreamQuality.auto.labelKey)), (1, "H.264"), (2, "HEVC"), (4, "VP9")]
+        let supportsRemoteVP9 = desktopCapabilities & DesktopSessionAction.vp9Capability != 0
+        for (codec, title) in codecs where codec != 4 || (supportsRemoteVP9 && SoftwareVideoCodecEnvironment.isAvailable) {
+            add(codecMenu, title: title, action: .codec(codec), checked: preferredCodec == codec)
+        }
+        menu.addItem(withTitle: localized("编码器", "Codec"), action: nil, keyEquivalent: "").submenu = codecMenu
         if SoftwareVideoCodecEnvironment.isAvailable {
             add(menu, title: "VP9 4:4:4", action: .color, checked: prefersChroma444)
         }
@@ -585,11 +908,33 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         }
         let positionItem = menu.addItem(withTitle: L10n.t("settings.hud_position"), action: nil, keyEquivalent: "")
         positionItem.submenu = positionMenu
+        menu.addItem(.separator())
+        for shortcut in CommonShortcut.allCases {
+            add(shortcutMenu, title: shortcut.title, action: .shortcut(shortcut), enabled: !isViewOnly)
+        }
+        let shortcutItem = menu.addItem(withTitle: localized("普通快捷键", "Common Shortcuts"), action: nil, keyEquivalent: "")
+        shortcutItem.submenu = shortcutMenu
+        for placement in ToolbarPlacement.allCases {
+            let title: String
+            switch placement {
+            case .top: title = localized("顶部", "Top")
+            case .bottom: title = localized("底部", "Bottom")
+            case .left: title = localized("左侧", "Left")
+            case .right: title = localized("右侧", "Right")
+            }
+            add(toolbarMenu, title: title, action: .toolbarPlacement(placement), checked: placement == toolbarPlacement)
+        }
+        let toolbarItem = menu.addItem(withTitle: localized("工具栏位置", "Toolbar Position"), action: nil, keyEquivalent: "")
+        toolbarItem.submenu = toolbarMenu
+        add(menu, title: localized("反向滚轮", "Reverse Scroll Wheel"), action: .reverseScroll(!reverseScrollWheel),
+            checked: reverseScrollWheel)
+        add(menu, title: localized("交换左右键", "Swap Left/Right Buttons"), action: .swapMouseButtons(!swapMouseButtons),
+            checked: swapMouseButtons)
         isDisplayMenuOpen = true
         menu.popUp(positioning: nil, at: CGPoint(x: 0, y: button.bounds.minY - 4), in: button)
         isDisplayMenuOpen = false
         let pointer = window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }
-        setHoverBarVisible(pointer.map { bounds.contains($0) && bounds.maxY - $0.y <= 34 } ?? false)
+        setHoverBarVisible(pointer.map { shouldRevealToolbar(at: $0) } ?? false)
     }
 
     @objc private func runDisplayAction(_ item: NSMenuItem) {
@@ -598,7 +943,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         case .fullscreen:
             window?.toggleFullScreen(nil)
         case .fit:
-            fitsVideoToWindow.toggle()
+            videoScaleMode = .fit
             needsLayout = true
         case .pin:
             isToolbarPinned.toggle()
@@ -615,6 +960,160 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         case .color:
             onDisplayControl?(ProxyToParentControl(kind: .setVideoPreferences, windowID: remoteWindowID,
                                                    prefersChroma444: !prefersChroma444))
+        case .codec(let codec):
+            onDisplayControl?(ProxyToParentControl(kind: .setVideoPreferences, windowID: remoteWindowID, preferredCodec: codec))
+        case .selectDisplay(let id, let mode):
+            guard !isViewOnly else { return }
+            onDisplayControl?(ProxyToParentControl(kind: .selectDisplay, windowID: remoteWindowID, displayID: id, displayMode: mode))
+        case .openFullDesktop:
+            guard !isViewOnly else { return }
+            onDisplayControl?(ProxyToParentControl(kind: .openFullDesktop, windowID: remoteWindowID))
+        case .scaleMode(let mode):
+            videoScaleMode = mode
+            needsLayout = true
+        case .customScale:
+            promptForCustomScale()
+        case .adjustWindow:
+            adjustLocalWindowToRemote()
+        case .viewOnly(let enabled):
+            setViewOnly(enabled)
+        case .screenshot:
+            copyScreenshotToPasteboard()
+        case .toggleRecording:
+            toggleSessionRecording()
+        case .shortcut(let shortcut):
+            sendShortcut(shortcut)
+        case .toolbarPlacement(let placement):
+            toolbarPlacement = placement
+            needsLayout = true
+            setHoverBarVisible(true)
+        case .reverseScroll(let enabled):
+            reverseScrollWheel = enabled
+        case .swapMouseButtons(let enabled):
+            releaseActiveRemoteButtons()
+            swapMouseButtons = enabled
+        case .clipboardSync(let enabled):
+            clipboardSyncEnabled = enabled
+            onDisplayControl?(ProxyToParentControl(kind: .setClipboardSync, windowID: remoteWindowID,
+                                                   clipboardSyncEnabled: enabled))
+        case .sendClipboardText:
+            sendLocalClipboardText()
+        case .sendFile:
+            chooseAndSendFiles()
+        case .desktopAction(let action, let enabled):
+            guard !isViewOnly || action == .chat || action == .voice else { return }
+            if action == .restart {
+                let alert = NSAlert()
+                alert.messageText = localized("重启远端电脑？", "Restart the remote computer?")
+                alert.informativeText = localized("当前会话会断开。", "The current session will disconnect.")
+                alert.addButton(withTitle: localized("取消", "Cancel"))
+                alert.addButton(withTitle: localized("重启", "Restart"))
+                guard alert.runModal() == .alertSecondButtonReturn else { return }
+            }
+            onDisplayControl?(ProxyToParentControl(kind: .desktopAction, windowID: remoteWindowID,
+                                                     desktopAction: action, desktopActionEnabled: enabled))
+        }
+    }
+
+    private func promptForCustomScale() {
+        let alert = NSAlert()
+        alert.messageText = localized("自定义显示缩放", "Custom Display Scale")
+        alert.informativeText = localized("输入 25–400 的缩放百分比。", "Enter a scale percentage from 25 to 400.")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        field.stringValue = "\(Int(customVideoScale * 100))"
+        alert.accessoryView = field
+        alert.addButton(withTitle: localized("应用", "Apply"))
+        alert.addButton(withTitle: localized("取消", "Cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let percentage = Double(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 100
+        customVideoScale = CGFloat(min(max(percentage, 25), 400) / 100)
+        videoScaleMode = .custom
+        needsLayout = true
+    }
+
+    private func adjustLocalWindowToRemote() {
+        guard let window, !window.styleMask.contains(.fullScreen),
+              remoteLogicalSize.width > 1, remoteLogicalSize.height > 1 else { return }
+        let scale = videoScaleMode == .custom ? customVideoScale : 1.0
+        let contentSize = NSSize(
+            width: max(1, remoteLogicalSize.width * scale),
+            height: max(1, remoteLogicalSize.height * scale)
+        )
+        let contentRect = NSRect(origin: .zero, size: contentSize)
+        let frameRect = window.frameRect(forContentRect: contentRect)
+        var target = NSRect(
+            x: window.frame.minX,
+            y: window.frame.maxY - frameRect.height,
+            width: frameRect.width,
+            height: frameRect.height
+        )
+        if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+            target.origin.x = min(max(target.minX, visible.minX + 8), max(visible.minX + 8, visible.maxX - target.width - 8))
+            target.origin.y = min(max(target.minY, visible.minY + 8), max(visible.minY + 8, visible.maxY - target.height - 8))
+        }
+        window.setFrame(target, display: true, animate: true)
+    }
+
+    private func copyScreenshotToPasteboard() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let image = await self.renderer.makeSnapshotImage() else {
+                self.onDebugLog?("Screenshot unavailable")
+                return
+            }
+            let nsImage = NSImage(cgImage: image,
+                                  size: NSSize(width: image.width, height: image.height))
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.writeObjects([nsImage])
+            self.onDebugLog?("Screenshot copied to clipboard")
+        }
+    }
+
+    private func sendShortcut(_ shortcut: CommonShortcut) {
+        guard !isViewOnly, remoteWindowID != 0 else { return }
+        bridge.sendKey(windowID: remoteWindowID, keyCode: shortcut.keyCode, isDown: true,
+                       isRepeat: false, modifiers: shortcut.modifiers)
+        bridge.sendKey(windowID: remoteWindowID, keyCode: shortcut.keyCode, isDown: false,
+                       isRepeat: false, modifiers: shortcut.modifiers)
+    }
+
+    private func sendLocalClipboardText() {
+        guard !isViewOnly, remoteWindowID != 0 else { return }
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            onDebugLog?("Local clipboard has no text")
+            return
+        }
+        bridge.sendTextCommit(windowID: remoteWindowID, text: text)
+    }
+
+    private func chooseAndSendFiles() {
+        guard !isViewOnly, remoteWindowID != 0 else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.title = localized("选择要传输到远端的文件", "Choose Files to Transfer to Remote")
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let x = Float(remoteLogicalSize.width / 2)
+        let y = Float(remoteLogicalSize.height / 2)
+        for url in panel.urls {
+            bridge.sendFileBlob(windowID: remoteWindowID, x: x, y: y, fileURL: url)
+        }
+        onDebugLog?(L10n.f("log.proxy_sending_files", panel.urls.count))
+    }
+
+    private func shouldRevealToolbar(at local: NSPoint) -> Bool {
+        guard bounds.contains(local), !isFloatingPopover else { return false }
+        switch toolbarPlacement {
+        case .top:
+            return bounds.maxY - local.y <= HoverTitlebarView.revealHeight
+        case .bottom:
+            return local.y - bounds.minY <= HoverTitlebarView.revealHeight
+        case .left:
+            return local.x - bounds.minX <= HoverTitlebarView.revealHeight
+        case .right:
+            return bounds.maxX - local.x <= HoverTitlebarView.revealHeight
         }
     }
 
@@ -688,7 +1187,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         isMouseInside = false
         setHoverBarVisible(false)
         NSCursor.arrow.set()
-        if remoteWindowID != 0 {
+        if !isViewOnly, remoteWindowID != 0 {
             bridge.sendMouse(windowID: remoteWindowID, x: 0, y: 0, type: 4, modifiers: 0)
         }
     }
@@ -718,16 +1217,42 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         CATransaction.commit()
 
         let barWidth = max(0, min(bounds.width - 16, 360))
-        let barHeight: CGFloat = 28
-        hoverBar.frame = NSRect(
-            x: (bounds.width - barWidth) / 2,
-            y: bounds.height - barHeight - 6,
-            width: barWidth,
-            height: barHeight
-        )
+        let barHeight = HoverTitlebarView.barHeight
+        let barFrame: NSRect
+        switch toolbarPlacement {
+        case .top:
+            barFrame = NSRect(
+                x: (bounds.width - barWidth) / 2,
+                y: bounds.height - barHeight - HoverTitlebarView.topMargin,
+                width: barWidth,
+                height: barHeight
+            )
+        case .bottom:
+            barFrame = NSRect(
+                x: (bounds.width - barWidth) / 2,
+                y: HoverTitlebarView.topMargin,
+                width: barWidth,
+                height: barHeight
+            )
+        case .left:
+            barFrame = NSRect(
+                x: HoverTitlebarView.topMargin,
+                y: (bounds.height - barHeight) / 2,
+                width: barWidth,
+                height: barHeight
+            )
+        case .right:
+            barFrame = NSRect(
+                x: bounds.width - barWidth - HoverTitlebarView.topMargin,
+                y: (bounds.height - barHeight) / 2,
+                width: barWidth,
+                height: barHeight
+            )
+        }
+        hoverBar.frame = barFrame
         debugHUD.frame = debugHUDPosition.frame(
             in: bounds, width: debugHUD.preferredWidth, height: 24,
-            topInset: isHoverBarVisible ? barHeight + 10 : 10
+            topInset: isHoverBarVisible && toolbarPlacement == .top ? HoverTitlebarView.barHeight + 10 : 10
         )
         dropOverlay.frame = bounds
     }
@@ -735,7 +1260,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     // MARK: - NSDraggingDestination (Drag-and-Drop Files/Images into Remote Window)
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        guard !isFloatingPopover, remoteWindowID != 0 else { return [] }
+        guard !isFloatingPopover, !isViewOnly, remoteWindowID != 0 else { return [] }
         // Never allow a drag-out initiated from this same proxy window to loop back into itself!
         if (sender.draggingSource as? ProxyInteractiveView) === self {
             return []
@@ -757,7 +1282,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         dropOverlay.isHidden = true
-        guard !isFloatingPopover, remoteWindowID != 0 else { return false }
+        guard !isFloatingPopover, !isViewOnly, remoteWindowID != 0 else { return false }
         if (sender.draggingSource as? ProxyInteractiveView) === self {
             return false
         }
@@ -820,10 +1345,17 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         return mask
     }
 
+    private func remoteButton(for localButton: UInt32) -> UInt32 {
+        guard swapMouseButtons else { return localButton }
+        if localButton == 0 { return 1 }
+        if localButton == 1 { return 0 }
+        return localButton
+    }
+
     override func mouseMoved(with event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
-        let nearTop = !isFloatingPopover && (bounds.height - local.y) <= 34
-        setHoverBarVisible(nearTop)
+        setHoverBarVisible(shouldRevealToolbar(at: local))
+        guard !isViewOnly else { return }
         let now = CFAbsoluteTimeGetCurrent()
         guard remoteVideoRect.contains(local), now - lastHoverSentAt >= 0.032 else { return }
         lastHoverSentAt = now
@@ -832,7 +1364,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
+        guard !isViewOnly, remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
         }
@@ -844,14 +1376,16 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         lastDragEvent = event
         let (x, y) = remotePoint(from: event)
         lastRemotePoint = (x, y)
-        activeRemoteButtons.insert(0)
+        let button = remoteButton(for: 0)
+        activeRemoteButtons.insert(button)
         onDebugLog?(L10n.f("log.proxy_sent_click", x, y, remoteWindowID))
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: 0, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
+        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: button, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
     }
 
     override func mouseUp(with event: NSEvent) {
         isLocalLeftMouseDown = false
-        let wasForwarded = activeRemoteButtons.remove(0) != nil
+        let button = remoteButton(for: 0)
+        let wasForwarded = activeRemoteButtons.remove(button) != nil
         lastDragEvent = nil
         if didStartLocalDragOut {
             didStartLocalDragOut = false
@@ -867,10 +1401,11 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             }
         }
         let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 2, button: 0, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
+        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 2, button: button, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard !isViewOnly else { return }
         lastDragEvent = event
         if didStartLocalDragOut {
             return
@@ -884,13 +1419,14 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         }
         let (x, y) = remotePoint(from: event)
         lastRemotePoint = (x, y)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3, button: 0, modifiers: modifierMask(event.modifierFlags))
+        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3,
+                         button: remoteButton(for: 0), modifiers: modifierMask(event.modifierFlags))
     }
 
     /// Receives drag-out file descriptor(s) from Host as soon as the user begins dragging inside the remote window.
     /// Returns `true` if this view accepted the drag-out (either queued while still inside window or started immediately).
     func deliverDragOutItems(_ descriptors: [DragOutItemDescriptor]) -> Bool {
-        guard !descriptors.isEmpty, isLocalLeftMouseDown, !didStartLocalDragOut else {
+        guard !isViewOnly, !descriptors.isEmpty, isLocalLeftMouseDown, !didStartLocalDragOut else {
             return false
         }
         for desc in descriptors where !pendingDragOutItems.contains(where: { $0.blobID == desc.blobID }) {
@@ -906,7 +1442,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     private func beginNativeLocalDragOut(with descriptors: [DragOutItemDescriptor], event: NSEvent) {
-        guard !didStartLocalDragOut, !descriptors.isEmpty else { return }
+        guard !isViewOnly, !didStartLocalDragOut, !descriptors.isEmpty else { return }
         let localPt = convert(event.locationInWindow, from: nil)
         var dragItems: [NSDraggingItem] = []
         var claimedIDs: [String] = []
@@ -932,14 +1468,15 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         if remoteWindowID != 0 {
             let winID = remoteWindowID
             let b = bridge
-            b.sendMouse(windowID: winID, x: 12, y: 12, type: 3, button: 0, modifiers: 0)
+            let remoteLeftButton = remoteButton(for: 0)
+            b.sendMouse(windowID: winID, x: 12, y: 12, type: 3, button: remoteLeftButton, modifiers: 0)
             b.sendKey(windowID: winID, keyCode: 53 /* Esc */, isDown: true, isRepeat: false, modifiers: 0)
             b.sendKey(windowID: winID, keyCode: 53 /* Esc */, isDown: false, isRepeat: false, modifiers: 0)
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(45))
                 b.sendKey(windowID: winID, keyCode: 53 /* Esc */, isDown: true, isRepeat: false, modifiers: 0)
                 b.sendKey(windowID: winID, keyCode: 53 /* Esc */, isDown: false, isRepeat: false, modifiers: 0)
-                b.sendMouse(windowID: winID, x: 12, y: 12, type: 2, button: 0, clickCount: 0, modifiers: 0)
+                b.sendMouse(windowID: winID, x: 12, y: 12, type: 2, button: remoteLeftButton, clickCount: 0, modifiers: 0)
             }
         }
 
@@ -964,51 +1501,59 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        guard remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
+        guard !isViewOnly, remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
         }
         let (x, y) = remotePoint(from: event)
         lastRemotePoint = (x, y)
-        activeRemoteButtons.insert(1)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: 1, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
+        let button = remoteButton(for: 1)
+        activeRemoteButtons.insert(button)
+        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: button, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        guard activeRemoteButtons.remove(1) != nil else { return }
+        let button = remoteButton(for: 1)
+        guard activeRemoteButtons.remove(button) != nil else { return }
         let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 2, button: 1, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
+        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 2, button: button, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        guard activeRemoteButtons.contains(1) else { return }
+        guard !isViewOnly else { return }
+        let button = remoteButton(for: 1)
+        guard activeRemoteButtons.contains(button) else { return }
         let (x, y) = remotePoint(from: event)
         lastRemotePoint = (x, y)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3, button: 1, modifiers: modifierMask(event.modifierFlags))
+        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3, button: button, modifiers: modifierMask(event.modifierFlags))
     }
 
     override func otherMouseDown(with event: NSEvent) {
-        guard remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
+        guard !isViewOnly, remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
         }
         let (x, y) = remotePoint(from: event)
         lastRemotePoint = (x, y)
-        activeRemoteButtons.insert(2)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: 2, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
+        let button = remoteButton(for: 2)
+        activeRemoteButtons.insert(button)
+        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 1, button: button, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        guard activeRemoteButtons.remove(2) != nil else { return }
+        let button = remoteButton(for: 2)
+        guard activeRemoteButtons.remove(button) != nil else { return }
         let (x, y) = remotePoint(from: event)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 2, button: 2, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
+        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 2, button: button, clickCount: UInt32(event.clickCount), modifiers: modifierMask(event.modifierFlags))
     }
 
     override func otherMouseDragged(with event: NSEvent) {
-        guard activeRemoteButtons.contains(2) else { return }
+        guard !isViewOnly else { return }
+        let button = remoteButton(for: 2)
+        guard activeRemoteButtons.contains(button) else { return }
         let (x, y) = remotePoint(from: event)
         lastRemotePoint = (x, y)
-        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3, button: 2, modifiers: modifierMask(event.modifierFlags))
+        bridge.sendMouse(windowID: remoteWindowID, x: x, y: y, type: 3, button: button, modifiers: modifierMask(event.modifierFlags))
     }
 
     override func viewDidMoveToWindow() {
@@ -1031,6 +1576,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 
     @objc private func handleRemoteDragCancellation() {
         releaseActiveRemoteButtons()
+        releaseActiveRemoteKeys()
     }
 
     private func releaseActiveRemoteButtons() {
@@ -1053,21 +1599,41 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         pendingDragOutItems.removeAll()
     }
 
+    private func releaseActiveRemoteKeys() {
+        guard remoteWindowID != 0 else {
+            activeRemoteKeys.removeAll()
+            return
+        }
+        for (keyCode, modifiers) in activeRemoteKeys {
+            bridge.sendKey(windowID: remoteWindowID, keyCode: keyCode,
+                           isDown: false, isRepeat: false, modifiers: modifiers)
+        }
+        activeRemoteKeys.removeAll()
+    }
+
     override func scrollWheel(with event: NSEvent) {
-        guard remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
+        guard !isViewOnly, remoteVideoRect.contains(convert(event.locationInWindow, from: nil)) else { return }
         let (x, y) = remotePoint(from: event)
+        let direction: CGFloat = reverseScrollWheel ? -1 : 1
         bridge.sendScroll(
             windowID: remoteWindowID,
             x: x,
             y: y,
-            deltaX: Float(event.scrollingDeltaX),
-            deltaY: Float(event.scrollingDeltaY),
+            deltaX: Float(event.scrollingDeltaX * direction),
+            deltaY: Float(event.scrollingDeltaY * direction),
             isContinuous: event.hasPreciseScrollingDeltas,
             modifiers: modifierMask(event.modifierFlags)
         )
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if isViewOnly {
+            if event.type == .keyDown, event.keyCode == 13 /* W */,
+               event.modifierFlags.contains(.command) {
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        }
         // Intercept `⌘W` / `⇧⌘W` BEFORE AppKit's Menu Bar `File -> Close` calls `NSWindow.performClose(_:)`,
         // which would otherwise close ONLY the local proxy window (`stop_session` -> Host `suppressedWindows`)
         // while leaving singleton remote child windows (like WeChat Image Viewer / Built-in Browser) open & suppressed!
@@ -1128,6 +1694,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     ]
 
     override func keyDown(with event: NSEvent) {
+        guard !isViewOnly else { return }
         let mods = event.modifierFlags
         // Shortcuts (Cmd/Ctrl) and control keys bypass IME and go straight as KeyEvents.
         let isShortcut = mods.contains(.command) || mods.contains(.control)
@@ -1137,9 +1704,11 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             if mods.contains(.command) && event.keyCode == 9 /* V */ {
                 onBeforePasteShortcut?()
             }
+            let remoteKey = Self.normalizedRemoteKeyCode(for: event.keyCode, isShortcut: isShortcut)
+            activeRemoteKeys[remoteKey] = modifierMask(mods)
             bridge.sendKey(
                 windowID: remoteWindowID,
-                keyCode: Self.normalizedRemoteKeyCode(for: event.keyCode, isShortcut: isShortcut),
+                keyCode: remoteKey,
                 isDown: true,
                 isRepeat: event.isARepeat,
                 modifiers: modifierMask(mods)
@@ -1151,16 +1720,19 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     override func keyUp(with event: NSEvent) {
+        guard !isViewOnly else { return }
         let mods = event.modifierFlags
         let isShortcut = mods.contains(.command) || mods.contains(.control)
         let isControlKey = Self.nonTextControlKeyCodes.contains(event.keyCode)
         if isShortcut || isControlKey {
+            let remoteKey = Self.normalizedRemoteKeyCode(for: event.keyCode, isShortcut: isShortcut)
+            let upModifiers = activeRemoteKeys.removeValue(forKey: remoteKey) ?? modifierMask(mods)
             bridge.sendKey(
                 windowID: remoteWindowID,
-                keyCode: Self.normalizedRemoteKeyCode(for: event.keyCode, isShortcut: isShortcut),
+                keyCode: remoteKey,
                 isDown: false,
                 isRepeat: false,
-                modifiers: modifierMask(mods)
+                modifiers: upModifiers
             )
         }
     }
@@ -1168,7 +1740,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     override func doCommand(by selector: Selector) {
         // Fallback safety net if AppKit's key-binding / IME system dispatches a newline command instead of insertText,
         // and suppress default NSResponder unhandled-command beep.
-        guard !hasMarkedText(), remoteWindowID != 0 else { return }
+        guard !isViewOnly, !hasMarkedText(), remoteWindowID != 0 else { return }
         if selector == #selector(NSResponder.insertNewline(_:)) ||
            selector == #selector(NSResponder.insertLineBreak(_:)) ||
            selector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)) {
@@ -1181,6 +1753,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     // MARK: - NSTextInputClient (Native Local Chinese IME Support)
 
     func insertText(_ string: Any, replacementRange: NSRange) {
+        guard !isViewOnly else { return }
         markedTextStorage = NSAttributedString()
         let text: String
         if let str = string as? String {
@@ -1196,6 +1769,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        guard !isViewOnly else { return }
         if let attr = string as? NSAttributedString {
             markedTextStorage = attr
         } else if let str = string as? String {
@@ -1238,6 +1812,16 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 /// Dragging anywhere on the pill moves the window; includes buttons to close the remote window (Cmd+W) or close the local proxy window.
 @MainActor
 private final class HoverTitlebarView: NSVisualEffectView {
+    static let barHeight: CGFloat = 40
+    static let topMargin: CGFloat = 6
+    static let revealHeight: CGFloat = barHeight + topMargin
+
+    private static let symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 18, weight: .medium)
+    private static let preferredButtonWidth: CGFloat = 34
+    private static let buttonHeight: CGFloat = 28
+    private static let buttonGap: CGFloat = 2
+    private static let edgeMargin: CGFloat = 6
+
     private let titleLabel = NSTextField(labelWithString: "")
     private let closeRemoteButton = NSButton()
     private let muteButton = NSButton()
@@ -1254,7 +1838,7 @@ private final class HoverTitlebarView: NSVisualEffectView {
         blendingMode = .withinWindow
         state = .active
         wantsLayer = true
-        layer?.cornerRadius = 13
+        layer?.cornerRadius = Self.barHeight / 2
         layer?.masksToBounds = true
         layer?.borderWidth = 0.5
         layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
@@ -1268,6 +1852,7 @@ private final class HoverTitlebarView: NSVisualEffectView {
         closeRemoteButton.bezelStyle = .inline
         closeRemoteButton.isBordered = false
         closeRemoteButton.imagePosition = .imageOnly
+        closeRemoteButton.imageScaling = .scaleProportionallyDown
         closeRemoteButton.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         closeRemoteButton.contentTintColor = .systemRed
         closeRemoteButton.refusesFirstResponder = true
@@ -1279,6 +1864,7 @@ private final class HoverTitlebarView: NSVisualEffectView {
         muteButton.isBordered = false
         muteButton.title = ""
         muteButton.imagePosition = .imageOnly
+        muteButton.imageScaling = .scaleProportionallyDown
         muteButton.contentTintColor = .systemGreen
         muteButton.refusesFirstResponder = true
         muteButton.target = self
@@ -1288,6 +1874,7 @@ private final class HoverTitlebarView: NSVisualEffectView {
         displayButton.bezelStyle = .inline
         displayButton.isBordered = false
         displayButton.imagePosition = .imageOnly
+        displayButton.imageScaling = .scaleProportionallyDown
         displayButton.refusesFirstResponder = true
         displayButton.target = self
         displayButton.action = #selector(handleDisplay)
@@ -1296,6 +1883,7 @@ private final class HoverTitlebarView: NSVisualEffectView {
         closeButton.bezelStyle = .inline
         closeButton.isBordered = false
         closeButton.imagePosition = .imageOnly
+        closeButton.imageScaling = .scaleProportionallyDown
         closeButton.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         closeButton.contentTintColor = .secondaryLabelColor
         closeButton.refusesFirstResponder = true
@@ -1309,13 +1897,24 @@ private final class HoverTitlebarView: NSVisualEffectView {
     private var currentMuted = false
     private var currentIsDesktop = false
 
+    private static func symbolImage(named name: String, description: String?) -> NSImage? {
+        NSImage(systemSymbolName: name, accessibilityDescription: description)?
+            .withSymbolConfiguration(Self.symbolConfiguration)
+    }
+
     func refreshLocalizedStrings() {
-        closeRemoteButton.image = NSImage(systemSymbolName: "rectangle.badge.xmark", accessibilityDescription: L10n.t("proxy.close_remote_a11y"))
+        closeRemoteButton.image = Self.symbolImage(
+            named: "rectangle.badge.xmark",
+            description: L10n.t("proxy.close_remote_a11y")
+        )
         closeRemoteButton.toolTip = L10n.t("proxy.close_remote_tip")
         closeRemoteButton.setAccessibilityLabel(L10n.t("proxy.close_remote_a11y"))
-        closeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: L10n.t("proxy.close_stream_a11y"))
+        closeButton.image = Self.symbolImage(
+            named: "xmark.circle.fill",
+            description: L10n.t("proxy.close_stream_a11y")
+        )
         let displayLabel = L10n.t("proxy.toolbar_display")
-        displayButton.image = NSImage(systemSymbolName: "display", accessibilityDescription: displayLabel)
+        displayButton.image = Self.symbolImage(named: "display", description: displayLabel)
         displayButton.toolTip = displayLabel
         displayButton.setAccessibilityLabel(displayLabel)
         setAudioMuted(currentMuted)
@@ -1332,9 +1931,9 @@ private final class HoverTitlebarView: NSVisualEffectView {
 
     func setAudioMuted(_ muted: Bool) {
         currentMuted = muted
-        muteButton.image = NSImage(
-            systemSymbolName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-            accessibilityDescription: muted ? L10n.t("proxy.audio_unmute_a11y") : L10n.t("proxy.audio_mute_a11y")
+        muteButton.image = Self.symbolImage(
+            named: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+            description: muted ? L10n.t("proxy.audio_unmute_a11y") : L10n.t("proxy.audio_mute_a11y")
         )
         muteButton.contentTintColor = muted ? .secondaryLabelColor : .systemGreen
         muteButton.setAccessibilityLabel(L10n.t(muted ? "proxy.audio_unmute_a11y" : "proxy.audio_mute_a11y"))
@@ -1354,15 +1953,27 @@ private final class HoverTitlebarView: NSVisualEffectView {
 
     override func layout() {
         super.layout()
-        let buttonWidth: CGFloat = 26
-        let btnH: CGFloat = 20
+        let visibleButtonCount = closeRemoteButton.isHidden ? 3 : 4
+        let availableWidth = max(0, bounds.width - Self.edgeMargin * 2 - Self.buttonGap * CGFloat(visibleButtonCount - 1))
+        let buttonWidth = min(Self.preferredButtonWidth, availableWidth / CGFloat(visibleButtonCount))
+        let buttonY = (bounds.height - Self.buttonHeight) / 2
         if !closeRemoteButton.isHidden {
-            closeRemoteButton.frame = NSRect(x: 6, y: (bounds.height - btnH) / 2, width: buttonWidth, height: btnH)
+            closeRemoteButton.frame = NSRect(
+                x: Self.edgeMargin,
+                y: buttonY,
+                width: buttonWidth,
+                height: Self.buttonHeight
+            )
         }
-        closeButton.frame = NSRect(x: bounds.width - buttonWidth - 6, y: (bounds.height - btnH) / 2, width: buttonWidth, height: btnH)
-        muteButton.frame = closeButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
-        displayButton.frame = muteButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
-        let titleStartX: CGFloat = closeRemoteButton.isHidden ? 12 : buttonWidth + 10
+        closeButton.frame = NSRect(
+            x: bounds.width - Self.edgeMargin - buttonWidth,
+            y: buttonY,
+            width: buttonWidth,
+            height: Self.buttonHeight
+        )
+        muteButton.frame = closeButton.frame.offsetBy(dx: -(buttonWidth + Self.buttonGap), dy: 0)
+        displayButton.frame = muteButton.frame.offsetBy(dx: -(buttonWidth + Self.buttonGap), dy: 0)
+        let titleStartX = closeRemoteButton.isHidden ? Self.edgeMargin + 6 : closeRemoteButton.frame.maxX + 8
         let titleEndX = displayButton.frame.minX - 4
         titleLabel.frame = NSRect(x: titleStartX, y: (bounds.height - 15) / 2, width: max(0, titleEndX - titleStartX), height: 15)
     }

@@ -367,7 +367,7 @@ struct NetworkAndLogsView: View {
     @ObservedObject private var lang = AppLanguageManager.shared
     @State private var copiedDeployPrompt = false
 
-    static let githubRepoURL = "https://github.com/onekb/OpenUU"
+    static let githubRepoURL = "https://github.com/x6nux-oss/OpenUU"
     static var selfHostAIPrompt: String {
         L10n.t("net.selfhost_prompt")
     }

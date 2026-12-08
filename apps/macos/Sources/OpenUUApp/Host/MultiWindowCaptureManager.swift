@@ -23,7 +23,16 @@ struct WindowTopologyItem: Codable, Sendable, Equatable {
 @MainActor
 final class MultiWindowCaptureManager {
     nonisolated static let fullDesktopBundleID = "__openuu_full_desktop__"
-    nonisolated static let fullDesktopWindowID: UInt32 = 0x7FFF_FF00
+    nonisolated static let fullDesktopWindowID: UInt32 = HostDesktopWindowIDs.fullDesktop
+    nonisolated static let allDisplaysSelectionID: UInt32 = HostDesktopWindowIDs.allDisplays
+
+    nonisolated static func isDesktopWindowID(_ windowID: UInt32) -> Bool {
+        HostDesktopWindowIDs.isDesktop(windowID)
+    }
+
+    nonisolated static func syntheticDesktopWindowID(for displayID: CGDirectDisplayID) -> UInt32 {
+        HostDesktopWindowIDs.synthetic(for: displayID)
+    }
 
     private struct SuppressedWindowState {
         let bundleID: String
@@ -57,8 +66,30 @@ final class MultiWindowCaptureManager {
     private var suppressedWindows: [UInt32: SuppressedWindowState] = [:]
     private var minimizedWindows: [UInt32: MinimizedWindowState] = [:]
     private var engines: [UInt32: ScreenCaptureEngine] = [:]
-    private var isSharingFullDesktop = false
+    private(set) var isSharingFullDesktop = false
+    private(set) var isSharingAllDisplays = false
     private var fullDesktopSize = CGSize(width: 1920, height: 1080)
+    private var desktopDisplayByWindowID: [UInt32: CGDirectDisplayID] = [:]
+    private var desktopFrameByWindowID: [UInt32: CGRect] = [:]
+    private var desktopNameByWindowID: [UInt32: String] = [:]
+    private(set) var desktopDisplayID: CGDirectDisplayID = 0
+    var onDesktopDisplayChanged: ((CGDirectDisplayID) -> Void)?
+    private var privacyOverlayIDs: Set<CGWindowID> = []
+
+    func setPrivacyOverlayIDs(_ windowIDs: Set<CGWindowID>) async -> Bool {
+        privacyOverlayIDs = windowIDs
+        let desktopWindowIDs = Set(desktopDisplayByWindowID.keys).union(
+            engines.keys.filter { Self.isDesktopWindowID($0) }
+        )
+        var allSucceeded = true
+        for windowID in desktopWindowIDs {
+            guard let engine = engines[windowID] else { continue }
+            if !(await engine.setPrivacyExcludedWindowIDs(windowIDs)) {
+                allSucceeded = false
+            }
+        }
+        return allSucceeded
+    }
     private var windowIconStates: [UInt32: WindowIconState] = [:]
     private var windowContentInsets: [UInt32: CGPoint] = [:]
     private var windowCroppedSizes: [UInt32: CGSize] = [:]
@@ -229,45 +260,205 @@ final class MultiWindowCaptureManager {
         ensurePolling()
     }
 
+    func selectDesktopDisplay(_ displayID: CGDirectDisplayID) async -> Bool {
+        guard isSharingFullDesktop, HostDisplayCatalog.activeDisplayIDs().contains(displayID) else { return false }
+        let previous = desktopDisplayID
+        let wasAllDisplays = isSharingAllDisplays
+        desktopDisplayID = displayID
+        await startFullDesktopSharing()
+        if isSharingFullDesktop, desktopDisplayID == displayID { return true }
+        desktopDisplayID = previous
+        if wasAllDisplays {
+            _ = await startAllDisplaysSharing()
+        } else {
+            await startFullDesktopSharing()
+        }
+        return false
+    }
+
+    func selectAllDisplays() async -> Bool {
+        guard isSharingFullDesktop, HostDisplayCatalog.activeDisplayIDs().count > 1 else { return false }
+        let previous = desktopDisplayID
+        let wasAllDisplays = isSharingAllDisplays
+        if await startAllDisplaysSharing() { return true }
+        desktopDisplayID = previous
+        if wasAllDisplays {
+            _ = await startAllDisplaysSharing()
+        } else {
+            await startFullDesktopSharing()
+        }
+        return false
+    }
+
+    private func prepareDesktopEngine(virtualScale: CGFloat?) async -> ScreenCaptureEngine {
+        let engine = ScreenCaptureEngine()
+        _ = await engine.setPrivacyExcludedWindowIDs(privacyOverlayIDs)
+        engine.dynamicResolutionEnabled = dynamicResolutionEnabled
+        engine.hiDPIDownsamplingEnabled = hiDPIDownsamplingEnabled
+        engine.usesVirtualDisplayHiDPI = (virtualScale ?? 1) > 1
+        engine.networkTier = networkTier
+        engine.linkRTTMs = linkRTTMs
+        engine.clientQuality = clientQuality
+        engine.hostVideoQuality = hostVideoQuality
+        engine.hostBitrateLimitMbps = hostBitrateLimitMbps
+        engine.onEncodedFrame = { [weak self] codec, flags, winID, pts, w, h, data in
+            self?.onEncodedFrame?(codec, flags, winID, pts, w, h, data) ?? false
+        }
+        return engine
+    }
+
+    private func stopDesktopCaptureEngines(clearSelection: Bool = false) async {
+        let trackedIDs = Set(desktopDisplayByWindowID.keys).union(
+            engines.keys.filter { Self.isDesktopWindowID($0) }
+        ).union([Self.fullDesktopWindowID])
+        for windowID in trackedIDs {
+            if let engine = engines.removeValue(forKey: windowID) {
+                await engine.stopCapture()
+            }
+        }
+        desktopDisplayByWindowID.removeAll()
+        desktopFrameByWindowID.removeAll()
+        desktopNameByWindowID.removeAll()
+        HostDesktopDisplayMap.shared.replace(with: [:])
+        isSharingFullDesktop = false
+        isSharingAllDisplays = false
+        if clearSelection {
+            desktopDisplayID = 0
+        }
+    }
+
     private func startFullDesktopSharing() async {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let mainID = CGMainDisplayID()
-            guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
+            guard let display = content.displays.first(where: { $0.displayID == desktopDisplayID }) ??
+                    content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
                 onStatus?(L10n.t("log.host_no_main_display"))
                 return
             }
-            if let existing = engines.removeValue(forKey: Self.fullDesktopWindowID) {
-                await existing.stopCapture()
-            }
-            let engine = ScreenCaptureEngine()
-            engine.dynamicResolutionEnabled = dynamicResolutionEnabled
-            engine.hiDPIDownsamplingEnabled = hiDPIDownsamplingEnabled
+            await stopDesktopCaptureEngines()
             let virtualScale = virtualDisplayManager.flatMap { manager in
                 manager.displayID == display.displayID ? manager.backingScale : nil
             }
-            engine.usesVirtualDisplayHiDPI = (virtualScale ?? 1) > 1
-            engine.networkTier = networkTier
-            engine.linkRTTMs = linkRTTMs
-            engine.clientQuality = clientQuality
-            engine.hostVideoQuality = hostVideoQuality
-            engine.hostBitrateLimitMbps = hostBitrateLimitMbps
-            engine.onEncodedFrame = { [weak self] codec, flags, winID, pts, w, h, data in
-                self?.onEncodedFrame?(codec, flags, winID, pts, w, h, data) ?? false
-            }
-            fullDesktopSize = CGDisplayBounds(display.displayID).size
+            let engine = await prepareDesktopEngine(virtualScale: virtualScale)
+            let frame = CGDisplayBounds(display.displayID)
+            fullDesktopSize = frame.size
+            desktopDisplayByWindowID = [Self.fullDesktopWindowID: display.displayID]
+            desktopFrameByWindowID = [Self.fullDesktopWindowID: frame]
+            desktopNameByWindowID = [
+                Self.fullDesktopWindowID: HostDisplayCatalog.info(
+                    displayID: display.displayID,
+                    virtualDisplayManager: virtualDisplayManager
+                )?.name ?? "Display \(display.displayID)"
+            ]
+            HostDesktopDisplayMap.shared.replace(with: desktopDisplayByWindowID)
             isSharingFullDesktop = true
+            isSharingAllDisplays = false
             engines[Self.fullDesktopWindowID] = engine
             publishTopology(from: lastAppWindows, force: true)
             try await engine.startDesktopCapture(display: display, windowID: Self.fullDesktopWindowID,
                                                  fps: targetFPS, scaleFactor: virtualScale ?? 2)
+            desktopDisplayID = display.displayID
+            onDesktopDisplayChanged?(display.displayID)
             OpenUULogger.shared.info("CAPTURE", "started full_desktop display=\(display.displayID) res=\(display.width)x\(display.height) fps=\(targetFPS)")
             onStatus?(L10n.f("log.host_desktop_started", display.width, display.height))
         } catch {
-            isSharingFullDesktop = false
-            engines.removeValue(forKey: Self.fullDesktopWindowID)
+            await stopDesktopCaptureEngines()
             OpenUULogger.shared.error("CAPTURE", "startFullDesktopSharing failed error=\(error.localizedDescription)")
             onStatus?(L10n.f("log.host_desktop_failed", error.localizedDescription))
+        }
+    }
+
+    private func startAllDisplaysSharing() async -> Bool {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let activeIDs = Set(HostDisplayCatalog.activeDisplayIDs())
+            let displays = content.displays.filter { activeIDs.contains($0.displayID) }
+            guard !displays.isEmpty else {
+                onStatus?(L10n.t("log.host_no_main_display"))
+                return false
+            }
+
+            let preferredID = desktopDisplayID
+            let primary = displays.first(where: { $0.displayID == preferredID }) ??
+                displays.first(where: { $0.displayID == CGMainDisplayID() }) ??
+                displays[0]
+            let ordered = [primary] + displays.filter { $0.displayID != primary.displayID }
+
+            await stopDesktopCaptureEngines()
+            desktopDisplayID = primary.displayID
+            fullDesktopSize = CGDisplayBounds(primary.displayID).size
+
+            var prepared: [(windowID: UInt32, display: SCDisplay, engine: ScreenCaptureEngine, scale: CGFloat?)] = []
+            var displayMap: [UInt32: CGDirectDisplayID] = [:]
+            var frameMap: [UInt32: CGRect] = [:]
+            var nameMap: [UInt32: String] = [:]
+            for display in ordered {
+                let windowID = display.displayID == primary.displayID
+                    ? Self.fullDesktopWindowID
+                    : Self.syntheticDesktopWindowID(for: display.displayID)
+                guard displayMap[windowID] == nil else {
+                    OpenUULogger.shared.warn("CAPTURE", "all_displays synthetic window id collision display=\(display.displayID)")
+                    continue
+                }
+                let virtualScale = virtualDisplayManager.flatMap { manager in
+                    manager.displayID == display.displayID ? manager.backingScale : nil
+                }
+                let engine = await prepareDesktopEngine(virtualScale: virtualScale)
+                displayMap[windowID] = display.displayID
+                frameMap[windowID] = CGDisplayBounds(display.displayID)
+                nameMap[windowID] = HostDisplayCatalog.info(
+                    displayID: display.displayID,
+                    virtualDisplayManager: virtualDisplayManager
+                )?.name ?? "Display \(display.displayID)"
+                prepared.append((windowID, display, engine, virtualScale))
+            }
+
+            desktopDisplayByWindowID = displayMap
+            desktopFrameByWindowID = frameMap
+            desktopNameByWindowID = nameMap
+            HostDesktopDisplayMap.shared.replace(with: displayMap)
+            isSharingFullDesktop = true
+            isSharingAllDisplays = prepared.count > 1
+            for item in prepared {
+                engines[item.windowID] = item.engine
+            }
+            publishTopology(from: lastAppWindows, force: true)
+
+            for item in prepared {
+                do {
+                    try await item.engine.startDesktopCapture(
+                        display: item.display,
+                        windowID: item.windowID,
+                        fps: targetFPS,
+                        scaleFactor: item.scale ?? 2
+                    )
+                    OpenUULogger.shared.info(
+                        "CAPTURE",
+                        "started desktop display=\(item.display.displayID) window=\(item.windowID) res=\(item.display.width)x\(item.display.height)"
+                    )
+                } catch {
+                    await stopDesktopCaptureEngines(clearSelection: true)
+                    OpenUULogger.shared.error(
+                        "CAPTURE",
+                        "startAllDisplaysSharing failed display=\(item.display.displayID) error=\(error.localizedDescription)"
+                    )
+                    onStatus?(L10n.f("log.host_desktop_failed", error.localizedDescription))
+                    return false
+                }
+            }
+
+            onDesktopDisplayChanged?(primary.displayID)
+            onStatus?(L10n.f("log.host_desktop_started", primary.width, primary.height))
+            return true
+        } catch {
+            await stopDesktopCaptureEngines(clearSelection: true)
+            OpenUULogger.shared.error(
+                "CAPTURE",
+                "startAllDisplaysSharing failed error=\(error.localizedDescription)"
+            )
+            onStatus?(L10n.f("log.host_desktop_failed", error.localizedDescription))
+            return false
         }
     }
 
@@ -284,7 +475,11 @@ final class MultiWindowCaptureManager {
 
     func syncNow(refreshDesktop: Bool = false) async {
         if refreshDesktop, isSharingFullDesktop {
-            await startFullDesktopSharing()
+            if isSharingAllDisplays {
+                _ = await startAllDisplaysSharing()
+            } else {
+                await startFullDesktopSharing()
+            }
         }
         await syncAppWindows(forcePublish: true)
     }
@@ -376,10 +571,26 @@ final class MultiWindowCaptureManager {
     }
 
     func stopWindow(windowID: UInt32) async {
-        if windowID == Self.fullDesktopWindowID {
-            isSharingFullDesktop = false
-            if let engine = engines.removeValue(forKey: Self.fullDesktopWindowID) {
+        if Self.isDesktopWindowID(windowID) {
+            if let engine = engines.removeValue(forKey: windowID) {
                 await engine.stopCapture()
+            }
+            let closedDisplayID = desktopDisplayByWindowID[windowID]
+            desktopDisplayByWindowID.removeValue(forKey: windowID)
+            desktopFrameByWindowID.removeValue(forKey: windowID)
+            desktopNameByWindowID.removeValue(forKey: windowID)
+            HostDesktopDisplayMap.shared.remove(windowID: windowID)
+            if desktopDisplayByWindowID.isEmpty {
+                isSharingFullDesktop = false
+                isSharingAllDisplays = false
+                desktopDisplayID = 0
+            } else {
+                isSharingAllDisplays = desktopDisplayByWindowID.count > 1
+                if let closedDisplayID, desktopDisplayID == closedDisplayID,
+                   let next = desktopDisplayByWindowID.first {
+                    desktopDisplayID = next.value
+                    fullDesktopSize = desktopFrameByWindowID[next.key]?.size ?? fullDesktopSize
+                }
             }
             publishTopology(from: lastAppWindows, force: true)
             onStatus?(L10n.t("log.host_desktop_stopped"))
@@ -576,6 +787,13 @@ final class MultiWindowCaptureManager {
         knownStandardAXWindowIDs.removeAll()
         knownOffSpaceCGWindowIDs.removeAll()
         isSharingFullDesktop = false
+        isSharingAllDisplays = false
+        desktopDisplayID = 0
+        desktopDisplayByWindowID.removeAll()
+        desktopFrameByWindowID.removeAll()
+        desktopNameByWindowID.removeAll()
+        HostDesktopDisplayMap.shared.replace(with: [:])
+        privacyOverlayIDs = []
         windowIconStates.removeAll()
         lastTopology = []
     }
@@ -1520,19 +1738,32 @@ final class MultiWindowCaptureManager {
 
         if isSharingFullDesktop {
             let hostName = Host.current().localizedName ?? "Mac"
-            items.append(
-                WindowTopologyItem(
-                    window_id: Self.fullDesktopWindowID,
-                    parent_window_id: 0,
-                    kind: 0,
-                    rel_x: 0,
-                    rel_y: 0,
-                    width: Float(fullDesktopSize.width),
-                    height: Float(fullDesktopSize.height),
-                    title: L10n.f("device.remote_desktop_title", hostName),
-                    icon_png_b64: nil
+            let primaryFrame = desktopFrameByWindowID[Self.fullDesktopWindowID]
+                ?? CGRect(origin: .zero, size: fullDesktopSize)
+            let desktopWindowIDs = desktopFrameByWindowID.keys.sorted()
+            for windowID in desktopWindowIDs {
+                guard let frame = desktopFrameByWindowID[windowID] else { continue }
+                let title: String
+                if windowID == Self.fullDesktopWindowID {
+                    title = L10n.f("device.remote_desktop_title", hostName)
+                } else {
+                    let displayName = desktopNameByWindowID[windowID] ?? "Display"
+                    title = "\(L10n.f("device.remote_desktop_title", hostName)) · \(displayName)"
+                }
+                items.append(
+                    WindowTopologyItem(
+                        window_id: windowID,
+                        parent_window_id: 0,
+                        kind: 0,
+                        rel_x: Float(frame.origin.x - primaryFrame.origin.x),
+                        rel_y: Float(frame.origin.y - primaryFrame.origin.y),
+                        width: Float(frame.width),
+                        height: Float(frame.height),
+                        title: title,
+                        icon_png_b64: nil
+                    )
                 )
-            )
+            }
         }
 
         items.sort { $0.window_id < $1.window_id }

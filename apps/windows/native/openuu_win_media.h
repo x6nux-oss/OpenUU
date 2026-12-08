@@ -20,6 +20,7 @@ typedef struct OpenUUWinAacEncoder OpenUUWinAacEncoder;
 typedef struct OpenUUWinAacDecoder OpenUUWinAacDecoder;
 typedef struct OpenUUWasapiLoopback OpenUUWasapiLoopback;
 typedef struct OpenUUWaveOutPlayer OpenUUWaveOutPlayer;
+typedef struct OpenUURecorder OpenUURecorder;
 
 /// Initialize Media Foundation for the current process. Safe to call multiple times.
 OPENUU_MEDIA_API int32_t openuu_media_startup(void);
@@ -114,6 +115,10 @@ OPENUU_MEDIA_API int32_t openuu_dxgi_capturer_grab_bgra(
     uint8_t *out_bgra,
     int32_t out_stride,
     uint64_t *out_frame_hash
+);
+OPENUU_MEDIA_API int32_t openuu_dxgi_capturer_grab_bgra_with_options(
+    OpenUUDxgiCapturer *cap, int32_t dst_width, int32_t dst_height,
+    uint8_t *out_bgra, int32_t out_stride, uint64_t *out_frame_hash, int32_t allow_gdi_fallback
 );
 
 /// Attach the calling thread (which must own no windows or hooks) to the currently active input desktop
@@ -211,6 +216,46 @@ OPENUU_MEDIA_API int32_t openuu_waveout_submit_pcm16(
 OPENUU_MEDIA_API void openuu_waveout_reset(OpenUUWaveOutPlayer *player);
 
 OPENUU_MEDIA_API void openuu_waveout_destroy(OpenUUWaveOutPlayer *player);
+
+// ============================================================================
+// Session recording (MP4: H.264 video + AAC-LC audio)
+// ============================================================================
+
+OPENUU_MEDIA_API int32_t openuu_recorder_available(void);
+
+OPENUU_MEDIA_API OpenUURecorder *openuu_recorder_create(
+    const wchar_t *path,
+    int32_t width,
+    int32_t height,
+    int32_t fps,
+    int32_t video_bitrate_bps,
+    int32_t audio_sample_rate,
+    int32_t audio_channels
+);
+
+/// Write one top-down BGRA32 frame. Returns -2 when width/height differ from the recorder configuration.
+OPENUU_MEDIA_API int32_t openuu_recorder_write_video(
+    OpenUURecorder *recorder,
+    const uint8_t *bgra,
+    int32_t stride,
+    int32_t width,
+    int32_t height,
+    uint64_t timestamp_us
+);
+
+/// Write interleaved S16LE PCM. Returns -3 when the format differs from the recorder configuration.
+OPENUU_MEDIA_API int32_t openuu_recorder_write_audio(
+    OpenUURecorder *recorder,
+    const int16_t *pcm16,
+    int32_t sample_count,
+    int32_t sample_rate,
+    int32_t channels,
+    uint64_t timestamp_us
+);
+
+OPENUU_MEDIA_API int32_t openuu_recorder_finish(OpenUURecorder *recorder);
+
+OPENUU_MEDIA_API void openuu_recorder_destroy(OpenUURecorder *recorder);
 
 #ifdef __cplusplus
 }

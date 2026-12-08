@@ -70,15 +70,15 @@
                 VerticalAlignment="Top"
                 HorizontalAlignment="Center"
                 Margin="0,7,0,0"
-                Height="30"
+                Height="40"
                 MaxWidth="620"
-                CornerRadius="15"
+                CornerRadius="20"
                 Background="#D818181B"
                 BorderBrush="#38FFFFFF"
                 BorderThickness="1"
                 Visibility="Collapsed"
                 MouseLeftButtonDown="HoverTitlebarPill_MouseLeftButtonDown">
-            <Grid Margin="5,0">
+            <Grid x:Name="HoverToolbarLayout" Margin="2,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
@@ -89,27 +89,32 @@
 
                 <Button x:Name="CloseRemoteBtn"
                         Grid.Column="0"
-                        Content="⊠"
                         Click="CloseRemoteBtn_Click"
                         ToolTip="{DynamicResource L_proxy_close_remote_tip}"
                         AutomationProperties.Name="{Binding ToolTip, RelativeSource={RelativeSource Self}}"
-                        Width="24"
+                        Width="28"
                         Padding="0,3"
-                        FontSize="13"
-                        Style="{StaticResource DarkDangerCapsuleButtonStyle}" />
+                        Style="{StaticResource DarkDangerCapsuleButtonStyle}">
+                    <Path Width="22" Height="22" Stretch="Uniform" Data="M 2,3 H 14 V 13 H 2 Z M 6,6 L 10,10 M 10,6 L 6,10"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.6" />
+                </Button>
 
                 <Button x:Name="DisplayBtn"
                         Grid.Column="1"
-                        Content="&#xE7F4;"
                         Click="DisplayBtn_Click"
                         ToolTip="{DynamicResource L_proxy_toolbar_display}"
                         AutomationProperties.Name="{Binding ToolTip, RelativeSource={RelativeSource Self}}"
-                        FontFamily="Segoe MDL2 Assets"
-                        Width="24"
+                        Width="28"
                         Padding="0,3"
-                        Margin="3,0,0,0"
+                        Margin="1,0,0,0"
                         Foreground="#E4E4E7"
-                        Style="{StaticResource DarkCapsuleButtonStyle}" />
+                        Style="{StaticResource DarkCapsuleButtonStyle}">
+                    <Path Width="22" Height="22" Stretch="Uniform"
+                          Data="M 2,3 H 14 V 11 H 2 Z M 8,11 V 14 M 5,14 H 11"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.6" />
+                </Button>
 
                 <TextBlock x:Name="HoverTitleText"
                            Grid.Column="2"
@@ -125,28 +130,42 @@
 
                 <Button x:Name="MuteAudioBtn"
                         Grid.Column="3"
-                        Content="&#xE767;"
                         Click="MuteAudioBtn_Click"
                         ToolTip="{DynamicResource L_proxy_audio_on_tip}"
                         AutomationProperties.Name="{Binding ToolTip, RelativeSource={RelativeSource Self}}"
-                        FontFamily="Segoe MDL2 Assets"
-                        Width="24"
+                        Width="28"
                         Padding="0,3"
-                        Margin="0,0,3,0"
+                        Margin="0,0,1,0"
                         Foreground="#4ADE80"
-                        Style="{StaticResource DarkCapsuleButtonStyle}" />
+                        Style="{StaticResource DarkCapsuleButtonStyle}">
+                    <Viewbox Width="22" Height="22">
+                        <Grid Width="16" Height="16">
+                            <Grid.Resources>
+                                <Style TargetType="Path">
+                                    <Setter Property="Stroke" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                                    <Setter Property="StrokeThickness" Value="1.2" />
+                                </Style>
+                            </Grid.Resources>
+                            <Path Data="M 2,6 H 5 L 8,3 V 13 L 5,10 H 2 Z" />
+                            <Path x:Name="AudioWaves" Data="M 10,5 Q 13,8 10,11 M 12,3 Q 16,8 12,13" />
+                            <Path x:Name="AudioMuteMark" Data="M 10,6 L 14,10 M 14,6 L 10,10" Visibility="Collapsed" />
+                        </Grid>
+                    </Viewbox>
+                </Button>
 
                 <Button x:Name="CloseStreamBtn"
                         Grid.Column="4"
-                        Content="&#xE8BB;"
                         Click="CloseStreamBtn_Click"
                         ToolTip="{DynamicResource L_proxy_close_stream_tip}"
                         AutomationProperties.Name="{Binding ToolTip, RelativeSource={RelativeSource Self}}"
-                        FontFamily="Segoe MDL2 Assets"
-                        Width="24"
+                        Width="28"
                         Padding="0,3"
                         Foreground="#CBD5E1"
-                        Style="{StaticResource DarkCapsuleButtonStyle}" />
+                        Style="{StaticResource DarkCapsuleButtonStyle}">
+                    <Path Width="18" Height="18" Stretch="Uniform" Data="M 4,4 L 12,12 M 12,4 L 4,12"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.6" />
+                </Button>
             </Grid>
         </Border>
 
@@ -196,5 +215,12 @@
                            FontWeight="SemiBold" />
             </Border>
         </Border>
+
+        <!-- Local view-only indicator; never intercepts input -->
+        <Border x:Name="ViewOnlyBorder"
+                BorderBrush="#CCF59E0B"
+                BorderThickness="2"
+                Visibility="Collapsed"
+                IsHitTestVisible="False" />
     </Grid>
 </Window>

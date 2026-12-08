@@ -8,7 +8,7 @@
   <a href="./README.md">English</a> · <b>简体中文</b> · <a href="https://openuu.1kb.ren">官网</a>
 </p>
 
-> **第三方改版。** `x6nux-oss/OpenUU` 发布自己的桌面构建并提供更新渠道。本文链接的托管网站和网页客户端由[上游 OpenUU 项目](https://github.com/onekb/OpenUU)提供。
+> **第三方改版。** `x6nux-oss/OpenUU` 发布自己的桌面构建并提供更新渠道。本文链接的托管网站和网页客户端由上游 OpenUU 项目提供。
 
 <p align="center">
   <b>免费开源的远程控制工具：可以把另一台电脑上的单个软件，作为一个真正的窗口放到你的屏幕上。</b>
@@ -17,7 +17,7 @@
 <p align="center">
   <a href="https://github.com/x6nux-oss/OpenUU/releases/latest"><img src="https://img.shields.io/github/v/release/x6nux-oss/OpenUU?style=flat-square&color=18181b&label=Release" alt="Latest Release" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3f3f46?style=flat-square" alt="MIT License" /></a>
-  <a href="https://github.com/onekb/OpenUU/stargazers"><img src="https://img.shields.io/github/stars/onekb/OpenUU?style=flat-square&color=18181b" alt="GitHub Stars" /></a>
+  <a href="https://github.com/x6nux-oss/OpenUU/stargazers"><img src="https://img.shields.io/github/stars/x6nux-oss/OpenUU?style=flat-square&color=18181b" alt="GitHub Stars" /></a>
 </p>
 
 <p align="center">
@@ -175,7 +175,8 @@ APK 通过 GitHub Releases 分发而不是应用商店，系统询问时请允�
 - **macOS 自适应串流。** 根据每个窗口的发送积压与接收端反馈，在拥塞时调整码率、帧率和分辨率，并在恢复后逐步提高。静止画面通过有限次数补刷改善最终清晰度。连接支持 VP9 的 Mac 被控端时，macOS 和 Windows 控制端支持软件 VP9 回退，可在会话中开启 **真彩（4:4:4）** 来保留彩色文字细节。VP9 会增加 CPU 占用，实际帧率可能下降。
 - **macOS HiDPI 超采样推流。** 开启「HiDPI 超采样推流」后，单窗口按 Retina 原生 2× 像素采集，由被控端缩至 1× 逻辑尺寸后编码。普通 1× 显示器可配合 **4K HiDPI** 虚拟副屏使用。开启该设置时全桌面输出最高 1080p。画质档位和网络状况可进一步降低输出分辨率。
 - **画面监控。** macOS 和 Windows 控制端单行显示帧率、码率、编码、分辨率与解码耗时，可在「安全与画质」里选择上下边缘的六个位置。
-- **远程窗口工具栏。** 将鼠标移至窗口顶部，可使用全屏、适应窗口、会话画质、VP9 4:4:4、画面监控和音频控制。
+- **远程窗口工具栏。** 将鼠标移至窗口边缘可打开工具栏，使用仅查看、截图、录像、本地缩放和窗口尺寸、快捷键、鼠标设置与会话剪贴板开关。也可手动向远程窗口发送剪贴板文字或文件。
+- **桌面会话控制。** 在完整桌面中可选择远端显示器及其支持的显示模式，也可查看所有显示器。macOS 被控端按显示器分别打开窗口，Windows 被控端发送一张合并桌面。工具栏按被控端能力提供编码选择、聊天、语音通话、锁屏、重启、本地输入屏蔽和隐私模式。macOS 被控端可为会话创建虚拟显示器。交换控制方向要求原控制端开启被控模式，并单独认证反向连接。Windows 系统服务模式暂未开放交换控制方向。
 - **10 种语言和三个更新渠道。** 四个原生客户端和官网支持简体中文、繁体中文、英语、日语、韩语、德语、西班牙语、法语、葡萄牙语（巴西）和俄语，切换无需重启。网页版支持简体中文和英语。可在设置中选择 **稳定版**、**Beta** 或 **Dev** 更新渠道。
 - **端到端安全。** TLS 1.3 + Ed25519 信道绑定鉴权、零知识密码证明（浏览器里走 WebRTC DTLS）、连续输错密码自动封禁、信任设备白名单，以及可选的虚拟副屏隔离。
 
@@ -293,7 +294,7 @@ Windows 本地构建需要 VP9 支持时，用 vcpkg 安装 `libvpx:x64-windows-
 
 ## 反馈与开源协议
 
-如果 OpenUU 对你有用，欢迎在 GitHub 点个 Star。问题反馈、新平台需求（比如 Linux）和技术建议，请提交 [Issue](https://github.com/onekb/OpenUU/issues)。出于安全与供应链审计考虑，本仓库不接受外部 Pull Request（详见 [#5](https://github.com/onekb/OpenUU/issues/5)）。
+如果 OpenUU 对你有用，欢迎在 GitHub 点个 Star。问题反馈、新平台需求（比如 Linux）和技术建议，请提交 [Issue](https://github.com/x6nux-oss/OpenUU/issues)。
 
 本项目基于 [MIT License](./LICENSE) 发布。
 
@@ -301,10 +302,10 @@ Windows 本地构建需要 VP9 支持时，用 vcpkg 安装 `libvpx:x64-windows-
 
 ## Star 趋势
 
-<a href="https://www.star-history.com/#onekb/OpenUU&type=date">
+<a href="https://www.star-history.com/#x6nux-oss/OpenUU&type=date">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=onekb/OpenUU&type=date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=onekb/OpenUU&type=date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=onekb/OpenUU&type=date" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=x6nux-oss/OpenUU&type=date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=x6nux-oss/OpenUU&type=date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=x6nux-oss/OpenUU&type=date" />
  </picture>
 </a>

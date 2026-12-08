@@ -692,7 +692,7 @@
   }
 
   async function syncStars() {
-    const repo = await fetchJson("https://api.github.com/repos/onekb/OpenUU", {
+    const repo = await fetchJson("https://api.github.com/repos/x6nux-oss/OpenUU", {
       headers: { Accept: "application/vnd.github+json" },
     });
     const stars = Number(repo && repo.stargazers_count);

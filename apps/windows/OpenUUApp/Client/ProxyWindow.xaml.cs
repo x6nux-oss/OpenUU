@@ -6,8 +6,15 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Shell;
 using System.Windows.Threading;
+using Button = System.Windows.Controls.Button;
+using MessageBox = System.Windows.MessageBox;
+using OpenFileDialog = Microsoft.Win32.OpenFileDialog;
+using Orientation = System.Windows.Controls.Orientation;
+using SaveFileDialog = Microsoft.Win32.SaveFileDialog;
+using TextBox = System.Windows.Controls.TextBox;
 
 namespace OpenUU.Client;
 
@@ -23,6 +30,17 @@ public partial class ProxyWindow : Window
 {
     private const int WmSizing = 0x0214;
     private const int WmExitSizeMove = 0x0232;
+    private static readonly System.Windows.Media.FontFamily DisplayMenuFont = new("Global User Interface");
+
+    private enum LocalScaleMode
+    {
+        Original,
+        Fit,
+        Custom,
+    }
+
+    private double ToolbarHoverHeight =>
+        HoverTitlebarPill.Height + Math.Max(HoverTitlebarPill.Margin.Top, HoverTitlebarPill.Margin.Bottom) + 5;
 
     public VideoDisplayRenderer Renderer { get; }
     private readonly OpenUUBridge _bridge;
@@ -38,6 +56,7 @@ public partial class ProxyWindow : Window
     private bool _isDebugHudEnabled;
     private DebugHudPosition _debugHudPlacement = DebugHudPosition.BottomLeft;
     private bool _isAudioMuted;
+    private SessionRecorder? _recorder;
     private string? _lastBadgeText;
     private long _lastResizeSentMs;
     private (float Width, float Height) _lastResizeSent;
@@ -48,8 +67,17 @@ public partial class ProxyWindow : Window
     private VideoStreamTelemetry? _lastTelemetry;
     private bool _isFullscreen;
     private bool _fitToWindow;
+    private LocalScaleMode _scaleMode = LocalScaleMode.Original;
+    private bool _scaleModeExplicit;
+    private double _customScale = 1.0;
     private bool _isToolbarPinned;
+    private enum ToolbarEdge { Top, Bottom, Left, Right }
+    private ToolbarEdge _toolbarEdge;
     private bool _isDisplayMenuOpen;
+    private bool _isViewOnly;
+    private bool _reverseMouseWheel;
+    private bool _swapMouseButtons;
+    private readonly HashSet<Key> _activeLocalShortcutKeys = new();
     private bool _suppressResizeSync;
     private WindowState _preFullscreenState;
     private bool _preFullscreenTopmost;
@@ -58,6 +86,7 @@ public partial class ProxyWindow : Window
     private bool _isLeftMouseDown;
     private bool _didStartLocalDragOut;
     private readonly HashSet<MouseButton> _forwardedMouseButtons = new();
+    private readonly HashSet<uint> _pressedRemoteKeys = new();
     private System.Windows.Point _lastMouseLocalPt;
     private readonly List<DragOutItemDescriptor> _pendingDragOutItems = new();
     private System.Windows.Input.Cursor _remoteCursor = System.Windows.Input.Cursors.Arrow;
@@ -79,7 +108,7 @@ public partial class ProxyWindow : Window
     }
     public System.Windows.Size RemoteLogicalSize { get; private set; } = new(960, 640);
     internal bool UsesRemoteWindowSize => !IsFloatingPopover && _currentWindowId != 0 &&
-                                          _currentWindowId != MultiWindowCaptureManager.FullDesktopWindowId;
+                                          !RemotePeerSession.IsDesktopWindowId(_currentWindowId);
 
     public Action<uint>? OnWindowClosedByUser { get; set; }
     public Action? OnWindowMovedByUser { get; set; }
@@ -102,6 +131,7 @@ public partial class ProxyWindow : Window
         _onDebugLog = onDebugLog;
 
         InitializeComponent();
+        ApplyToolbarPlacement();
         ApplyDebugHudPlacement();
         HoverTitlebarPill.IsVisibleChanged += (_, _) => ApplyDebugHudPlacement();
 
@@ -123,6 +153,7 @@ public partial class ProxyWindow : Window
             VideoImage.Source = bmp;
             HevcNoticePanel.Visibility = Visibility.Collapsed;
             ConnectingPlaceholder.Visibility = Visibility.Collapsed;
+            _recorder?.WriteVideo(bmp);
         };
         Renderer.OnFrameSizePresented = UpdateVideoImageSize;
         Renderer.OnRequestKeyframe = wid => _bridge.RequestKeyframe(wid);
@@ -151,6 +182,7 @@ public partial class ProxyWindow : Window
         SizeChanged += OnWindowSizeChanged;
         Closing += (_, _) =>
         {
+            StopRecordingBlocking();
             _hudIdleTimer?.Stop();
             _settleAspectCts?.Cancel();
             if (!_isClosingProgrammatically && _currentWindowId != 0)
@@ -205,7 +237,7 @@ public partial class ProxyWindow : Window
     private IntPtr OnWindowMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (message == WmSizing && UsesRemoteWindowSize && _hasAutoSized && !_isApplyingProgrammaticSize &&
-            !_suppressResizeSync && !_isFullscreen && !_fitToWindow)
+            !_suppressResizeSync && !_isFullscreen && !_fitToWindow && !_isViewOnly)
         {
             _interactiveResizeStart ??= new System.Windows.Size(ActualWidth, ActualHeight);
         }
@@ -213,7 +245,7 @@ public partial class ProxyWindow : Window
         {
             _interactiveResizeStart = null;
             UpdateLayout();
-            if (UsesRemoteWindowSize && !_suppressResizeSync && !_isFullscreen && !_fitToWindow &&
+            if (UsesRemoteWindowSize && !_suppressResizeSync && !_isFullscreen && !_fitToWindow && !_isViewOnly &&
                 (ActualWidth != start.Width || ActualHeight != start.Height || _lastResizeSent != default))
                 SendRemoteWindowSize(((float)ActualWidth, (float)ActualHeight));
             _lastResizeSent = default;
@@ -223,7 +255,7 @@ public partial class ProxyWindow : Window
 
     public void RefreshLocalizedUi()
     {
-        bool isDesktop = _currentWindowId == MultiWindowCaptureManager.FullDesktopWindowId;
+        bool isDesktop = RemotePeerSession.IsDesktopWindowId(_currentWindowId);
         CloseStreamBtn.ToolTip = L10n.T(isDesktop ? "proxy.exit_desktop" : "proxy.close_stream_tip");
         MuteAudioBtn.ToolTip = _isAudioMuted ? L10n.T("proxy.audio_muted_tip") : L10n.T("proxy.audio_on_tip");
         RefreshSessionToolbar();
@@ -241,16 +273,19 @@ public partial class ProxyWindow : Window
     }
 
     private static MenuItem DisplayMenuItem(
-        string header, Action action, bool checkable = false, bool isChecked = false, bool enabled = true)
+        string header, Action? action = null, bool checkable = false, bool isChecked = false, bool enabled = true)
     {
         var item = new MenuItem
         {
+            Style = null,
+            FontFamily = DisplayMenuFont,
             Header = header,
             IsCheckable = checkable,
             IsChecked = isChecked,
             IsEnabled = enabled,
         };
-        item.Click += (_, _) => action();
+        if (action != null)
+            item.Click += (_, _) => action();
         return item;
     }
 
@@ -354,7 +389,7 @@ public partial class ProxyWindow : Window
     public void SyncRemoteFrameSize(uint windowId, ushort reportedWidth, ushort reportedHeight)
     {
         _currentWindowId = windowId;
-        bool isDesktop = windowId == MultiWindowCaptureManager.FullDesktopWindowId;
+        bool isDesktop = RemotePeerSession.IsDesktopWindowId(windowId);
         CloseRemoteBtn.Visibility = isDesktop ? Visibility.Collapsed : Visibility.Visible;
         CloseStreamBtn.ToolTip = L10n.T(isDesktop ? "proxy.exit_desktop" : "proxy.close_stream_tip");
 
@@ -363,6 +398,11 @@ public partial class ProxyWindow : Window
         bool sizeChanged = Math.Abs(RemoteLogicalSize.Width - logW) > 2.0 ||
                            Math.Abs(RemoteLogicalSize.Height - logH) > 2.0;
         RemoteLogicalSize = new System.Windows.Size(logW, logH);
+        if (isDesktop && !_scaleModeExplicit)
+        {
+            _scaleMode = LocalScaleMode.Fit;
+            _fitToWindow = true;
+        }
         UpdateVideoImageSize();
 
         bool recentlyResizedByUser = (Environment.TickCount64 - _lastUserResizeMs) < 750;
@@ -423,7 +463,7 @@ public partial class ProxyWindow : Window
     private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e)
     {
         UpdateDebugHudBounds();
-        if (IsFloatingPopover || _isApplyingProgrammaticSize || _suppressResizeSync ||
+        if (IsFloatingPopover || _isApplyingProgrammaticSize || _suppressResizeSync || _isViewOnly ||
             _isFullscreen || _fitToWindow || !_hasAutoSized || _currentWindowId == 0)
             return;
 
@@ -493,7 +533,7 @@ public partial class ProxyWindow : Window
 
     private void UpdateVideoImageSize()
     {
-        if (_isFullscreen || _fitToWindow)
+        if (_isFullscreen || _scaleMode == LocalScaleMode.Fit)
         {
             VideoImage.Stretch = Stretch.Uniform;
             VideoImage.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
@@ -502,13 +542,24 @@ public partial class ProxyWindow : Window
             VideoImage.Height = double.NaN;
             return;
         }
+        if (_scaleMode == LocalScaleMode.Custom)
+        {
+            VideoImage.Stretch = Stretch.Fill;
+            VideoImage.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
+            VideoImage.VerticalAlignment = VerticalAlignment.Center;
+            VideoImage.Width = Math.Max(1.0, RemoteLogicalSize.Width * _customScale);
+            VideoImage.Height = Math.Max(1.0, RemoteLogicalSize.Height * _customScale);
+            return;
+        }
         VideoImage.Stretch = Stretch.Fill;
         var frame = Renderer.PresentedFrameSize;
-        bool showAtRemoteSize = UsesRemoteWindowSize && frame.Width > 0 && frame.Height > 0;
-        VideoImage.HorizontalAlignment = showAtRemoteSize ? System.Windows.HorizontalAlignment.Left : System.Windows.HorizontalAlignment.Stretch;
-        VideoImage.VerticalAlignment = showAtRemoteSize ? VerticalAlignment.Top : VerticalAlignment.Stretch;
-        VideoImage.Width = showAtRemoteSize ? Math.Max(50, frame.Width / 2.0) : double.NaN;
-        VideoImage.Height = showAtRemoteSize ? Math.Max(36, frame.Height / 2.0) : double.NaN;
+        bool showAtOriginalSize = !IsFloatingPopover && frame.Width > 0 && frame.Height > 0;
+        VideoImage.HorizontalAlignment = showAtOriginalSize
+            ? System.Windows.HorizontalAlignment.Center
+            : System.Windows.HorizontalAlignment.Stretch;
+        VideoImage.VerticalAlignment = showAtOriginalSize ? VerticalAlignment.Center : VerticalAlignment.Stretch;
+        VideoImage.Width = showAtOriginalSize ? Math.Max(50, frame.Width / 2.0) : double.NaN;
+        VideoImage.Height = showAtOriginalSize ? Math.Max(36, frame.Height / 2.0) : double.NaN;
     }
 
     public void ApplyRemoteCursor(string kind)
@@ -523,7 +574,8 @@ public partial class ProxyWindow : Window
             "crosshair" => System.Windows.Input.Cursors.Cross,
             _ => System.Windows.Input.Cursors.Arrow
         };
-        InteractiveSurface.Cursor = _remoteCursor;
+        if (!_isViewOnly)
+            InteractiveSurface.Cursor = _remoteCursor;
     }
 
     public void SetDebugHudVisible(bool visible)
@@ -557,19 +609,66 @@ public partial class ProxyWindow : Window
 
     private void ApplyDebugHudPlacement()
     {
-        double topInset = HoverTitlebarPill.IsVisible ? HoverTitlebarPill.Height + 10 : 10;
+        bool toolbarVisible = HoverTitlebarPill.IsVisible;
+        double topInset = toolbarVisible && _toolbarEdge == ToolbarEdge.Top ? ToolbarHoverHeight : 10;
+        double bottomInset = toolbarVisible && _toolbarEdge == ToolbarEdge.Bottom ? ToolbarHoverHeight : 10;
         var (horizontal, vertical, margin) = _debugHudPlacement switch
         {
             DebugHudPosition.TopLeft => (System.Windows.HorizontalAlignment.Left, VerticalAlignment.Top, new Thickness(10, topInset, 0, 0)),
             DebugHudPosition.TopCenter => (System.Windows.HorizontalAlignment.Center, VerticalAlignment.Top, new Thickness(0, topInset, 0, 0)),
             DebugHudPosition.TopRight => (System.Windows.HorizontalAlignment.Right, VerticalAlignment.Top, new Thickness(0, topInset, 10, 0)),
-            DebugHudPosition.BottomCenter => (System.Windows.HorizontalAlignment.Center, VerticalAlignment.Bottom, new Thickness(0, 0, 0, 10)),
-            DebugHudPosition.BottomRight => (System.Windows.HorizontalAlignment.Right, VerticalAlignment.Bottom, new Thickness(0, 0, 10, 10)),
-            _ => (System.Windows.HorizontalAlignment.Left, VerticalAlignment.Bottom, new Thickness(10, 0, 0, 10)),
+            DebugHudPosition.BottomCenter => (System.Windows.HorizontalAlignment.Center, VerticalAlignment.Bottom, new Thickness(0, 0, 0, bottomInset)),
+            DebugHudPosition.BottomRight => (System.Windows.HorizontalAlignment.Right, VerticalAlignment.Bottom, new Thickness(0, 0, 10, bottomInset)),
+            _ => (System.Windows.HorizontalAlignment.Left, VerticalAlignment.Bottom, new Thickness(10, 0, 0, bottomInset)),
         };
         DebugHudBox.HorizontalAlignment = horizontal;
         DebugHudBox.VerticalAlignment = vertical;
         DebugHudBox.Margin = margin;
+    }
+
+    private void ApplyToolbarPlacement()
+    {
+        bool vertical = _toolbarEdge is ToolbarEdge.Left or ToolbarEdge.Right;
+        HoverTitlebarPill.VerticalAlignment = vertical ? VerticalAlignment.Center :
+            _toolbarEdge == ToolbarEdge.Bottom ? VerticalAlignment.Bottom : VerticalAlignment.Top;
+        HoverTitlebarPill.HorizontalAlignment = _toolbarEdge switch
+        {
+            ToolbarEdge.Left => System.Windows.HorizontalAlignment.Left,
+            ToolbarEdge.Right => System.Windows.HorizontalAlignment.Right,
+            _ => System.Windows.HorizontalAlignment.Center,
+        };
+        HoverTitlebarPill.Margin = _toolbarEdge switch
+        {
+            ToolbarEdge.Left => new Thickness(7, 0, 0, 0),
+            ToolbarEdge.Right => new Thickness(0, 0, 7, 0),
+            ToolbarEdge.Bottom => new Thickness(0, 0, 0, 7),
+            _ => new Thickness(0, 7, 0, 0),
+        };
+        HoverTitlebarPill.Height = vertical ? double.NaN : 40;
+        HoverTitlebarPill.Width = vertical ? 40 : double.NaN;
+        HoverTitleText.Visibility = vertical ? Visibility.Collapsed : Visibility.Visible;
+        HoverToolbarLayout.ColumnDefinitions.Clear();
+        HoverToolbarLayout.RowDefinitions.Clear();
+        for (int index = 0; index < HoverToolbarLayout.Children.Count; index++)
+        {
+            var child = HoverToolbarLayout.Children[index];
+            if (vertical) HoverToolbarLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            else HoverToolbarLayout.ColumnDefinitions.Add(new ColumnDefinition { Width = index == 2 ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
+            Grid.SetRow(child, vertical ? index : 0);
+            Grid.SetColumn(child, vertical ? 0 : index);
+        }
+        ApplyDebugHudPlacement();
+    }
+
+    private bool IsPointerNearToolbar(System.Windows.Point local)
+    {
+        return _toolbarEdge switch
+        {
+            ToolbarEdge.Left => local.X <= ToolbarHoverHeight,
+            ToolbarEdge.Right => local.X >= Math.Max(0, InteractiveSurface.ActualWidth - ToolbarHoverHeight),
+            ToolbarEdge.Bottom => local.Y >= Math.Max(0, InteractiveSurface.ActualHeight - ToolbarHoverHeight),
+            _ => local.Y <= ToolbarHoverHeight,
+        };
     }
 
     private void UpdateDebugHudBounds()
@@ -600,26 +699,19 @@ public partial class ProxyWindow : Window
 
     private (float X, float Y) MapRemotePoint(System.Windows.Point localPt)
     {
-        if (UsesRemoteWindowSize && !double.IsNaN(VideoImage.Width))
-            return ((float)Math.Clamp(localPt.X, 0, VideoImage.Width), (float)Math.Clamp(localPt.Y, 0, VideoImage.Height));
-
         Rect content = RemoteVideoRect();
         double normX = Math.Clamp((localPt.X - content.Left) / Math.Max(1.0, content.Width), 0.0, 1.0);
         double normY = Math.Clamp((localPt.Y - content.Top) / Math.Max(1.0, content.Height), 0.0, 1.0);
         return ((float)(normX * RemoteLogicalSize.Width), (float)(normY * RemoteLogicalSize.Height));
     }
 
-    private bool IsOverRemoteContent(System.Windows.Point point) =>
-        _isFullscreen || _fitToWindow
-            ? RemoteVideoRect().Contains(point)
-            : !UsesRemoteWindowSize || (!double.IsNaN(VideoImage.Width) &&
-                point.X >= 0 && point.X < VideoImage.Width && point.Y >= 0 && point.Y < VideoImage.Height);
+    private bool IsOverRemoteContent(System.Windows.Point point) => RemoteVideoRect().Contains(point);
 
     private Rect RemoteVideoRect()
     {
         double w = Math.Max(1.0, InteractiveSurface.ActualWidth);
         double h = Math.Max(1.0, InteractiveSurface.ActualHeight);
-        if ((!_isFullscreen && !_fitToWindow) || VideoImage.ActualWidth <= 0 || VideoImage.ActualHeight <= 0)
+        if (VideoImage.ActualWidth <= 0 || VideoImage.ActualHeight <= 0)
             return new Rect(0, 0, w, h);
         var origin = VideoImage.TranslatePoint(new System.Windows.Point(0, 0), InteractiveSurface);
         return new Rect(origin.X, origin.Y, VideoImage.ActualWidth, VideoImage.ActualHeight);
@@ -657,11 +749,13 @@ public partial class ProxyWindow : Window
 
         if (!IsFloatingPopover)
         {
-            bool nearTop = local.Y <= 44.0 && !_isLeftMouseDown;
-            HoverTitlebarPill.Visibility = (_isToolbarPinned || _isDisplayMenuOpen || nearTop) ? Visibility.Visible : Visibility.Collapsed;
+            bool nearToolbar = IsPointerNearToolbar(local) && !_isLeftMouseDown;
+            HoverTitlebarPill.Visibility = (_isToolbarPinned || _isDisplayMenuOpen || nearToolbar) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         if (_currentWindowId == 0) return;
+
+        if (_isViewOnly) return;
 
         if (e.LeftButton == MouseButtonState.Released)
             ReleaseForwardedMouseButton(MouseButton.Left, local, 1);
@@ -670,9 +764,15 @@ public partial class ProxyWindow : Window
         if (e.MiddleButton == MouseButtonState.Released)
             ReleaseForwardedMouseButton(MouseButton.Middle, local, 1);
 
-        bool rightDrag = _forwardedMouseButtons.Contains(MouseButton.Right) && e.RightButton == MouseButtonState.Pressed;
-        bool middleDrag = _forwardedMouseButtons.Contains(MouseButton.Middle) && e.MiddleButton == MouseButtonState.Pressed;
-        if ((_isLeftMouseDown && e.LeftButton == MouseButtonState.Pressed) || rightDrag || middleDrag)
+        MouseButton? pressedButton = null;
+        if (_forwardedMouseButtons.Contains(MouseButton.Left) && e.LeftButton == MouseButtonState.Pressed)
+            pressedButton = MouseButton.Left;
+        else if (_forwardedMouseButtons.Contains(MouseButton.Right) && e.RightButton == MouseButtonState.Pressed)
+            pressedButton = MouseButton.Right;
+        else if (_forwardedMouseButtons.Contains(MouseButton.Middle) && e.MiddleButton == MouseButtonState.Pressed)
+            pressedButton = MouseButton.Middle;
+
+        if (pressedButton is { } physicalButton)
         {
             if (_didStartLocalDragOut) return;
 
@@ -683,7 +783,7 @@ public partial class ProxyWindow : Window
                 return;
             }
 
-            uint btn = rightDrag ? 1u : (middleDrag ? 2u : 0u);
+            uint btn = RemoteButtonCode(RemoteButtonFor(physicalButton));
             var (rx, ry) = MapRemotePoint(local);
             uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
             _bridge.SendMouse(_currentWindowId, rx, ry, type: 3, button: btn, clickCount: 1, modifiers: mods);
@@ -704,7 +804,7 @@ public partial class ProxyWindow : Window
     {
         if (!_isToolbarPinned && !_isDisplayMenuOpen)
             HoverTitlebarPill.Visibility = Visibility.Collapsed;
-        if (_currentWindowId != 0 && !_isLeftMouseDown)
+        if (!_isViewOnly && _currentWindowId != 0 && !_isLeftMouseDown)
         {
             _bridge.SendMouse(_currentWindowId, 0, 0, type: 4, modifiers: 0);
         }
@@ -719,15 +819,15 @@ public partial class ProxyWindow : Window
         _lastMouseLocalPt = local;
         UpdateImeCandidatePosition(local);
 
+        if (_isViewOnly)
+        {
+            e.Handled = true;
+            return;
+        }
         if (_currentWindowId == 0 || !IsOverRemoteContent(local)) return;
         _forwardedMouseButtons.Add(e.ChangedButton);
 
-        uint btn = e.ChangedButton switch
-        {
-            MouseButton.Right => 1u,
-            MouseButton.Middle => 2u,
-            _ => 0u
-        };
+        uint btn = RemoteButtonCode(RemoteButtonFor(e.ChangedButton));
 
         if (btn == 0)
         {
@@ -746,6 +846,11 @@ public partial class ProxyWindow : Window
 
     private void OnSurfaceMouseUp(object sender, MouseButtonEventArgs e)
     {
+        if (_isViewOnly)
+        {
+            e.Handled = true;
+            return;
+        }
         if (ReleaseForwardedMouseButton(e.ChangedButton, e.GetPosition(InteractiveSurface), e.ClickCount))
             e.Handled = true;
     }
@@ -753,12 +858,7 @@ public partial class ProxyWindow : Window
     private bool ReleaseForwardedMouseButton(MouseButton button, System.Windows.Point local, int clickCount)
     {
         if (!_forwardedMouseButtons.Remove(button)) return false;
-        uint btn = button switch
-        {
-            MouseButton.Right => 1u,
-            MouseButton.Middle => 2u,
-            _ => 0u
-        };
+        uint btn = RemoteButtonCode(RemoteButtonFor(button));
 
         if (btn == 0)
         {
@@ -791,14 +891,38 @@ public partial class ProxyWindow : Window
         return true;
     }
 
+    private MouseButton RemoteButtonFor(MouseButton physicalButton)
+    {
+        if (!_swapMouseButtons) return physicalButton;
+        return physicalButton switch
+        {
+            MouseButton.Left => MouseButton.Right,
+            MouseButton.Right => MouseButton.Left,
+            _ => physicalButton,
+        };
+    }
+
+    private static uint RemoteButtonCode(MouseButton button) => button switch
+    {
+        MouseButton.Right => 1u,
+        MouseButton.Middle => 2u,
+        _ => 0u,
+    };
+
     private void OnSurfaceMouseWheel(object sender, MouseWheelEventArgs e)
     {
-        if (_currentWindowId == 0) return;
+        if (_isViewOnly || _currentWindowId == 0)
+        {
+            if (_isViewOnly)
+                e.Handled = true;
+            return;
+        }
         var local = e.GetPosition(InteractiveSurface);
         if (!IsOverRemoteContent(local)) return;
         var (rx, ry) = MapRemotePoint(local);
         uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
         float dy = e.Delta / 120.0f * 3.0f;
+        if (_reverseMouseWheel) dy = -dy;
         _bridge.SendScroll(_currentWindowId, rx, ry, deltaX: 0f, deltaY: dy, isContinuous: false, modifiers: mods);
         e.Handled = true;
     }
@@ -809,6 +933,13 @@ public partial class ProxyWindow : Window
         if (actualKey == Key.F11)
         {
             ToggleFullscreen();
+            e.Handled = true;
+            return;
+        }
+        if (TryHandleLocalShortcut(actualKey, e))
+            return;
+        if (_isViewOnly)
+        {
             e.Handled = true;
             return;
         }
@@ -831,14 +962,25 @@ public partial class ProxyWindow : Window
                 OnBeforePasteShortcut?.Invoke();
 
             _bridge.SendKey(_currentWindowId, cgKey, isDown: true, isRepeat: e.IsRepeat, modifiers: mods);
+            _pressedRemoteKeys.Add(cgKey);
             e.Handled = true;
         }
     }
 
     private void OnSurfacePreviewKeyUp(object sender, System.Windows.Input.KeyEventArgs e)
     {
-        if (_currentWindowId == 0) return;
         Key actualKey = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (_activeLocalShortcutKeys.Remove(actualKey))
+        {
+            e.Handled = true;
+            return;
+        }
+        if (_isViewOnly)
+        {
+            e.Handled = true;
+            return;
+        }
+        if (_currentWindowId == 0) return;
         if (actualKey == Key.ImeProcessed) return;
 
         if (!KeyCodeMapper.TryMapWpfKeyToCgKeyCode(actualKey, out uint cgKey, out int vk))
@@ -846,7 +988,8 @@ public partial class ProxyWindow : Window
 
         uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
         bool hasShortcutMod = (mods & (KeyCodeMapper.ModCmd | KeyCodeMapper.ModCtrl | KeyCodeMapper.ModAlt)) != 0;
-        if (hasShortcutMod || KeyCodeMapper.IsNonTextControlVk(vk))
+        bool wasPressed = _pressedRemoteKeys.Remove(cgKey);
+        if (wasPressed || hasShortcutMod || KeyCodeMapper.IsNonTextControlVk(vk))
         {
             _bridge.SendKey(_currentWindowId, cgKey, isDown: false, isRepeat: false, modifiers: mods);
             e.Handled = true;
@@ -855,8 +998,12 @@ public partial class ProxyWindow : Window
 
     private void OnSurfaceTextInput(object sender, TextCompositionEventArgs e)
     {
-        if (_currentWindowId == 0 || string.IsNullOrEmpty(e.Text))
+        if (_isViewOnly || _currentWindowId == 0 || string.IsNullOrEmpty(e.Text))
+        {
+            if (_isViewOnly)
+                e.Handled = true;
             return;
+        }
 
         // Filter raw control characters (< 0x20) already sent via PreviewKeyDown (Enter, Backspace, Tab, Esc)
         string printable = new string(e.Text.Where(ch => ch >= ' ').ToArray());
@@ -874,9 +1021,12 @@ public partial class ProxyWindow : Window
     private void OnWindowDragEnter(object sender, System.Windows.DragEventArgs e)
     {
         // Never allow a drag-out initiated from this same proxy window to loop back into itself!
-        if (_didStartLocalDragOut || IsFloatingPopover || _currentWindowId == 0 || !e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop))
+        if (_isViewOnly || _didStartLocalDragOut || IsFloatingPopover || _currentWindowId == 0 ||
+            !e.Data.GetDataPresent(System.Windows.DataFormats.FileDrop))
         {
+            FileDropOverlay.Visibility = Visibility.Collapsed;
             e.Effects = System.Windows.DragDropEffects.None;
+            e.Handled = true;
             return;
         }
         var files = ExtractDroppedRegularFiles(e.Data);
@@ -895,7 +1045,7 @@ public partial class ProxyWindow : Window
 
     private void OnWindowDragOver(object sender, System.Windows.DragEventArgs e)
     {
-        if (_didStartLocalDragOut)
+        if (_isViewOnly || _didStartLocalDragOut)
         {
             e.Effects = System.Windows.DragDropEffects.None;
             e.Handled = true;
@@ -916,7 +1066,12 @@ public partial class ProxyWindow : Window
     private void OnWindowDrop(object sender, System.Windows.DragEventArgs e)
     {
         FileDropOverlay.Visibility = Visibility.Collapsed;
-        if (_didStartLocalDragOut || IsFloatingPopover || _currentWindowId == 0) return;
+        if (_isViewOnly || _didStartLocalDragOut || IsFloatingPopover || _currentWindowId == 0)
+        {
+            if (_isViewOnly)
+                e.Handled = true;
+            return;
+        }
 
         var files = ExtractDroppedRegularFiles(e.Data);
         if (files.Count == 0) return;
@@ -958,7 +1113,7 @@ public partial class ProxyWindow : Window
 
     public bool DeliverDragOutItems(IReadOnlyList<DragOutItemDescriptor> items)
     {
-        if (items.Count == 0 || !_isLeftMouseDown || _didStartLocalDragOut)
+        if (_isViewOnly || items.Count == 0 || !_isLeftMouseDown || _didStartLocalDragOut)
             return false;
 
         foreach (var item in items)
@@ -975,14 +1130,14 @@ public partial class ProxyWindow : Window
 
     private void BeginNativeWindowsDragOut()
     {
-        if (_didStartLocalDragOut || _pendingDragOutItems.Count == 0) return;
+        if (_isViewOnly || _didStartLocalDragOut || _pendingDragOutItems.Count == 0) return;
 
         var descriptors = _pendingDragOutItems.ToArray();
         var (dropPaths, allowedEffects, preparedItems) = DragOutTransferCoordinator.Shared.PrepareDragSession(descriptors);
         if (dropPaths.Length == 0) return;
 
         _didStartLocalDragOut = true;
-        _forwardedMouseButtons.Remove(MouseButton.Left);
+        _forwardedMouseButtons.Remove(_swapMouseButtons ? MouseButton.Right : MouseButton.Left);
         _pendingDragOutItems.Clear();
 
         if (InteractiveSurface.IsMouseCaptured)
@@ -1028,25 +1183,75 @@ public partial class ProxyWindow : Window
     private void DisplayBtn_Click(object sender, RoutedEventArgs e)
     {
         if (Session is not { } session) return;
-        var menu = new ContextMenu { PlacementTarget = DisplayBtn, Placement = PlacementMode.Bottom };
+        var menu = new ContextMenu
+        {
+            Style = null,
+            FontFamily = DisplayMenuFont,
+            PlacementTarget = DisplayBtn,
+            Placement = _toolbarEdge switch
+            {
+                ToolbarEdge.Bottom => PlacementMode.Top,
+                ToolbarEdge.Left => PlacementMode.Right,
+                ToolbarEdge.Right => PlacementMode.Left,
+                _ => PlacementMode.Bottom,
+            },
+        };
 
         menu.Items.Add(DisplayMenuItem(
             L10n.T(_isFullscreen ? "proxy.restore" : "proxy.fullscreen"),
             ToggleFullscreen));
+        menu.Items.Add(BuildScaleMenu());
+        menu.Items.Add(BuildLocalWindowMenu());
         menu.Items.Add(DisplayMenuItem(
-            L10n.T("proxy.fit"),
-            ToggleFitToWindow,
+            LocalText("仅查看", "僅檢視", "View only"),
+            () => SetViewOnly(!_isViewOnly),
             checkable: true,
-            isChecked: _fitToWindow || _isFullscreen,
-            enabled: !IsFloatingPopover && !_isFullscreen));
+            isChecked: _isViewOnly));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("保存截图...", "儲存截圖...", "Save screenshot..."),
+            SaveScreenshot,
+            enabled: Renderer.CurrentBitmap != null));
+        bool isRecording = _recorder?.IsRecording == true;
+        menu.Items.Add(DisplayMenuItem(
+            LocalText(isRecording ? "停止录像" : "开始录像",
+                      isRecording ? "停止錄影" : "開始錄影",
+                      isRecording ? "Stop recording" : "Start recording"),
+            ToggleRecording,
+            checkable: true,
+            isChecked: isRecording,
+            enabled: session.IsConnected || isRecording));
+        menu.Items.Add(BuildShortcutsMenu());
+        menu.Items.Add(BuildToolbarPositionMenu());
         menu.Items.Add(DisplayMenuItem(
             L10n.T("proxy.toolbar_pin"),
             () => SetToolbarPinned(!_isToolbarPinned),
             checkable: true,
             isChecked: _isToolbarPinned));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("反向滚轮", "反向滾輪", "Reverse mouse wheel"),
+            () => _reverseMouseWheel = !_reverseMouseWheel,
+            checkable: true,
+            isChecked: _reverseMouseWheel));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("交换左右键", "交換左右鍵", "Swap mouse buttons"),
+            () => _swapMouseButtons = !_swapMouseButtons,
+            checkable: true,
+            isChecked: _swapMouseButtons));
         menu.Items.Add(new Separator());
 
-        var qualityMenu = new MenuItem { Header = L10n.T("session.video_quality") };
+        bool isDesktop = RemotePeerSession.IsDesktopWindowId(_currentWindowId);
+        var displayMenu = isDesktop ? BuildDisplayMenu(session) : null;
+        if (displayMenu != null)
+            menu.Items.Add(displayMenu);
+        else if (!isDesktop && _currentWindowId != 0)
+        {
+            menu.Items.Add(DisplayMenuItem(
+                LocalText("打开完整桌面", "開啟完整桌面", "Open full desktop"),
+                session.OpenFullDesktop,
+                enabled: session.IsConnected));
+        }
+
+        var qualityMenu = DisplayMenuItem(L10n.T("session.video_quality"));
         foreach (var quality in (ClientStreamQualityMode[])
                  [
                      ClientStreamQualityMode.Auto,
@@ -1066,6 +1271,15 @@ public partial class ProxyWindow : Window
         }
         menu.Items.Add(qualityMenu);
 
+        var codecMenu = DisplayMenuItem(LocalText("编码器", "編碼器", "Codec"));
+        foreach (var (codec, label) in new (uint, string)[] { (0, L10n.T("quality.auto")), (1, "H.264"), (2, "HEVC"), (4, "VP9") })
+        {
+            if (codec == 2 && !session.SupportsHevc || codec == 4 && (!session.SupportsVp9 || !session.RemoteSupportsVp9)) continue;
+            codecMenu.Items.Add(DisplayMenuItem(label, () => session.SetPreferredCodec(codec),
+                enabled: session.IsConnected, checkable: true, isChecked: codec == session.PreferredCodec));
+        }
+        menu.Items.Add(codecMenu);
+
         if (session.SupportsVp9)
         {
             menu.Items.Add(DisplayMenuItem(
@@ -1082,13 +1296,45 @@ public partial class ProxyWindow : Window
             enabled: session.IsConnected && _currentWindowId != 0));
         menu.Items.Add(new Separator());
 
+        menu.Items.Add(BuildClipboardMenu(session));
+        var actionsMenu = DisplayMenuItem(LocalText("会话操作", "工作階段操作", "Session actions"));
+        foreach (var (action, caption) in new (DesktopSessionAction, string)[]
+        {
+            (DesktopSessionAction.Chat, LocalText("聊天…", "聊天…", "Chat…")),
+            (DesktopSessionAction.Voice, session.IsDesktopActionEnabled(DesktopSessionAction.Voice)
+                ? LocalText("结束语音通话", "結束語音通話", "End voice call")
+                : LocalText("语音通话…", "語音通話…", "Voice call…")),
+            (DesktopSessionAction.Lock, LocalText("锁定远端屏幕", "鎖定遠端螢幕", "Lock remote screen")),
+            (DesktopSessionAction.LockOnDisconnect, LocalText("断开时锁屏", "中斷時鎖定螢幕", "Lock on disconnect")),
+            (DesktopSessionAction.Restart, LocalText("重启远端…", "重新啟動遠端…", "Restart remote…")),
+            (DesktopSessionAction.VirtualDisplay, LocalText("会话虚拟显示器", "工作階段虛擬顯示器", "Session virtual display")),
+            (DesktopSessionAction.BlockLocalInput, LocalText("屏蔽被控端本地输入", "封鎖被控端本機輸入", "Block remote device’s local input")),
+            (DesktopSessionAction.Privacy, LocalText("隐私模式", "隱私模式", "Privacy mode")),
+            (DesktopSessionAction.SwitchSides, LocalText("交换控制方向…", "交換控制方向…", "Switch sides…")),
+        })
+        {
+            if (!session.CanRunDesktopAction(action)) continue;
+            actionsMenu.Items.Add(DisplayMenuItem(caption, () =>
+            {
+                if (action == DesktopSessionAction.Restart && MessageBox.Show(this,
+                    LocalText("当前会话会断开。是否重启远端电脑？", "目前的工作階段會中斷。是否重新啟動遠端電腦？", "Restart the remote device and disconnect this session?"),
+                    caption, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                session.RunDesktopAction(action);
+            }, enabled: !_isViewOnly || action is DesktopSessionAction.Chat or DesktopSessionAction.Voice,
+                checkable: action is DesktopSessionAction.Voice or DesktopSessionAction.LockOnDisconnect or DesktopSessionAction.VirtualDisplay
+                    or DesktopSessionAction.BlockLocalInput or DesktopSessionAction.Privacy,
+                isChecked: session.IsDesktopActionEnabled(action)));
+        }
+        if (actionsMenu.Items.Count != 0) menu.Items.Add(actionsMenu);
+        menu.Items.Add(new Separator());
+
         menu.Items.Add(DisplayMenuItem(
             L10n.T("proxy.toolbar_hud"),
             () => session.ShowDebugHud = !session.ShowDebugHud,
             checkable: true,
             isChecked: session.ShowDebugHud));
 
-        var positionMenu = new MenuItem { Header = L10n.T("sec.hud_position") };
+        var positionMenu = DisplayMenuItem(L10n.T("sec.hud_position"));
         foreach (var position in Enum.GetValues<DebugHudPosition>())
         {
             positionMenu.Items.Add(DisplayMenuItem(
@@ -1105,8 +1351,9 @@ public partial class ProxyWindow : Window
         menu.Closed += (_, _) =>
         {
             _isDisplayMenuOpen = false;
-            bool nearTop = InteractiveSurface.IsMouseOver && Mouse.GetPosition(InteractiveSurface).Y <= 44.0;
-            HoverTitlebarPill.Visibility = !IsFloatingPopover && (_isToolbarPinned || nearTop)
+            bool nearToolbar = InteractiveSurface.IsMouseOver &&
+                               IsPointerNearToolbar(Mouse.GetPosition(InteractiveSurface));
+            HoverTitlebarPill.Visibility = !IsFloatingPopover && (_isToolbarPinned || nearToolbar)
                 ? Visibility.Visible : Visibility.Collapsed;
         };
         _isDisplayMenuOpen = true;
@@ -1119,11 +1366,291 @@ public partial class ProxyWindow : Window
             _bridge.RequestKeyframe(_currentWindowId);
     }
 
-    private void ToggleFitToWindow()
+    private MenuItem BuildScaleMenu()
+    {
+        var menu = DisplayMenuItem(LocalText("显示缩放", "顯示縮放", "Zoom"));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("原始 (100%)", "原始 (100%)", "Original (100%)"),
+            () => SetScaleMode(LocalScaleMode.Original),
+            checkable: true,
+            isChecked: _scaleMode == LocalScaleMode.Original,
+            enabled: !_isFullscreen));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("适应窗口", "符合視窗", "Fit to window"),
+            () => SetScaleMode(LocalScaleMode.Fit),
+            checkable: true,
+            isChecked: _scaleMode == LocalScaleMode.Fit,
+            enabled: !_isFullscreen));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText(
+                $"自定义 ({_customScale * 100:0}%)...",
+                $"自訂 ({_customScale * 100:0}%)...",
+                $"Custom ({_customScale * 100:0}%)..."),
+            PromptCustomScale,
+            checkable: true,
+            isChecked: _scaleMode == LocalScaleMode.Custom,
+            enabled: !_isFullscreen));
+        return menu;
+    }
+
+    private void SetScaleMode(LocalScaleMode mode)
     {
         if (IsFloatingPopover || _isFullscreen) return;
-        _fitToWindow = !_fitToWindow;
+        _scaleModeExplicit = true;
+        _scaleMode = mode;
+        _fitToWindow = mode != LocalScaleMode.Original;
         UpdateVideoImageSize();
+    }
+
+    private void PromptCustomScale()
+    {
+        string? raw = PromptForText(
+            LocalText("自定义显示缩放", "自訂顯示縮放", "Custom display zoom"),
+            LocalText("缩放百分比 (10-800)", "縮放百分比 (10-800)", "Zoom percentage (10-800)"),
+            $"{_customScale * 100:0}",
+            value => int.TryParse(value, out int pct) && pct is >= 10 and <= 800
+                ? null
+                : LocalText("请输入 10 到 800 之间的整数。", "請輸入 10 到 800 之間的整數。", "Enter an integer from 10 to 800."));
+        if (raw == null || !int.TryParse(raw, out int percent)) return;
+        _customScale = percent / 100.0;
+        SetScaleMode(LocalScaleMode.Custom);
+    }
+
+    private MenuItem BuildLocalWindowMenu()
+    {
+        var menu = DisplayMenuItem(LocalText("调整本地窗口", "調整本機視窗", "Adjust local window"));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("匹配远端尺寸", "符合遠端尺寸", "Match remote size"),
+            () => SetLocalWindowSize(RemoteLogicalSize.Width, RemoteLogicalSize.Height)));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("适合屏幕", "適合螢幕", "Fit to screen"),
+            FitLocalWindowToScreen));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("自定义尺寸...", "自訂尺寸...", "Custom size..."),
+            PromptCustomWindowSize));
+        return menu;
+    }
+
+    private void FitLocalWindowToScreen()
+    {
+        var work = CurrentWorkAreaDip();
+        double maxW = Math.Max(MinWidth, work.Width - 24);
+        double maxH = Math.Max(MinHeight, work.Height - 24);
+        double scale = Math.Min(maxW / Math.Max(1.0, RemoteLogicalSize.Width),
+            maxH / Math.Max(1.0, RemoteLogicalSize.Height));
+        scale = Math.Min(1.0, scale);
+        SetLocalWindowSize(RemoteLogicalSize.Width * scale, RemoteLogicalSize.Height * scale);
+    }
+
+    private void PromptCustomWindowSize()
+    {
+        string? raw = PromptForText(
+            LocalText("调整本地窗口", "調整本機視窗", "Adjust local window"),
+            LocalText("尺寸格式：宽 x 高", "尺寸格式：寬 x 高", "Size format: width x height"),
+            $"{Math.Round(Width)} x {Math.Round(Height)}",
+            value => TryParseWindowSize(value, out _, out _)
+                ? null
+                : LocalText("请输入类似 1280 x 720 的尺寸。", "請輸入類似 1280 x 720 的尺寸。", "Enter a size such as 1280 x 720."));
+        if (raw == null || !TryParseWindowSize(raw, out double width, out double height)) return;
+        SetLocalWindowSize(width, height);
+    }
+
+    private static bool TryParseWindowSize(string raw, out double width, out double height)
+    {
+        width = 0;
+        height = 0;
+        string normalized = raw.ToLowerInvariant().Replace('×', 'x').Replace('*', 'x');
+        string[] parts = normalized.Split('x', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return parts.Length == 2 &&
+               double.TryParse(parts[0], out width) &&
+               double.TryParse(parts[1], out height) &&
+               width >= 120 &&
+               height >= 80;
+    }
+
+    private void SetLocalWindowSize(double width, double height)
+    {
+        if (IsFloatingPopover) return;
+        if (_isFullscreen) ExitFullscreen();
+        var work = CurrentWorkAreaDip();
+        width = Math.Clamp(width, MinWidth, Math.Max(MinWidth, work.Width - 24));
+        height = Math.Clamp(height, MinHeight, Math.Max(MinHeight, work.Height - 24));
+        _suppressResizeSync = true;
+        _isApplyingProgrammaticSize = true;
+        try
+        {
+            if (WindowState != WindowState.Normal)
+                WindowState = WindowState.Normal;
+            Width = width;
+            Height = height;
+            Left = work.Left + Math.Max(0, (work.Width - width) / 2);
+            Top = work.Top + Math.Max(0, (work.Height - height) / 2);
+        }
+        finally
+        {
+            _isApplyingProgrammaticSize = false;
+        }
+        UpdateVideoImageSize();
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            _suppressResizeSync = false;
+            UpdateVideoImageSize();
+        });
+    }
+
+    private Rect CurrentWorkAreaDip()
+    {
+        var screen = _hwnd != IntPtr.Zero
+            ? System.Windows.Forms.Screen.FromHandle(_hwnd)
+            : System.Windows.Forms.Screen.PrimaryScreen;
+        if (screen == null)
+            return SystemParameters.WorkArea;
+        double dpi = _hwnd != IntPtr.Zero
+            ? Math.Max(1.0, Win32Interop.GetDpiScale(_hwnd))
+            : Math.Max(1.0, VisualTreeHelper.GetDpi(this).DpiScaleX);
+        var area = screen.WorkingArea;
+        return new Rect(area.Left / dpi, area.Top / dpi, area.Width / dpi, area.Height / dpi);
+    }
+
+    private MenuItem BuildShortcutsMenu()
+    {
+        var menu = DisplayMenuItem(LocalText("普通快捷键", "一般快捷鍵", "Shortcuts"));
+        menu.Items.Add(ShortcutMenuItem(
+            LocalText("全屏 / 还原", "全螢幕 / 還原", "Fullscreen / restore"), "F11", ToggleFullscreen));
+        menu.Items.Add(ShortcutMenuItem(
+            LocalText("仅查看", "僅檢視", "View only"), "Ctrl+Shift+V", () => SetViewOnly(!_isViewOnly)));
+        menu.Items.Add(ShortcutMenuItem(
+            LocalText("保存截图", "儲存截圖", "Save screenshot"), "Ctrl+Shift+S", SaveScreenshot));
+        menu.Items.Add(ShortcutMenuItem(
+            LocalText("原始缩放", "原始縮放", "Original zoom"), "Ctrl+Shift+0",
+            () => SetScaleMode(LocalScaleMode.Original)));
+        menu.Items.Add(ShortcutMenuItem(
+            LocalText("适应窗口", "符合視窗", "Fit to window"), "Ctrl+Shift+9",
+            () => SetScaleMode(LocalScaleMode.Fit)));
+        menu.Items.Add(ShortcutMenuItem(
+            LocalText("反向滚轮", "反向滾輪", "Reverse wheel"), "Ctrl+Shift+R",
+            () => _reverseMouseWheel = !_reverseMouseWheel));
+        menu.Items.Add(ShortcutMenuItem(
+            LocalText("交换左右键", "交換左右鍵", "Swap buttons"), "Ctrl+Shift+M",
+            () => _swapMouseButtons = !_swapMouseButtons));
+        menu.Items.Add(ShortcutMenuItem(
+            LocalText("工具栏上 / 下", "工具列上 / 下", "Toolbar top / bottom"), "Ctrl+Shift+T",
+            CycleToolbarPlacement));
+        return menu;
+    }
+
+    private static MenuItem ShortcutMenuItem(string header, string gesture, Action action)
+    {
+        var item = DisplayMenuItem(header, action);
+        item.InputGestureText = gesture;
+        return item;
+    }
+
+    private MenuItem BuildToolbarPositionMenu()
+    {
+        var menu = DisplayMenuItem(LocalText("工具栏位置", "工具列位置", "Toolbar position"));
+        foreach (var (edge, label) in new (ToolbarEdge, string)[]
+        {
+            (ToolbarEdge.Top, LocalText("顶部", "頂部", "Top")),
+            (ToolbarEdge.Bottom, LocalText("底部", "底部", "Bottom")),
+            (ToolbarEdge.Left, LocalText("左侧", "左側", "Left")),
+            (ToolbarEdge.Right, LocalText("右侧", "右側", "Right")),
+        })
+        {
+            menu.Items.Add(DisplayMenuItem(label, () => SetToolbarPlacement(edge), checkable: true, isChecked: _toolbarEdge == edge));
+        }
+        return menu;
+    }
+
+    private void CycleToolbarPlacement() => SetToolbarPlacement((ToolbarEdge)(((int)_toolbarEdge + 1) % 4));
+
+    private void SetToolbarPlacement(ToolbarEdge edge)
+    {
+        _toolbarEdge = edge;
+        ApplyToolbarPlacement();
+    }
+
+    private MenuItem BuildClipboardMenu(RemotePeerSession session)
+    {
+        var menu = DisplayMenuItem(LocalText("发送到远端", "傳送到遠端", "Send to remote"));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("剪贴板同步", "剪貼簿同步", "Clipboard sync"),
+            () => session.ClipboardSyncEnabled = !session.ClipboardSyncEnabled,
+            checkable: true,
+            isChecked: session.ClipboardSyncEnabled,
+            enabled: session.IsConnected));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("发送剪贴板文字", "傳送剪貼簿文字", "Send clipboard text"),
+            SendClipboardTextToRemote,
+            enabled: !_isViewOnly && session.IsConnected && _currentWindowId != 0));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("发送文件...", "傳送檔案...", "Send file..."),
+            SendFileToRemote,
+            enabled: !_isViewOnly && session.IsConnected && _currentWindowId != 0));
+        return menu;
+    }
+
+    private MenuItem? BuildDisplayMenu(RemotePeerSession session)
+    {
+        var topology = session.DisplayTopology;
+        if (topology?.Displays is not { Length: > 0 } displays ||
+            topology.Capabilities is not { } capabilities ||
+            (!capabilities.SelectDisplay && !capabilities.SetResolution))
+            return null;
+
+        var menu = DisplayMenuItem(LocalText("显示器", "顯示器", "Display"));
+        const uint allDisplays = WindowsDisplayCatalog.AllDisplaysId;
+        if (capabilities.SelectDisplay && displays.Count(display => display.Id != allDisplays) > 1)
+        {
+            menu.Items.Add(DisplayMenuItem(LocalText("所有显示器", "所有顯示器", "All displays"),
+                () => _bridge.SelectDisplay(allDisplays), checkable: true,
+                isChecked: topology.SelectedId == allDisplays, enabled: session.IsConnected && !_isViewOnly));
+        }
+        foreach (var display in displays)
+        {
+            if (display.Id == allDisplays) continue;
+            bool canSelect = capabilities.SelectDisplay;
+            bool canResolve = capabilities.SetResolution &&
+                              (canSelect || display.Id == topology.SelectedId);
+            if (!canSelect && !canResolve) continue;
+
+            string displayName = string.IsNullOrWhiteSpace(display.Name) ? $"#{display.Id}" : display.Name;
+            var displayItem = DisplayMenuItem($"{displayName} · {display.Width}×{display.Height}");
+            if (canSelect)
+            {
+                displayItem.Items.Add(DisplayMenuItem(
+                    LocalText("选择此显示器", "選擇此顯示器", "Select this display"),
+                    () => _bridge.SelectDisplay(display.Id),
+                    checkable: true,
+                    isChecked: topology.SelectedId == display.Id,
+                    enabled: session.IsConnected && !_isViewOnly));
+            }
+            if (canResolve && display.Modes is { Length: > 0 } modes)
+            {
+                var modesMenu = DisplayMenuItem(LocalText("分辨率", "解析度", "Resolution"));
+                foreach (var mode in modes)
+                {
+                    string modeLabel = $"{mode.Width}×{mode.Height}";
+                    if (mode.PixelWidth > 0 && mode.PixelHeight > 0 &&
+                        (mode.PixelWidth != mode.Width || mode.PixelHeight != mode.Height))
+                        modeLabel += $" · {mode.PixelWidth}×{mode.PixelHeight} px";
+                    if (mode.HiDpi) modeLabel += " · HiDPI";
+                    if (mode.RefreshHz > 0) modeLabel += $" · {mode.RefreshHz} Hz";
+                    modesMenu.Items.Add(DisplayMenuItem(
+                        modeLabel,
+                        () => _bridge.SelectDisplay(display.Id, mode),
+                        checkable: true,
+                        isChecked: topology.SelectedId == display.Id &&
+                                   display.Width == mode.Width && display.Height == mode.Height,
+                        enabled: session.IsConnected && !_isViewOnly));
+                }
+                displayItem.Items.Add(modesMenu);
+            }
+            if (displayItem.Items.Count > 0)
+                menu.Items.Add(displayItem);
+        }
+        return menu.Items.Count > 0 ? menu : null;
     }
 
     private void SetToolbarPinned(bool pinned)
@@ -1132,7 +1659,7 @@ public partial class ProxyWindow : Window
         if (IsFloatingPopover) return;
         if (pinned)
             HoverTitlebarPill.Visibility = Visibility.Visible;
-        else if (!_isDisplayMenuOpen && _lastMouseLocalPt.Y > 44.0)
+        else if (!_isDisplayMenuOpen && !IsPointerNearToolbar(_lastMouseLocalPt))
             HoverTitlebarPill.Visibility = Visibility.Collapsed;
     }
 
@@ -1199,6 +1726,288 @@ public partial class ProxyWindow : Window
         });
     }
 
+    private static string LocalText(string zhHans, string zhHant, string en) => L10n.Current switch
+    {
+        ResolvedLanguage.ZhHans => zhHans,
+        ResolvedLanguage.ZhHant => zhHant,
+        _ => en,
+    };
+
+    private bool TryHandleLocalShortcut(Key key, System.Windows.Input.KeyEventArgs e)
+    {
+        if (!IsLocalShortcutGesture(key)) return false;
+        _activeLocalShortcutKeys.Add(key);
+        if (!e.IsRepeat)
+        {
+            switch (key)
+            {
+                case Key.V:
+                    SetViewOnly(!_isViewOnly);
+                    break;
+                case Key.S:
+                    SaveScreenshot();
+                    break;
+                case Key.D0:
+                case Key.NumPad0:
+                    SetScaleMode(LocalScaleMode.Original);
+                    break;
+                case Key.D9:
+                case Key.NumPad9:
+                    SetScaleMode(LocalScaleMode.Fit);
+                    break;
+                case Key.R:
+                    _reverseMouseWheel = !_reverseMouseWheel;
+                    break;
+                case Key.M:
+                    _swapMouseButtons = !_swapMouseButtons;
+                    break;
+                case Key.T:
+                    CycleToolbarPlacement();
+                    break;
+            }
+        }
+        e.Handled = true;
+        return true;
+    }
+
+    private static bool IsLocalShortcutGesture(Key key)
+    {
+        if (key is not (Key.V or Key.S or Key.D0 or Key.NumPad0 or Key.D9 or Key.NumPad9 or Key.R or Key.M or Key.T))
+            return false;
+        var mods = Keyboard.Modifiers;
+        return mods.HasFlag(ModifierKeys.Control) &&
+               mods.HasFlag(ModifierKeys.Shift) &&
+               !mods.HasFlag(ModifierKeys.Alt);
+    }
+
+    private void SetViewOnly(bool enabled)
+    {
+        if (_isViewOnly == enabled) return;
+        if (enabled)
+            ReleaseForwardedRemoteInput();
+        _isViewOnly = enabled;
+        ViewOnlyBorder.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+        if (enabled)
+            FileDropOverlay.Visibility = Visibility.Collapsed;
+        InteractiveSurface.Cursor = enabled ? System.Windows.Input.Cursors.Arrow : _remoteCursor;
+    }
+
+    private void ReleaseForwardedRemoteInput()
+    {
+        if (_currentWindowId != 0)
+        {
+            var local = _lastMouseLocalPt;
+            foreach (var button in _forwardedMouseButtons.ToArray())
+                ReleaseForwardedMouseButton(button, local, 1);
+            foreach (uint key in _pressedRemoteKeys.ToArray())
+                _bridge.SendKey(_currentWindowId, key, isDown: false, isRepeat: false, modifiers: 0);
+            _pressedRemoteKeys.Clear();
+            if (!_didStartLocalDragOut)
+                _bridge.SendMouse(_currentWindowId, 0, 0, type: 4, modifiers: 0);
+        }
+        _forwardedMouseButtons.Clear();
+        _isLeftMouseDown = false;
+        if (InteractiveSurface.IsMouseCaptured)
+            InteractiveSurface.ReleaseMouseCapture();
+    }
+
+    private void SaveScreenshot()
+    {
+        var bitmap = Renderer.CurrentBitmap;
+        if (bitmap == null)
+        {
+            _onDebugLog?.Invoke(LocalText("暂无可保存的远端画面。", "暫無可儲存的遠端畫面。", "No remote frame is available to save."));
+            return;
+        }
+
+        string invalid = new(Path.GetInvalidFileNameChars());
+        string stem = new string((Title ?? "OpenUU")
+            .Select(ch => invalid.Contains(ch) ? '_' : ch)
+            .ToArray()).Trim();
+        if (string.IsNullOrWhiteSpace(stem))
+            stem = "OpenUU";
+        var dialog = new SaveFileDialog
+        {
+            Title = LocalText("保存远端截图", "儲存遠端截圖", "Save remote screenshot"),
+            Filter = "PNG (*.png)|*.png",
+            DefaultExt = ".png",
+            AddExtension = true,
+            FileName = $"{stem}-{DateTime.Now:yyyyMMdd-HHmmss}.png",
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        try
+        {
+            int width = bitmap.PixelWidth;
+            int height = bitmap.PixelHeight;
+            int stride = width * 4;
+            var pixels = new byte[stride * height];
+            bitmap.CopyPixels(pixels, stride, 0);
+            var snapshot = BitmapSource.Create(
+                width, height, bitmap.DpiX, bitmap.DpiY, PixelFormats.Bgra32, null, pixels, stride);
+            snapshot.Freeze();
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(snapshot));
+            using var stream = File.Create(dialog.FileName);
+            encoder.Save(stream);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                this,
+                LocalText($"保存截图失败：{ex.Message}", $"儲存截圖失敗：{ex.Message}", $"Failed to save screenshot: {ex.Message}"),
+                LocalText("保存截图", "儲存截圖", "Save screenshot"),
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
+    }
+
+    private void SendClipboardTextToRemote()
+    {
+        if (!CanSendExplicitRemoteInput()) return;
+        string text;
+        try
+        {
+            if (!System.Windows.Clipboard.ContainsText())
+            {
+                _onDebugLog?.Invoke(LocalText("本机剪贴板没有文字。", "本機剪貼簿沒有文字。", "Local clipboard has no text."));
+                return;
+            }
+            text = System.Windows.Clipboard.GetText();
+        }
+        catch (Exception ex)
+        {
+            _onDebugLog?.Invoke(LocalText($"读取剪贴板失败：{ex.Message}", $"讀取剪貼簿失敗：{ex.Message}", $"Failed to read clipboard: {ex.Message}"));
+            return;
+        }
+        if (string.IsNullOrEmpty(text)) return;
+        _bridge.SendTextCommit(_currentWindowId, text);
+    }
+
+    private void SendFileToRemote()
+    {
+        if (!CanSendExplicitRemoteInput()) return;
+        var dialog = new OpenFileDialog
+        {
+            Title = LocalText("选择要发送的文件", "選擇要傳送的檔案", "Choose a file to send"),
+            CheckFileExists = true,
+            Multiselect = false,
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        var file = new FileInfo(dialog.FileName);
+        const long maxBytes = 512L * 1024 * 1024;
+        if (!file.Exists || file.Length <= 0 || file.Length > maxBytes)
+        {
+            MessageBox.Show(
+                this,
+                LocalText("只能发送已存在且不超过 512 MiB 的文件。", "只能傳送已存在且不超過 512 MiB 的檔案。", "Only existing files up to 512 MiB can be sent."),
+                LocalText("发送文件", "傳送檔案", "Send file"),
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+
+        float centerX = (float)Math.Max(1.0, RemoteLogicalSize.Width / 2.0);
+        float centerY = (float)Math.Max(1.0, RemoteLogicalSize.Height / 2.0);
+        _bridge.SendFileBlob(_currentWindowId, centerX, centerY, file.FullName);
+    }
+
+    private bool CanSendExplicitRemoteInput()
+    {
+        if (_isViewOnly || _currentWindowId == 0 || Session?.IsConnected != true)
+            return false;
+        return true;
+    }
+
+    private string? PromptForText(
+        string title,
+        string label,
+        string initial,
+        Func<string, string?> validate)
+    {
+        var dialog = new Window
+        {
+            Title = title,
+            Owner = IsVisible ? this : null,
+            WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+            WindowStyle = WindowStyle.ToolWindow,
+            ResizeMode = ResizeMode.NoResize,
+            SizeToContent = SizeToContent.WidthAndHeight,
+            ShowInTaskbar = false,
+            Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(24, 24, 27)),
+        };
+        var root = new StackPanel { Margin = new Thickness(18), Width = 340 };
+        root.Children.Add(new TextBlock
+        {
+            Text = label,
+            Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(228, 228, 231)),
+            FontSize = 12,
+            Margin = new Thickness(0, 0, 0, 8),
+        });
+        var input = new TextBox
+        {
+            Text = initial,
+            Padding = new Thickness(7, 5, 7, 5),
+            Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(39, 39, 42)),
+            Foreground = System.Windows.Media.Brushes.White,
+            BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(82, 82, 91)),
+            FontSize = 12,
+        };
+        var error = new TextBlock
+        {
+            Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(248, 113, 113)),
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 0),
+            Visibility = Visibility.Collapsed,
+        };
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0),
+        };
+        var ok = new Button
+        {
+            Content = LocalText("确定", "確定", "OK"),
+            IsDefault = true,
+            MinWidth = 76,
+            Margin = new Thickness(0, 0, 8, 0),
+            Padding = new Thickness(10, 4, 10, 4),
+        };
+        var cancel = new Button
+        {
+            Content = LocalText("取消", "取消", "Cancel"),
+            IsCancel = true,
+            MinWidth = 76,
+            Padding = new Thickness(10, 4, 10, 4),
+        };
+        ok.Click += (_, _) =>
+        {
+            string? problem = validate(input.Text.Trim());
+            if (problem != null)
+            {
+                error.Text = problem;
+                error.Visibility = Visibility.Visible;
+                return;
+            }
+            dialog.DialogResult = true;
+        };
+        buttons.Children.Add(ok);
+        buttons.Children.Add(cancel);
+        root.Children.Add(input);
+        root.Children.Add(error);
+        root.Children.Add(buttons);
+        dialog.Content = root;
+        dialog.Loaded += (_, _) =>
+        {
+            input.Focus();
+            input.SelectAll();
+        };
+        return dialog.ShowDialog() == true ? input.Text.Trim() : null;
+    }
+
     private void HoverTitlebarPill_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (e.ChangedButton == MouseButton.Left && !_isFullscreen)
@@ -1209,7 +2018,7 @@ public partial class ProxyWindow : Window
 
     private void CloseRemoteBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (_currentWindowId == 0 || _currentWindowId == MultiWindowCaptureManager.FullDesktopWindowId)
+        if (_isViewOnly || _currentWindowId == 0 || RemotePeerSession.IsDesktopWindowId(_currentWindowId))
             return;
         _bridge.SendKey(_currentWindowId, 13 /* W */, isDown: true, isRepeat: false, modifiers: KeyCodeMapper.ModCmd | 256u);
         _bridge.SendKey(_currentWindowId, 13 /* W */, isDown: false, isRepeat: false, modifiers: KeyCodeMapper.ModCmd | 256u);
@@ -1218,7 +2027,8 @@ public partial class ProxyWindow : Window
     public void SetAudioMuted(bool muted)
     {
         _isAudioMuted = muted;
-        MuteAudioBtn.Content = muted ? "\uE74F" : "\uE767";
+        AudioWaves.Visibility = muted ? Visibility.Collapsed : Visibility.Visible;
+        AudioMuteMark.Visibility = muted ? Visibility.Visible : Visibility.Collapsed;
         MuteAudioBtn.Foreground = muted
             ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(148, 163, 184))
             : new SolidColorBrush(System.Windows.Media.Color.FromRgb(74, 222, 128));
@@ -1228,6 +2038,76 @@ public partial class ProxyWindow : Window
     private void MuteAudioBtn_Click(object sender, RoutedEventArgs e)
     {
         OnToggleAudioMute?.Invoke();
+    }
+
+    private async void ToggleRecording()
+    {
+        if (_recorder?.IsRecording == true)
+        {
+            await StopRecordingAsync();
+            return;
+        }
+        if (Session is not { IsConnected: true } session) return;
+
+        var dialog = new SaveFileDialog
+        {
+            Filter = "MP4 video (*.mp4)|*.mp4",
+            DefaultExt = ".mp4",
+            AddExtension = true,
+            FileName = $"OpenUU-{DateTime.Now:yyyyMMdd-HHmmss}.mp4",
+            Title = LocalText("保存会话录像", "儲存工作階段錄影", "Save session recording"),
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        var recorder = new SessionRecorder();
+        recorder.Status += message => Dispatcher.BeginInvoke(() => _onDebugLog?.Invoke(message));
+        if (!recorder.Start(dialog.FileName))
+        {
+            recorder.Dispose();
+            MessageBox.Show(this,
+                LocalText("录像需要 Windows Media Foundation 编码器。",
+                          "錄影需要 Windows Media Foundation 編碼器。",
+                          "Recording requires a Windows Media Foundation encoder."),
+                LocalText("无法开始录像", "無法開始錄影", "Cannot start recording"),
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        _recorder = recorder;
+        session.AudioPlayer.SetRecordingAudioTap(true);
+        session.AudioPlayer.OnPcm16Decoded += OnRecordPcm16;
+    }
+
+    private void OnRecordPcm16(short[] samples, int sampleCount, int sampleRate, int channels)
+    {
+        _recorder?.WriteAudio(samples, sampleCount, sampleRate, channels);
+    }
+
+    private async Task StopRecordingAsync()
+    {
+        var recorder = _recorder;
+        if (recorder == null) return;
+        _recorder = null;
+        DetachRecordingAudioTap();
+        await recorder.StopAsync();
+        recorder.Dispose();
+    }
+
+    private void StopRecordingBlocking()
+    {
+        var recorder = _recorder;
+        if (recorder == null) return;
+        _recorder = null;
+        DetachRecordingAudioTap();
+        recorder.Stop();
+        recorder.Dispose();
+    }
+
+    private void DetachRecordingAudioTap()
+    {
+        if (Session?.AudioPlayer is not { } audio) return;
+        audio.OnPcm16Decoded -= OnRecordPcm16;
+        audio.SetRecordingAudioTap(false);
     }
 
     private void CloseStreamBtn_Click(object sender, RoutedEventArgs e)

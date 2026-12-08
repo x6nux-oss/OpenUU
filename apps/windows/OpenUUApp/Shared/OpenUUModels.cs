@@ -314,10 +314,88 @@ public sealed class WindowTopologyItem : IEquatable<WindowTopologyItem>
     public override int GetHashCode() => HashCode.Combine(WindowId, ParentWindowId, Kind, Title);
 }
 
+public sealed record RemoteDisplayMode(
+    [property: JsonPropertyName("width_pt")] uint Width,
+    [property: JsonPropertyName("height_pt")] uint Height,
+    [property: JsonPropertyName("pixel_width")] uint PixelWidth,
+    [property: JsonPropertyName("pixel_height")] uint PixelHeight,
+    [property: JsonPropertyName("refresh_hz")] uint RefreshHz,
+    [property: JsonPropertyName("hidpi")] bool HiDpi);
+
+public sealed record RemoteDisplayInfo(
+    [property: JsonPropertyName("display_id")] uint Id,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("width_pt")] uint Width,
+    [property: JsonPropertyName("height_pt")] uint Height,
+    [property: JsonPropertyName("modes")] RemoteDisplayMode[]? Modes,
+    [property: JsonPropertyName("pixel_width")] uint PixelWidth = 0,
+    [property: JsonPropertyName("pixel_height")] uint PixelHeight = 0,
+    [property: JsonPropertyName("scale")] float Scale = 1,
+    [property: JsonPropertyName("refresh_hz")] uint RefreshHz = 0,
+    [property: JsonPropertyName("is_main")] bool IsMain = false,
+    [property: JsonPropertyName("is_virtual")] bool IsVirtual = false);
+
+public sealed record RemoteDisplayCapabilities(
+    [property: JsonPropertyName("select_display")] bool SelectDisplay,
+    [property: JsonPropertyName("set_resolution")] bool SetResolution,
+    [property: JsonPropertyName("list_displays")] bool ListDisplays = true,
+    [property: JsonPropertyName("set_hidpi")] bool SetHiDpi = false);
+
+public sealed record RemoteDisplayTopology(
+    [property: JsonPropertyName("displays")] RemoteDisplayInfo[] Displays,
+    [property: JsonPropertyName("selected_display_id")] uint SelectedId,
+    [property: JsonPropertyName("capabilities")] RemoteDisplayCapabilities Capabilities);
+
+public sealed record RemoteDisplaySelectionResult(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("error")] string? Error,
+    [property: JsonPropertyName("display_id")] uint DisplayId = 0,
+    [property: JsonPropertyName("width_pt")] uint Width = 0,
+    [property: JsonPropertyName("height_pt")] uint Height = 0,
+    [property: JsonPropertyName("pixel_width")] uint PixelWidth = 0,
+    [property: JsonPropertyName("pixel_height")] uint PixelHeight = 0,
+    [property: JsonPropertyName("hidpi")] bool HiDpi = false);
+
 public sealed class ControlEventMessage
 {
     [JsonPropertyName("type")]
     public string Type { get; set; } = "";
+
+    [JsonPropertyName("topology")]
+    public RemoteDisplayTopology? DisplayTopology { get; set; }
+
+    [JsonPropertyName("result")]
+    public RemoteDisplaySelectionResult? DisplaySelectionResult { get; set; }
+
+    [JsonPropertyName("display_id")]
+    public uint? DisplayId { get; set; }
+
+    [JsonPropertyName("width_pt")]
+    public uint? WidthPt { get; set; }
+
+    [JsonPropertyName("height_pt")]
+    public uint? HeightPt { get; set; }
+
+    [JsonPropertyName("refresh_hz")]
+    public uint? RefreshHz { get; set; }
+
+    [JsonPropertyName("hidpi")]
+    public bool? HiDpi { get; set; }
+
+    [JsonPropertyName("preferred_codec")]
+    public uint? PreferredCodec { get; set; }
+
+    [JsonPropertyName("action_kind")]
+    public DesktopSessionAction? ActionKind { get; set; }
+
+    [JsonPropertyName("action_enabled")]
+    public bool? ActionEnabled { get; set; }
+
+    [JsonPropertyName("action_text")]
+    public string? ActionText { get; set; }
+
+    [JsonPropertyName("action_capabilities")]
+    public uint? ActionCapabilities { get; set; }
 
     [JsonPropertyName("window_id")]
     public uint? WindowId { get; set; }

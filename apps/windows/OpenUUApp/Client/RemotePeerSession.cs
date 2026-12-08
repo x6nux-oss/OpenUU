@@ -45,6 +45,8 @@ public static class ClientStreamQualityModeExtensions
 /// </summary>
 public sealed class RemotePeerSession : ObservableBase, IDisposable
 {
+    internal static bool IsDesktopWindowId(uint id) =>
+        id == MultiWindowCaptureManager.FullDesktopWindowId || id is >= 0x7E00_0000 and <= 0x7EFF_FFFF;
     public string Id { get; }
     public int SessionIndex { get; }
     public OpenUUBridge Bridge { get; }
@@ -138,6 +140,71 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     }
 
     public bool AutoOpenFullDesktopOnConnect { get; set; }
+    public bool ClipboardSyncEnabled { get; set; } = true;
+    public RemoteDisplayTopology? DisplayTopology { get; private set; }
+    private uint _desktopCapabilities;
+    private uint _desktopActionState;
+    private DesktopSessionChat? _desktopChat;
+    private readonly DesktopVoiceSession _desktopVoice = new();
+    private string? _switchOfferNonce;
+    public Func<DesktopSwitchOffer?>? MakeSwitchOffer { get; set; }
+    public Action? OnSwitchSidesConnected { get; set; }
+
+    public bool CanRunDesktopAction(DesktopSessionAction action) =>
+        IsConnected && (_desktopCapabilities & DesktopSessionChat.Capability(action)) != 0;
+
+    public bool IsDesktopActionEnabled(DesktopSessionAction action) =>
+        action == DesktopSessionAction.Voice ? _desktopVoice.Engaged :
+            (_desktopActionState & DesktopSessionChat.Capability(action)) != 0;
+
+    public void RunDesktopAction(DesktopSessionAction action)
+    {
+        if (!CanRunDesktopAction(action)) return;
+        if (action == DesktopSessionAction.Chat) GetDesktopChat().Show();
+        else if (action == DesktopSessionAction.Voice) _desktopVoice.Toggle(Bridge);
+        else if (action == DesktopSessionAction.SwitchSides)
+        {
+            if (MakeSwitchOffer?.Invoke() is { } offer && Bridge.SendDesktopAction(action,
+                text: System.Text.Json.JsonSerializer.Serialize(offer))) _switchOfferNonce = offer.Nonce;
+        }
+        else Bridge.SendDesktopAction(action, enabled: !IsDesktopActionEnabled(action));
+    }
+
+    private DesktopSessionChat GetDesktopChat() => _desktopChat ??= new DesktopSessionChat(
+        text => IsConnected && Bridge.SendDesktopAction(DesktopSessionAction.Chat, text: text));
+
+    private void HandleDesktopAction(ControlEventMessage evt)
+    {
+        if (!IsConnected || evt.ActionKind is not { } action) return;
+        switch (action)
+        {
+            case DesktopSessionAction.Capabilities:
+                _desktopCapabilities = evt.ActionCapabilities ?? 0;
+                break;
+            case DesktopSessionAction.Chat when !string.IsNullOrEmpty(evt.ActionText):
+                GetDesktopChat().Receive(evt.ActionText);
+                break;
+            case DesktopSessionAction.Voice:
+            case DesktopSessionAction.VoiceResponse:
+                _desktopVoice.Handle(action, evt.ActionEnabled == true, Bridge);
+                break;
+            case DesktopSessionAction.SwitchSidesComplete when _switchOfferNonce != null && _switchOfferNonce == evt.ActionText:
+                _switchOfferNonce = null;
+                if (evt.ActionEnabled == true) Disconnect();
+                break;
+            case DesktopSessionAction.LockOnDisconnect:
+            case DesktopSessionAction.VirtualDisplay:
+            case DesktopSessionAction.BlockLocalInput:
+            case DesktopSessionAction.Privacy:
+                uint mask = DesktopSessionChat.Capability(action);
+                if (evt.ActionEnabled == true) _desktopActionState |= mask;
+                else _desktopActionState &= ~mask;
+                break;
+            case DesktopSessionAction.Result when !string.IsNullOrEmpty(evt.ActionText):
+                OnStatusLog?.Invoke(evt.ActionText);
+                break;
+        }
+    }
 
     private ClientStreamQualityMode _streamQuality = ClientStreamQualityMode.Auto;
     public ClientStreamQualityMode StreamQuality
@@ -156,6 +223,15 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     private bool _prefersChroma444;
     public bool PrefersChroma444 => _prefersChroma444;
     public bool SupportsVp9 => !_vp9DecoderUnsupported && VideoDisplayRenderer.ProbeVp9DecoderSupported();
+    public bool SupportsHevc => !_hevcDecoderUnsupported;
+    public uint PreferredCodec { get; private set; }
+
+    public void SetPreferredCodec(uint codec)
+    {
+        if (codec is not (0 or 1 or 2 or 4) || (codec == 2 && !SupportsHevc) || (codec == 4 && !SupportsVp9)) return;
+        PreferredCodec = codec;
+        if (IsConnected) SendVideoPreferences();
+    }
 
     public void SetPrefersChroma444(bool enabled)
     {
@@ -169,6 +245,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     }
 
     private bool _remoteIsMacOs = true;
+    public bool RemoteSupportsVp9 => (_desktopCapabilities & DesktopSessionChat.Vp9Capability) != 0;
     private bool _mapCtrlToMacCommandPref = true;
     public bool MapCtrlToMacCommandPref
     {
@@ -390,9 +467,13 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                         OpenUULogger.Shared.Info("VIDEO", $"[{Alias}] HEVC decoder unavailable; requested H.264 stream from host");
                     }
                     Bridge.RequestAppList();
+                    Bridge.RequestDisplayList();
+                    Bridge.SendDesktopAction(DesktopSessionAction.Query);
 
                     string remoteDevId = Bridge.GetIdentitySnapshot()?.TrustedPeers.FirstOrDefault()?.DeviceId ?? "";
                     OnConnected?.Invoke(this, rawName, remoteDevId);
+                    OnSwitchSidesConnected?.Invoke();
+                    OnSwitchSidesConnected = null;
 
                     if (AutoOpenFullDesktopOnConnect)
                     {
@@ -461,6 +542,17 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                         }
                         break;
                     }
+                    case "display_topology":
+                        DisplayTopology = evt.DisplayTopology;
+                        break;
+                    case "desktop_action":
+                        HandleDesktopAction(evt);
+                        break;
+                    case "display_selection_result":
+                        if (evt.DisplaySelectionResult is { Ok: false, Error: { Length: > 0 } error })
+                            OnStatusLog?.Invoke(error);
+                        Bridge.RequestDisplayList();
+                        break;
                     case "list_apps_resp":
                     {
                         if (evt.Apps != null)
@@ -626,7 +718,8 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
 
         Bridge.OnAudioFrame = pkt =>
         {
-            AudioPlayer.Enqueue(pkt);
+            if ((pkt.Flags & 0x04) != 0) _desktopVoice.Receive(pkt);
+            else AudioPlayer.Enqueue(pkt);
         };
     }
 
@@ -647,7 +740,8 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
             preferHevc: true,
             hevcUnsupported: _hevcDecoderUnsupported,
             supportsVp9: SupportsVp9,
-            prefer444: _prefersChroma444
+            prefer444: _prefersChroma444,
+            preferredCodec: PreferredCodec == 2 && !SupportsHevc || PreferredCodec == 4 && !SupportsVp9 ? 0u : PreferredCodec
         );
     }
 
@@ -656,6 +750,8 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         AutoOpenFullDesktopOnConnect = autoOpenDesktop;
         ConnectingStartedAtUtc = DateTime.UtcNow;
         Phase = RemoteSessionPhase.Connecting;
+        DisplayTopology = null;
+        PreferredCodec = 0;
         StreamQuality = ClientStreamQualityMode.Auto;
         _hevcDecoderUnsupported = false;
         _vp9DecoderUnsupported = false;
@@ -720,6 +816,14 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
 
     public void CleanupSessionWindows()
     {
+        _desktopCapabilities = 0;
+        _desktopActionState = 0;
+        _desktopChat?.Close();
+        _desktopChat = null;
+        _desktopVoice.Stop();
+        _switchOfferNonce = null;
+        OnSwitchSidesConnected = null;
+        DisplayTopology = null;
         _videoFeedbackEnabled = false;
         AudioPlayer.Stop();
         RemoteApps.Clear();
@@ -739,7 +843,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     private void BindBundleId(WindowTopologyItem item)
     {
         if (_windowToBundleId.ContainsKey(item.WindowId)) return;
-        if (item.WindowId == MultiWindowCaptureManager.FullDesktopWindowId)
+        if (IsDesktopWindowId(item.WindowId))
         {
             _windowToBundleId[item.WindowId] = MultiWindowCaptureManager.FullDesktopBundleId;
             return;

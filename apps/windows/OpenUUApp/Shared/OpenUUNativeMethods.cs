@@ -163,7 +163,7 @@ internal static unsafe class OpenUUNativeMethods
     );
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int openuu_send_stream_quality_with_codecs(
+    internal static extern int openuu_send_stream_quality_with_preference(
         IntPtr rt,
         uint qualityMode,
         uint maxLongEdge,
@@ -172,7 +172,8 @@ internal static unsafe class OpenUUNativeMethods
         [MarshalAs(UnmanagedType.I1)] bool preferHevc,
         [MarshalAs(UnmanagedType.I1)] bool hevcUnsupported,
         [MarshalAs(UnmanagedType.I1)] bool supportsVp9,
-        [MarshalAs(UnmanagedType.I1)] bool prefer444
+        [MarshalAs(UnmanagedType.I1)] bool prefer444,
+        uint preferredCodec
     );
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
@@ -285,6 +286,23 @@ internal static unsafe class OpenUUNativeMethods
     internal static extern int openuu_request_app_list(IntPtr rt);
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_request_display_list(IntPtr rt);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_send_desktop_action(IntPtr rt, DesktopSessionAction kind,
+        [MarshalAs(UnmanagedType.I1)] bool enabled, byte* text, uint capabilities);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_send_display_topology_json(IntPtr rt, byte* json);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_send_display_selection_result_json(IntPtr rt, byte* json);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_send_select_display(
+        IntPtr rt, uint displayId, uint width, uint height, uint refreshHz, [MarshalAs(UnmanagedType.I1)] bool hiDpi);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int openuu_send_app_list_json(IntPtr rt, byte* appsJsonUtf8);
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
@@ -378,13 +396,14 @@ internal static unsafe class OpenUUNativeMethods
     internal static extern void openuu_dxgi_capturer_destroy(IntPtr cap);
 
     [DllImport(MediaDll, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int openuu_dxgi_capturer_grab_bgra(
+    internal static extern int openuu_dxgi_capturer_grab_bgra_with_options(
         IntPtr cap,
         int dstWidth,
         int dstHeight,
         byte* outBgra,
         int outStride,
-        out ulong outFrameHash
+        out ulong outFrameHash,
+        int allowGdiFallback
     );
 
     [DllImport(MediaDll, CallingConvention = CallingConvention.Cdecl)]

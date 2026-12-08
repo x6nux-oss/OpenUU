@@ -23,7 +23,11 @@ public sealed class AudioStreamPlayer : IDisposable
     private volatile bool _isMuted;
     private volatile bool _resetRequested;
     private volatile bool _disposed;
+    private volatile bool _recordingTapActive;
     private long _totalDecodedAudioFrames;
+
+    public delegate void Pcm16Tap(short[] samples, int sampleCount, int sampleRate, int channels);
+    public event Pcm16Tap? OnPcm16Decoded;
 
     public long TotalDecodedAudioFrames => Interlocked.Read(ref _totalDecodedAudioFrames);
 
@@ -54,6 +58,12 @@ public sealed class AudioStreamPlayer : IDisposable
         }
     }
 
+    /// 录像期间静音也要继续解码远端音频，避免录像丢失声音。
+    public void SetRecordingAudioTap(bool active)
+    {
+        _recordingTapActive = active;
+    }
+
     public void Stop()
     {
         while (_channel.Reader.TryRead(out _)) { }
@@ -62,7 +72,7 @@ public sealed class AudioStreamPlayer : IDisposable
 
     public void Enqueue(EncodedAudioPacket packet)
     {
-        if (_disposed || _isMuted) return;
+        if (_disposed || (_isMuted && !_recordingTapActive)) return;
         if ((packet.Flags & AudioFlagConfig) != 0 || packet.Data.Length == 0) return;
         _channel.Writer.TryWrite(packet);
     }
@@ -177,11 +187,12 @@ public sealed class AudioStreamPlayer : IDisposable
             }
             if (decodedSamples > 0)
             {
+                OnPcm16Decoded?.Invoke(pcmScratch, decodedSamples, sr, ch);
                 long count = Interlocked.Increment(ref _totalDecodedAudioFrames);
                 if (count == 1 || count == 3)
                     OpenUULogger.Shared.Debug("AUDIO", $"decoded_audio_frames={count} codec=AAC-LC samples={decodedSamples}");
 
-                if (waveOut != IntPtr.Zero)
+                if (!_isMuted && waveOut != IntPtr.Zero)
                 {
                     fixed (short* pOut = pcmScratch)
                     {
@@ -199,9 +210,10 @@ public sealed class AudioStreamPlayer : IDisposable
                 if (count == 1 || count == 3)
                     OpenUULogger.Shared.Debug("AUDIO", $"decoded_audio_frames={count} codec=PCM16 samples={sampleCount}");
 
-                if (waveOut != IntPtr.Zero)
+                Buffer.BlockCopy(pkt.Data, 0, pcmScratch, 0, sampleCount * sizeof(short));
+                OnPcm16Decoded?.Invoke(pcmScratch, sampleCount, sr, ch);
+                if (!_isMuted && waveOut != IntPtr.Zero)
                 {
-                    Buffer.BlockCopy(pkt.Data, 0, pcmScratch, 0, sampleCount * sizeof(short));
                     fixed (short* pOut = pcmScratch)
                     {
                         OpenUUNativeMethods.openuu_waveout_submit_pcm16(waveOut, pOut, sampleCount);

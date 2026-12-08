@@ -450,6 +450,7 @@ final class AppState: ObservableObject {
                     guard let self else { return }
                     self.statusLog = L10n.f("log.host_prefix", L10n.translateCoreMessage(msg))
                     if msg.hasPrefix("client connected:") {
+                        self.resetHostDesktopActions()
                         self.lastHostLinkTier = nil
                         self.clientRequestedAudioEnabled = true
                         self.clientRequestedMuteHost = nil
@@ -463,6 +464,8 @@ final class AppState: ObservableObject {
                             await self.pushHostAppListToClient()
                         }
                     } else if msg.contains("disconnected") {
+                        if self.hostLockOnDisconnect { _ = DesktopSessionAction.lockScreen() }
+                        self.resetHostDesktopActions()
                         self.clientRequestedAudioEnabled = true
                         self.clientRequestedMuteHost = nil
                         self.lastHostLinkTier = nil
@@ -481,6 +484,11 @@ final class AppState: ObservableObject {
                     }
                 }
             }
+        }
+
+        hostBridge.onAudioFrame = { [weak self] packet in
+            guard packet.flags & 0x04 != 0 else { return }
+            Task { @MainActor in self?.hostDesktopVoice.receive(packet) }
         }
 
         hostBridge.onControlEvent = { [weak self] evt in
@@ -510,7 +518,8 @@ final class AppState: ObservableObject {
                     preferHEVC: (evt.prefer_hevc ?? false) && !hevcUnsupported,
                     hevcUnsupported: hevcUnsupported,
                     supportsVP9: evt.supports_vp9 ?? false,
-                    prefer444: evt.prefer_444 ?? false
+                    prefer444: evt.prefer_444 ?? false,
+                    preferredCodec: evt.preferred_codec ?? 0
                 )
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
@@ -568,6 +577,19 @@ final class AppState: ObservableObject {
                     Task { @MainActor in
                         await self.captureManager.stopWindow(windowID: winID)
                     }
+                }
+            case "display_list_req":
+                Task { @MainActor in self.publishHostDisplays() }
+            case "desktop_action":
+                Task { @MainActor in await self.handleHostDesktopAction(evt) }
+            case "select_display":
+                guard let displayID = evt.display_id else { return }
+                let width = evt.width_pt ?? 0
+                let height = evt.height_pt ?? 0
+                let refresh = evt.refresh_hz ?? 0
+                let hiDPI = evt.hidpi ?? false
+                Task { @MainActor in
+                    await self.selectHostDisplay(displayID, width: width, height: height, refresh: refresh, hiDPI: hiDPI)
                 }
             case "request_keyframe":
                 let targetWinID = evt.window_id ?? 0
@@ -637,6 +659,10 @@ final class AppState: ObservableObject {
             self?.activeStreamCount = items.count
             self?.hostBridge.sendWindowTopology(items)
         }
+        captureManager.onDesktopDisplayChanged = { [weak self] displayID in
+            self?.inputInjector.setDesktopDisplayID(displayID)
+            self?.publishHostDisplays()
+        }
         captureManager.virtualDisplayManager = virtualDisplayManager
         captureManager.useVirtualDisplayMode = (captureScheme == .virtualDisplay)
         captureManager.dynamicResolutionEnabled = dynamicResolutionBoost
@@ -665,7 +691,7 @@ final class AppState: ObservableObject {
             if self.isHostRunning {
                 self.hostBridge.sendClipboardText(hash: hash, text: text)
             }
-            for sess in self.sessions.values where sess.phase.isConnected {
+            for sess in self.sessions.values where sess.phase.isConnected && sess.clipboardSyncEnabled {
                 sess.bridge.sendClipboardText(hash: hash, text: text)
             }
         }
@@ -674,7 +700,7 @@ final class AppState: ObservableObject {
             if self.isHostRunning {
                 self.hostBridge.sendClipboardImage(hash: hash, mimeType: mime, data: data)
             }
-            for sess in self.sessions.values where sess.phase.isConnected {
+            for sess in self.sessions.values where sess.phase.isConnected && sess.clipboardSyncEnabled {
                 sess.bridge.sendClipboardImage(hash: hash, mimeType: mime, data: data)
             }
         }
@@ -684,7 +710,7 @@ final class AppState: ObservableObject {
                 if self.isHostRunning {
                     self.hostBridge.sendFileBlob(windowID: 0, x: 0, y: 0, fileURL: url)
                 }
-                for sess in self.sessions.values where sess.phase.isConnected {
+                for sess in self.sessions.values where sess.phase.isConnected && sess.clipboardSyncEnabled {
                     sess.bridge.sendFileBlob(windowID: 0, x: 0, y: 0, fileURL: url)
                 }
             }
@@ -958,7 +984,8 @@ final class AppState: ObservableObject {
             self.refreshIdentitySnapshot()
             self.objectWillChange.send()
         }
-        sess.onRemoteClipboard = { [weak self] hash, kind, text, mime, imgB64 in
+        sess.onRemoteClipboard = { [weak self, weak sess] hash, kind, text, mime, imgB64 in
+            guard sess?.clipboardSyncEnabled == true else { return }
             self?.clipboardSync.applyRemoteClipboard(
                 hash: hash,
                 clipKind: kind,
@@ -967,12 +994,14 @@ final class AppState: ObservableObject {
                 imageBase64: imgB64
             )
         }
-        sess.onRemoteClipboardFile = { [weak self] url in
+        sess.onRemoteClipboardFile = { [weak self, weak sess] url in
+            guard sess?.clipboardSyncEnabled == true else { return }
             self?.enqueueClipboardFile(url)
         }
         sess.onBeforePasteShortcut = { [weak self] in
             self?.clipboardSync.syncNowIfChanged()
         }
+        sess.makeSwitchOffer = { [weak self] in self?.makeHostSwitchOffer() }
         sess.onPresentNotification = { [weak self] srcSess, bid, appTitle, title, subtitle, body, icon in
             guard let self else { return }
             let rawAppName = srcSess.remoteApps.first(where: { $0.bundle_id == bid })?.name ?? ""
@@ -1395,6 +1424,8 @@ final class AppState: ObservableObject {
     }
 
     func stopHostService() async {
+        if hostLockOnDisconnect { _ = DesktopSessionAction.lockScreen() }
+        resetHostDesktopActions()
         captureSchemeTask?.cancel()
         captureManager.useVirtualDisplayMode = false
         await captureManager.stopAll()
@@ -1571,6 +1602,246 @@ final class AppState: ObservableObject {
         inputInjector.setVirtualDisplayID(0)
         virtualDisplayManager.destroyVirtualDisplay()
         statusLog = L10n.t("log.virtual_display_destroyed")
+    }
+
+    private var hostLockOnDisconnect = false
+    private var hostChat: DesktopSessionChat?
+    private let hostDesktopVoice = DesktopVoiceSession()
+    private var sessionCreatedVirtualDisplay = false
+    private var hostDesktopSessionGeneration = 0
+    private var hostInputBlocked = false
+    private var hostPrivacyChanging = false
+
+    private func resetHostDesktopActions() {
+        hostDesktopSessionGeneration += 1
+        hostLockOnDisconnect = false
+        hostChat?.reset()
+        hostChat = nil
+        hostDesktopVoice.stop()
+        hostInputBlocked = false
+        LocalInputBlocker.stop()
+        PrivacyScreenController.hide()
+        if sessionCreatedVirtualDisplay, captureScheme != .virtualDisplay {
+            virtualDisplayManager.destroyVirtualDisplay()
+        }
+        sessionCreatedVirtualDisplay = false
+    }
+
+    private func handleHostDesktopAction(_ event: ControlEventMessage) async {
+        guard isHostRunning, let action = event.action_kind else { return }
+        switch action {
+        case .query:
+            var capabilities = DesktopSessionAction.chat.capability | DesktopSessionAction.restart.capability
+                | DesktopSessionAction.voice.capability | DesktopSessionAction.switchSides.capability
+            if SoftwareVideoCodecEnvironment.isAvailable { capabilities |= DesktopSessionAction.vp9Capability }
+            if AXIsProcessTrusted() {
+                capabilities |= DesktopSessionAction.lock.capability | DesktopSessionAction.lockOnDisconnect.capability
+                    | DesktopSessionAction.blockLocalInput.capability | DesktopSessionAction.privacy.capability
+            }
+            if captureScheme != .virtualDisplay { capabilities |= DesktopSessionAction.virtualDisplay.capability }
+            hostBridge.sendDesktopAction(.capabilities, capabilities: capabilities)
+        case .chat:
+            guard let text = event.action_text, !text.isEmpty else { return }
+            if hostChat == nil {
+                let chat = DesktopSessionChat()
+                chat.onSend = { [weak self] in self?.hostBridge.sendDesktopAction(.chat, text: $0) == true }
+                hostChat = chat
+            }
+            hostChat?.receive(text)
+        case .voice, .voiceResponse:
+            await hostDesktopVoice.handle(action, enabled: event.action_enabled == true, bridge: hostBridge)
+        case .switchSides:
+            acceptHostSwitchOffer(event.action_text ?? "")
+        case .blockLocalInput:
+            if event.action_enabled == true {
+                hostInputBlocked = startHostInputBlocker()
+                if !hostInputBlocked { hostBridge.sendDesktopAction(.result, text: "Local input could not be blocked.") }
+            } else {
+                hostInputBlocked = false
+                if !PrivacyScreenController.shared.isVisible { LocalInputBlocker.stop() }
+            }
+            hostBridge.sendDesktopAction(.blockLocalInput, enabled: hostInputBlocked)
+        case .privacy:
+            await setHostPrivacyScreen(event.action_enabled == true)
+        case .lock:
+            if !DesktopSessionAction.lockScreen() {
+                hostBridge.sendDesktopAction(.result, text: "Accessibility permission is required to lock the screen.")
+            }
+        case .restart:
+            var error: NSDictionary?
+            NSAppleScript(source: "tell application \"System Events\" to restart")?.executeAndReturnError(&error)
+            if let error {
+                hostBridge.sendDesktopAction(.result, text: error[NSAppleScript.errorMessage] as? String ?? "Restart failed.")
+            }
+        case .lockOnDisconnect:
+            hostLockOnDisconnect = event.action_enabled == true && AXIsProcessTrusted()
+            hostBridge.sendDesktopAction(.lockOnDisconnect, enabled: hostLockOnDisconnect)
+        case .virtualDisplay:
+            guard captureScheme != .virtualDisplay, !changingHostDisplay else { return }
+            changingHostDisplay = true
+            defer { changingHostDisplay = false }
+            if event.action_enabled == true {
+                let hadDisplay = virtualDisplayManager.displayID != 0
+                if await virtualDisplayManager.ensureVirtualDisplayReady() {
+                    sessionCreatedVirtualDisplay = sessionCreatedVirtualDisplay || !hadDisplay
+                } else {
+                    hostBridge.sendDesktopAction(.result, text: "Virtual display could not be created.")
+                }
+            } else if sessionCreatedVirtualDisplay {
+                if captureManager.isSharingFullDesktop, captureManager.desktopDisplayID == virtualDisplayManager.displayID,
+                   !(await captureManager.selectDesktopDisplay(CGMainDisplayID())) {
+                    hostBridge.sendDesktopAction(.result, text: "Could not return to the main display.")
+                    return
+                }
+                virtualDisplayManager.destroyVirtualDisplay()
+                sessionCreatedVirtualDisplay = false
+            }
+            hostBridge.sendDesktopAction(.virtualDisplay, enabled: sessionCreatedVirtualDisplay)
+            publishHostDisplays()
+        case .capabilities, .result, .switchSidesComplete:
+            break
+        }
+    }
+
+    private func startHostInputBlocker() -> Bool {
+        LocalInputBlocker.shared.onEmergencyExit = { [weak self] in
+            guard let self else { return }
+            self.hostInputBlocked = false
+            self.hostBridge.sendDesktopAction(.blockLocalInput)
+            PrivacyScreenController.hide()
+            Task { @MainActor in await self.setHostPrivacyScreen(false) }
+        }
+        guard LocalInputBlocker.start() else { return false }
+        statusLog = L10n.current == .zhHans ? "本机连按三次 Esc 可恢复控制。" : "Press Esc three times locally to restore control."
+        return true
+    }
+
+    private func setHostPrivacyScreen(_ enabled: Bool) async {
+        guard !hostPrivacyChanging else { return }
+        hostPrivacyChanging = true
+        defer { hostPrivacyChanging = false }
+        let generation = hostDesktopSessionGeneration
+        if enabled {
+            guard startHostInputBlocker() else {
+                hostBridge.sendDesktopAction(.result, text: "Privacy mode requires Accessibility permission.")
+                return
+            }
+            let overlays = PrivacyScreenController.show(on: NSScreen.screens)
+            let captureUpdated = !overlays.isEmpty ? await captureManager.setPrivacyOverlayIDs(overlays) : false
+            if !captureUpdated || generation != hostDesktopSessionGeneration || !LocalInputBlocker.shared.isBlocking {
+                PrivacyScreenController.hide()
+                _ = await captureManager.setPrivacyOverlayIDs([])
+                if !hostInputBlocked { LocalInputBlocker.stop() }
+                if generation == hostDesktopSessionGeneration {
+                    hostBridge.sendDesktopAction(.result, text: "Privacy overlays could not be excluded from capture.")
+                }
+            }
+        } else {
+            PrivacyScreenController.hide()
+            _ = await captureManager.setPrivacyOverlayIDs([])
+            if !hostInputBlocked { LocalInputBlocker.stop() }
+        }
+        guard generation == hostDesktopSessionGeneration else { return }
+        hostBridge.sendDesktopAction(.privacy, enabled: PrivacyScreenController.shared.isVisible)
+    }
+
+    private func makeHostSwitchOffer() -> DesktopSwitchOffer? {
+        guard isHostRunning, let identity = hostBridge.getIdentitySnapshot(), !identity.host_ticket.isEmpty else {
+            statusLog = L10n.current == .zhHans ? "请先开启本机被控服务并确认设备已上线。" : "Enable Host Mode and wait for this device to come online first."
+            return nil
+        }
+        return DesktopSwitchOffer(target: identity.host_ticket)
+    }
+
+    private func acceptHostSwitchOffer(_ text: String) {
+        guard let offer = try? JSONDecoder().decode(DesktopSwitchOffer.self, from: Data(text.utf8)),
+              UUID(uuidString: offer.nonce) != nil, !offer.target.isEmpty else { return }
+        let generation = hostDesktopSessionGeneration
+        let chinese = L10n.current == .zhHans || L10n.current == .zhHant
+        let alert = NSAlert()
+        alert.messageText = chinese ? "交换控制方向？" : "Switch control direction?"
+        alert.informativeText = chinese ? "输入当前对端的连接密码。反向连接成功后，当前会话会断开。" : "Enter the peer’s connection password. The current session closes when the reverse connection succeeds."
+        let password = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        alert.accessoryView = password
+        alert.addButton(withTitle: chinese ? "取消" : "Cancel")
+        alert.addButton(withTitle: chinese ? "连接" : "Connect")
+        NSApp.activate(ignoringOtherApps: true)
+        let accepted = alert.runModal() == .alertSecondButtonReturn
+        guard generation == hostDesktopSessionGeneration else { return }
+        guard accepted, !password.stringValue.isEmpty else {
+            hostBridge.sendDesktopAction(.switchSidesComplete, text: offer.nonce)
+            return
+        }
+        let device = ManagedRemoteDevice(id: UUID().uuidString, alias: "", target: offer.target,
+                                         port: 39481, savedPassword: "", groupTag: "", isFavorite: false,
+                                         remoteDeviceID: "", deviceCode: "", notes: "", lastConnectedMs: 0)
+        let session = ensureSession(for: device)
+        session.bridge.setWanConfig(currentWanConfigModel())
+        selectedSessionID = session.id
+        session.connect(password: password.stringValue, autoOpenDesktop: true)
+        session.onSwitchSidesConnected = { [weak self] in
+            guard let self, self.hostDesktopSessionGeneration == generation else { return }
+            self.hostBridge.sendDesktopAction(.switchSidesComplete, enabled: true, text: offer.nonce)
+        }
+    }
+
+    private func publishHostDisplays() {
+        let selectedDisplayID = captureManager.isSharingAllDisplays
+            ? HostDesktopWindowIDs.allDisplays
+            : captureManager.desktopDisplayID
+        let topology = HostDisplayCatalog.snapshot(selectedDisplayID: selectedDisplayID,
+                                                   virtualDisplayManager: virtualDisplayManager)
+        hostBridge.sendDisplayTopology(topology)
+    }
+
+    private var changingHostDisplay = false
+
+    private func selectHostDisplay(_ id: UInt32, width: UInt32, height: UInt32, refresh: UInt32, hiDPI: Bool) async {
+        guard isHostRunning, !changingHostDisplay, captureManager.isSharingFullDesktop else {
+            hostBridge.sendDisplaySelectionResult(HostDisplayCatalog.failure("Display is unavailable", displayID: id))
+            return
+        }
+        changingHostDisplay = true
+        defer { changingHostDisplay = false }
+
+        if id == HostDesktopWindowIDs.allDisplays {
+            if await captureManager.selectAllDisplays() {
+                hostBridge.sendDisplaySelectionResult(
+                    HostDisplayCatalog.allDisplaysResult(
+                        primaryDisplayID: captureManager.desktopDisplayID,
+                        virtualDisplayManager: virtualDisplayManager
+                    )
+                )
+            } else {
+                hostBridge.sendDisplaySelectionResult(
+                    HostDisplayCatalog.failure("All displays capture could not start", displayID: id)
+                )
+            }
+            publishHostDisplays()
+            return
+        }
+
+        guard HostDisplayCatalog.activeDisplayIDs().contains(id) else {
+            hostBridge.sendDisplaySelectionResult(HostDisplayCatalog.failure("Display is unavailable", displayID: id))
+            return
+        }
+        let previousMode = CGDisplayCopyDisplayMode(id)
+        let changesMode = width != 0 || height != 0 || refresh != 0
+        if changesMode {
+            guard let mode = HostDisplayCatalog.findMode(displayID: id, widthPT: width, heightPT: height,
+                                                        refreshHz: refresh, hidpi: hiDPI),
+                  CGDisplaySetDisplayMode(id, mode, nil) == .success else {
+                hostBridge.sendDisplaySelectionResult(HostDisplayCatalog.failure("Display mode is unavailable", displayID: id))
+                return
+            }
+        }
+        if await captureManager.selectDesktopDisplay(id) {
+            hostBridge.sendDisplaySelectionResult(HostDisplayCatalog.result(displayID: id, virtualDisplayManager: virtualDisplayManager))
+        } else {
+            if changesMode, let previousMode { _ = CGDisplaySetDisplayMode(id, previousMode, nil) }
+            hostBridge.sendDisplaySelectionResult(HostDisplayCatalog.failure("Display capture could not start", displayID: id))
+        }
+        publishHostDisplays()
     }
 
     private func enqueueClipboardFile(_ fileURL: URL) {

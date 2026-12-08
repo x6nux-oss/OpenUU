@@ -1,6 +1,7 @@
 import AppKit
 @preconcurrency import AVFoundation
 import CoreMedia
+import CoreImage
 import Foundation
 
 struct VideoStreamTelemetry: Sendable {
@@ -233,6 +234,29 @@ final class VideoDisplayRenderer: @unchecked Sendable {
         sbRenderer = displayLayer.sampleBufferRenderer
         if let tb = controlTimebase {
             displayLayer.controlTimebase = tb
+        }
+    }
+
+    /// Copies the frame currently presented by the VideoToolbox renderer for local screenshot actions.
+    func makeSnapshotImage() async -> CGImage? {
+        guard let pixelBuffer = await copyDisplayedPixelBuffer() else { return nil }
+        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        return context.createCGImage(image, from: image.extent)
+    }
+
+    /// 返回渲染器当前展示的像素缓冲（已持有）。
+    /// 会话录像使用它录制用户实际看到的画面。
+    func copyDisplayedPixelBuffer() async -> CVPixelBuffer? {
+        await withCheckedContinuation { continuation in
+            renderQueue.async {
+                guard #available(macOS 14.4, *),
+                      let pixelBuffer = self.sbRenderer?.displayedPixelBuffer() else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: pixelBuffer)
+            }
         }
     }
 

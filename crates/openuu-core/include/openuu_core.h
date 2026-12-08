@@ -206,6 +206,19 @@ int32_t openuu_send_stream_quality_with_codecs(
     bool prefer_444
 );
 
+int32_t openuu_send_stream_quality_with_preference(
+    OpenUURuntime *rt,
+    uint32_t quality_mode,
+    uint32_t max_long_edge,
+    uint32_t max_fps,
+    uint32_t max_bitrate_kbps,
+    bool prefer_hevc,
+    bool hevc_unsupported,
+    bool supports_vp9,
+    bool prefer_444,
+    uint32_t preferred_codec
+);
+
 /// Send one receiver-side feedback sample (Client -> Host). Values are clamped by the core.
 int32_t openuu_send_video_feedback(
     OpenUURuntime *rt,
@@ -276,6 +289,37 @@ int32_t openuu_send_cursor_update(
 int32_t openuu_send_window_topology_json(
     OpenUURuntime *rt,
     const char *windows_json
+);
+
+/// Request Host display topology (Client -> Host).
+int32_t openuu_request_display_list(OpenUURuntime *rt);
+
+int32_t openuu_send_desktop_action(OpenUURuntime *rt, int32_t kind, bool enabled,
+                                   const char *text_utf8, uint32_t capabilities);
+
+/// Send Host display topology as one JSON object (Host -> Client).
+/// Format: {"displays":[...],"selected_display_id":1,"capabilities":{...}}
+int32_t openuu_send_display_topology_json(
+    OpenUURuntime *rt,
+    const char *topology_json
+);
+
+/// Select a Host display and optionally request a logical resolution (Client -> Host).
+/// Pass 0 for width_pt/height_pt/refresh_hz to keep the current value.
+int32_t openuu_send_select_display(
+    OpenUURuntime *rt,
+    uint32_t display_id,
+    uint32_t width_pt,
+    uint32_t height_pt,
+    uint32_t refresh_hz,
+    bool hidpi
+);
+
+/// Send the Host's display selection result as one JSON object (Host -> Client).
+/// Format: {"ok":true,"error":"","display_id":1,"width_pt":1920,"height_pt":1080,"pixel_width":3840,"pixel_height":2160,"hidpi":true}
+int32_t openuu_send_display_selection_result_json(
+    OpenUURuntime *rt,
+    const char *result_json
 );
 
 /// Request Host to resize a specific remote window to logical `(width, height)` (Client -> Host).

@@ -1788,13 +1788,14 @@ OPENUU_MEDIA_API void openuu_dxgi_capturer_destroy(OpenUUDxgiCapturer *cap) {
     delete cap;
 }
 
-OPENUU_MEDIA_API int32_t openuu_dxgi_capturer_grab_bgra(
+OPENUU_MEDIA_API int32_t openuu_dxgi_capturer_grab_bgra_with_options(
     OpenUUDxgiCapturer *cap,
     int32_t dst_width,
     int32_t dst_height,
     uint8_t *out_bgra,
     int32_t out_stride,
-    uint64_t *out_frame_hash
+    uint64_t *out_frame_hash,
+    int32_t allow_gdi_fallback
 ) {
     if (!cap || !out_bgra || dst_width < 2 || dst_height < 2) return -1;
     const int targetStride = out_stride >= dst_width * 4 ? out_stride : (dst_width * 4);
@@ -1903,6 +1904,8 @@ OPENUU_MEDIA_API int32_t openuu_dxgi_capturer_grab_bgra(
         }
     }
 
+    if (!allow_gdi_fallback) return -11;
+
     // Reliable GDI fallback on the synced input desktop (also renders LogonUI / UAC cleanly as SYSTEM).
     HDC screenDC = GetDC(nullptr);
     if (!screenDC) return -2;
@@ -1950,6 +1953,15 @@ OPENUU_MEDIA_API int32_t openuu_dxgi_capturer_grab_bgra(
     if (memDC) DeleteDC(memDC);
     ReleaseDC(nullptr, screenDC);
     return rc;
+}
+
+OPENUU_MEDIA_API int32_t openuu_dxgi_capturer_grab_bgra(
+    OpenUUDxgiCapturer *cap, int32_t dst_width, int32_t dst_height,
+    uint8_t *out_bgra, int32_t out_stride, uint64_t *out_frame_hash
+) {
+    return openuu_dxgi_capturer_grab_bgra_with_options(
+        cap, dst_width, dst_height, out_bgra, out_stride, out_frame_hash, 1
+    );
 }
 
 // ============================================================================
@@ -2705,3 +2717,5 @@ OPENUU_MEDIA_API void openuu_waveout_destroy(OpenUUWaveOutPlayer *player) {
 }
 
 } // extern "C"
+
+#include "openuu_win_recorder.cpp"

@@ -53,6 +53,12 @@ public sealed class ServiceHostWorker : IDisposable
     private bool _clientRequestedAudioEnabled = true;
     private bool? _clientRequestedMuteHost;
 
+    private bool _hostLockOnDisconnect;
+    private DesktopSessionChat? _hostDesktopChat;
+    private readonly DesktopVoiceSession _hostDesktopVoice = new();
+    private readonly LocalInputGuard _localInputGuard = new();
+    private PrivacyShield? _hostPrivacyShield;
+
     private CancellationTokenSource? _cts;
     private EventWaitHandle? _stopEvent;
     private DispatcherTimer? _identityRefreshTimer;
@@ -129,6 +135,7 @@ public sealed class ServiceHostWorker : IDisposable
             ServiceHostConfigStore.Save(_configPath, _cfg);
         }
 
+        SetupDesktopSessionActions();
         SetupManagers();
         SetupHostCallbacks();
     }
@@ -201,9 +208,15 @@ public sealed class ServiceHostWorker : IDisposable
         };
         _captureManager.OnTopologyChanged = items =>
         {
+            if (_hostPrivacyShield?.IsActive == true && !_captureManager.PrivacyCaptureSupported)
+                _hostPrivacyShield.Stop();
+            PublishDesktopCapabilities();
             _activeStreamCount = items.Count;
             _hostBridge.SendWindowTopology(items);
         };
+        _captureManager.OnDisplayTopology = topology => _hostBridge.SendDisplayTopology(topology);
+        _captureManager.OnDesktopDisplayChanged = target =>
+            _inputInjector.SetDesktopDisplayGeometry(target.Left, target.Top, target.DpiScale);
         _captureManager.OnStatus = msg =>
         {
             _dispatcher.BeginInvoke(() => _lastStatusLog = L10n.F("host.log_prefix", msg));
@@ -259,6 +272,7 @@ public sealed class ServiceHostWorker : IDisposable
 
                 if (msg.StartsWith("client connected:", StringComparison.OrdinalIgnoreCase))
                 {
+                    ResetHostDesktopActions();
                     _clientRequestedAudioEnabled = true;
                     _clientRequestedMuteHost = null;
                     _captureManager.ClientQuality = new();
@@ -271,6 +285,8 @@ public sealed class ServiceHostWorker : IDisposable
                 }
                 else if (msg.Contains("disconnected", StringComparison.OrdinalIgnoreCase))
                 {
+                    if (_hostLockOnDisconnect) DesktopSessionChat.LockWorkStation();
+                    ResetHostDesktopActions();
                     _clientRequestedAudioEnabled = true;
                     _clientRequestedMuteHost = null;
                     _hostLinkBadge = "";
@@ -282,6 +298,11 @@ public sealed class ServiceHostWorker : IDisposable
                     StopAllStreams();
                 }
             });
+        };
+
+        _hostBridge.OnAudioFrame = packet =>
+        {
+            if ((packet.Flags & 0x04) != 0) _hostDesktopVoice.Receive(packet);
         };
 
         _hostBridge.OnControlEvent = evt =>
@@ -309,9 +330,29 @@ public sealed class ServiceHostWorker : IDisposable
                         MaxFps: (int)(evt.MaxFps ?? 0),
                         MaxBitrateKbps: (int)(evt.MaxBitrateKbps ?? 0),
                         PreferHevc: (evt.PreferHevc ?? false) && !hevcUnsupported,
-                        HevcUnsupported: hevcUnsupported
+                        HevcUnsupported: hevcUnsupported,
+                        PreferredCodec: evt.PreferredCodec ?? 0
                     );
                     _dispatcher.BeginInvoke(() => _captureManager.ClientQuality = cfg);
+                    break;
+                }
+                case "display_list_req":
+                {
+                    _dispatcher.BeginInvoke(() => _captureManager.PublishDisplayTopology());
+                    break;
+                }
+                case "select_display":
+                {
+                    uint displayId = evt.DisplayId ?? 0;
+                    uint widthPt = evt.WidthPt ?? 0;
+                    uint heightPt = evt.HeightPt ?? 0;
+                    uint refreshHz = evt.RefreshHz ?? 0;
+                    bool hiDpi = evt.HiDpi ?? false;
+                    _dispatcher.BeginInvoke(() =>
+                    {
+                        var selection = _captureManager.SelectDesktopDisplay(displayId, widthPt, heightPt, refreshHz, hiDpi);
+                        _hostBridge.SendDisplaySelectionResult(selection.Result);
+                    });
                     break;
                 }
                 case "congestion_hint":
@@ -357,6 +398,9 @@ public sealed class ServiceHostWorker : IDisposable
                     });
                     break;
                 }
+                case "desktop_action":
+                    _dispatcher.BeginInvoke(() => HandleHostDesktopAction(evt));
+                    break;
                 case "clipboard_sync":
                 {
                     _dispatcher.BeginInvoke(() =>
@@ -391,9 +435,24 @@ public sealed class ServiceHostWorker : IDisposable
         };
     }
 
+    private void SetupDesktopSessionActions()
+    {
+        _hostDesktopVoice.OnCaptureChanged = SyncAudioPreferences;
+        _localInputGuard.OnStateChanged = active => _dispatcher.BeginInvoke(() =>
+            _hostBridge.SendDesktopAction(DesktopSessionAction.BlockLocalInput, enabled: active));
+        _hostPrivacyShield = new PrivacyShield(() => _captureManager.PrivacyCaptureSupported)
+        {
+            OnStateChanged = active => _dispatcher.BeginInvoke(() =>
+            {
+                _captureManager.SetPrivacyCaptureActive(active);
+                _hostBridge.SendDesktopAction(DesktopSessionAction.Privacy, enabled: active);
+            }),
+        };
+    }
+
     private void SyncAudioPreferences()
     {
-        bool effectiveEnabled = _cfg.RemoteAudioEnabled && _clientRequestedAudioEnabled;
+        bool effectiveEnabled = _cfg.RemoteAudioEnabled && _clientRequestedAudioEnabled && !_hostDesktopVoice.IsActive;
         bool effectiveMuteHost = _clientRequestedMuteHost ?? _cfg.MuteHostAudioDuringRemote;
         _captureManager.SetAudioPreferences(effectiveEnabled, effectiveMuteHost);
     }
@@ -430,6 +489,7 @@ public sealed class ServiceHostWorker : IDisposable
     private void StopHostInternal()
     {
         if (!_isHostRunning) return;
+        ResetHostDesktopActions();
         _captureManager.StopAll();
         _notificationMonitor.Stop();
         _clipboardSync.Stop();
@@ -443,6 +503,137 @@ public sealed class ServiceHostWorker : IDisposable
         _lastStatusLog = L10n.T("state.host_stopped");
         OpenUULogger.Shared.Info("SERVICE", "Host stopped.");
     }
+
+    private void ResetHostDesktopActions()
+    {
+        _hostLockOnDisconnect = false;
+        try { _hostDesktopChat?.Close(); } catch { }
+        _hostDesktopChat = null;
+        _hostDesktopVoice.Stop();
+        _localInputGuard.Stop();
+        _hostPrivacyShield?.Stop();
+        _captureManager.SetPrivacyCaptureActive(false);
+    }
+
+    private void HandleHostDesktopAction(ControlEventMessage evt)
+    {
+        if (!_isHostRunning || evt.ActionKind is not { } action) return;
+        switch (action)
+        {
+            case DesktopSessionAction.Query:
+                PublishDesktopCapabilities();
+                break;
+            case DesktopSessionAction.Chat when !string.IsNullOrEmpty(evt.ActionText):
+                if (!IsInteractiveSession)
+                {
+                    SendDesktopActionUnavailable("Session chat is unavailable in a non-interactive service session.");
+                    break;
+                }
+                _hostDesktopChat ??= new DesktopSessionChat(
+                    text => _hostBridge.SendDesktopAction(DesktopSessionAction.Chat, text: text));
+                _hostDesktopChat.Receive(evt.ActionText);
+                break;
+            case DesktopSessionAction.Voice:
+            case DesktopSessionAction.VoiceResponse:
+                if (!IsInteractiveSession)
+                {
+                    _hostBridge.SendDesktopAction(action, enabled: false);
+                    break;
+                }
+                _hostDesktopVoice.Handle(action, evt.ActionEnabled == true, _hostBridge);
+                break;
+            case DesktopSessionAction.BlockLocalInput:
+                if (!IsInteractiveSession)
+                {
+                    _hostBridge.SendDesktopAction(action, enabled: false);
+                    break;
+                }
+                if (evt.ActionEnabled == true)
+                {
+                    if (!_localInputGuard.Start())
+                        SendDesktopActionUnavailable("Local input could not be blocked.");
+                    else _lastStatusLog = $"{HostSessionEscape.HotkeyLabel} — restore local input";
+                }
+                else _localInputGuard.Stop();
+                _hostBridge.SendDesktopAction(action, enabled: _localInputGuard.IsActive);
+                break;
+            case DesktopSessionAction.Privacy:
+                if (!IsInteractiveSession)
+                {
+                    _hostBridge.SendDesktopAction(action, enabled: false);
+                    break;
+                }
+                if (evt.ActionEnabled == true)
+                {
+                    _captureManager.SetPrivacyCaptureActive(true);
+                    if (_hostPrivacyShield?.Start() != true)
+                    {
+                        _captureManager.SetPrivacyCaptureActive(false);
+                        SendDesktopActionUnavailable("Privacy mode is unavailable for the current capture.");
+                    }
+                }
+                else
+                {
+                    _hostPrivacyShield?.Stop();
+                    _captureManager.SetPrivacyCaptureActive(false);
+                }
+                _hostBridge.SendDesktopAction(action, enabled: _hostPrivacyShield?.IsActive == true);
+                break;
+            case DesktopSessionAction.Lock:
+                if (!DesktopSessionChat.LockWorkStation())
+                    SendDesktopActionUnavailable("The desktop could not be locked.");
+                break;
+            case DesktopSessionAction.LockOnDisconnect:
+                _hostLockOnDisconnect = evt.ActionEnabled == true;
+                _hostBridge.SendDesktopAction(DesktopSessionAction.LockOnDisconnect, enabled: _hostLockOnDisconnect);
+                break;
+            case DesktopSessionAction.Restart:
+                _ = RestartDesktopAsync();
+                break;
+            case DesktopSessionAction.SwitchSides:
+                SendDesktopActionUnavailable("Switching control direction is unavailable in service host mode.");
+                break;
+        }
+    }
+
+    private void PublishDesktopCapabilities()
+    {
+        uint capabilities = DesktopSessionChat.Capability(DesktopSessionAction.Lock) |
+            DesktopSessionChat.Capability(DesktopSessionAction.LockOnDisconnect) |
+            DesktopSessionChat.Capability(DesktopSessionAction.Restart);
+        if (IsInteractiveSession)
+        {
+            capabilities |= DesktopSessionChat.Capability(DesktopSessionAction.Chat) |
+                DesktopSessionChat.Capability(DesktopSessionAction.Voice) |
+                DesktopSessionChat.Capability(DesktopSessionAction.BlockLocalInput);
+            if (_captureManager.PrivacyCaptureSupported)
+                capabilities |= DesktopSessionChat.Capability(DesktopSessionAction.Privacy);
+        }
+        _hostBridge.SendDesktopAction(DesktopSessionAction.Capabilities, capabilities: capabilities);
+    }
+
+    private async Task RestartDesktopAsync()
+    {
+        try
+        {
+            using var process = Process.Start(new ProcessStartInfo(
+                Path.Combine(Environment.SystemDirectory, "shutdown.exe"), "/r /t 0")
+                { CreateNoWindow = true, UseShellExecute = false });
+            if (process != null)
+            {
+                await process.WaitForExitAsync();
+                if (process.ExitCode == 0) return;
+            }
+        }
+        catch (System.ComponentModel.Win32Exception) { }
+        SendDesktopActionUnavailable("The desktop could not be restarted.");
+    }
+
+    private void SendDesktopActionUnavailable(string text) =>
+        _hostBridge.SendDesktopAction(DesktopSessionAction.Result, text: text);
+
+    // Session 0 没有交互桌面，聊天、语音、隐私遮挡等 UI 只能在用户会话中启用。
+    private bool IsInteractiveSession => _sessionId > 0;
 
     private void StopAllStreams()
     {
@@ -894,6 +1085,9 @@ public sealed class ServiceHostWorker : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        ResetHostDesktopActions();
+        _localInputGuard.Dispose();
+        _hostPrivacyShield?.Dispose();
         try { _cts?.Cancel(); } catch { }
         _identityRefreshTimer?.Stop();
         _captureManager.Dispose();

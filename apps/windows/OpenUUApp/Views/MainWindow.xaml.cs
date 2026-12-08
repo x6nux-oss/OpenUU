@@ -14,7 +14,7 @@ using OpenUU.Shared;
 
 public partial class MainWindow : Window
 {
-    public const string GithubRepoUrl = "https://github.com/onekb/OpenUU";
+    public const string GithubRepoUrl = "https://github.com/x6nux-oss/OpenUU";
     public static string SelfHostAiPrompt => L10n.T("net.selfhost_prompt");
 
     private const string FilterAll = "__all__";

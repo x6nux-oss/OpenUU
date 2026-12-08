@@ -203,7 +203,7 @@ internal static class L10nStrings_ko
         ["net.logs_title"] = "실시간 진단 로그",
         ["net.copy_report"] = "진단 보고서 복사",
         ["net.open_log_dir"] = "로그 폴더 열기",
-        ["net.selfhost_prompt"] = "프라이빗 OpenUU WAN 시그널링(Coord) 및 통과 릴레이(Relay) 서버를 배포해 주세요.\n저장소: https://github.com/onekb/OpenUU (먼저 deploy/ 디렉터리와 README.md를 확인해 주세요).\n\n요구 사항:\n1. VPS 배포는 `deploy/docker-compose.yml`, `deploy/Dockerfile.coord`, `deploy/Caddyfile`을 따르고, 공인 IP 비노출 배포는 `deploy/cloudflare-worker` 및 `deploy/cloudflare-relay-worker`(Cloudflare Workers + D1 + Tunnel)를 따라 주세요.\n2. 변경 전 내 서버 SSH 정보와 Coord / Relay 서브도메인 DNS 레코드(또는 자체 서명 IP / Cloudflare 모드)를 먼저 확인해 주세요.\n3. 서비스를 빌드·시작하고 HTTPS 인증서 발급, 필수 포트(TCP 80/443, UDP 443/3478/7842) 개방, 릴레이 Bearer Token 설정을 완료한 뒤 `/health` 정상 응답을 검증해 주세요.\n4. 완료 후 OpenUU의 「네트워크 및 로그」 탭에 붙여넣을 세 가지 값(시그널링 Coord URL, 통과/릴레이 Relay URL, 릴레이 인증 Token)을 출력해 주세요.",
+        ["net.selfhost_prompt"] = "프라이빗 OpenUU WAN 시그널링(Coord) 및 통과 릴레이(Relay) 서버를 배포해 주세요.\n저장소: https://github.com/x6nux-oss/OpenUU (먼저 deploy/ 디렉터리와 README.md를 확인해 주세요).\n\n요구 사항:\n1. VPS 배포는 `deploy/docker-compose.yml`, `deploy/Dockerfile.coord`, `deploy/Caddyfile`을 따르고, 공인 IP 비노출 배포는 `deploy/cloudflare-worker` 및 `deploy/cloudflare-relay-worker`(Cloudflare Workers + D1 + Tunnel)를 따라 주세요.\n2. 변경 전 내 서버 SSH 정보와 Coord / Relay 서브도메인 DNS 레코드(또는 자체 서명 IP / Cloudflare 모드)를 먼저 확인해 주세요.\n3. 서비스를 빌드·시작하고 HTTPS 인증서 발급, 필수 포트(TCP 80/443, UDP 443/3478/7842) 개방, 릴레이 Bearer Token 설정을 완료한 뒤 `/health` 정상 응답을 검증해 주세요.\n4. 완료 후 OpenUU의 「네트워크 및 로그」 탭에 붙여넣을 세 가지 값(시그널링 Coord URL, 통과/릴레이 Relay URL, 릴레이 인증 Token)을 출력해 주세요.",
         ["log.debug"] = "전체 (DEBUG+)",
         ["log.info"] = "일반 (INFO+)",
         ["log.warn"] = "경고 (WARN+)",

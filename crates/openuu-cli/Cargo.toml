@@ -3,6 +3,7 @@ name = "openuu-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 openuu-core = { path = "../openuu-core" }

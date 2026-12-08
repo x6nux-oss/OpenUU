@@ -333,11 +333,12 @@ public sealed unsafe class OpenUUBridge : IDisposable
         bool preferHevc = false,
         bool hevcUnsupported = false,
         bool supportsVp9 = false,
-        bool prefer444 = false
+        bool prefer444 = false,
+        uint preferredCodec = 0
     )
     {
         if (_disposed || _runtime == IntPtr.Zero) return;
-        OpenUUNativeMethods.openuu_send_stream_quality_with_codecs(
+        OpenUUNativeMethods.openuu_send_stream_quality_with_preference(
             _runtime,
             qualityMode,
             maxLongEdge,
@@ -346,7 +347,8 @@ public sealed unsafe class OpenUUBridge : IDisposable
             preferHevc && !hevcUnsupported,
             hevcUnsupported,
             supportsVp9,
-            prefer444 && supportsVp9
+            prefer444 && supportsVp9,
+            preferredCodec
         );
     }
 
@@ -517,6 +519,40 @@ public sealed unsafe class OpenUUBridge : IDisposable
     {
         if (_disposed || _runtime == IntPtr.Zero) return;
         OpenUUNativeMethods.openuu_request_app_list(_runtime);
+    }
+
+    public void RequestDisplayList()
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return;
+        OpenUUNativeMethods.openuu_request_display_list(_runtime);
+    }
+
+    public bool SendDesktopAction(DesktopSessionAction kind, bool enabled = false, string text = "", uint capabilities = 0)
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return false;
+        fixed (byte* ptr = ToNullTerminatedUtf8(text))
+            return OpenUUNativeMethods.openuu_send_desktop_action(_runtime, kind, enabled, ptr, capabilities) == 0;
+    }
+
+    public void SendDisplayTopology(RemoteDisplayTopology topology)
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return;
+        fixed (byte* json = ToNullTerminatedUtf8(JsonSerializer.Serialize(topology, WireJsonOptions)))
+            OpenUUNativeMethods.openuu_send_display_topology_json(_runtime, json);
+    }
+
+    public void SendDisplaySelectionResult(RemoteDisplaySelectionResult result)
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return;
+        fixed (byte* json = ToNullTerminatedUtf8(JsonSerializer.Serialize(result, WireJsonOptions)))
+            OpenUUNativeMethods.openuu_send_display_selection_result_json(_runtime, json);
+    }
+
+    public void SelectDisplay(uint id, RemoteDisplayMode? mode = null)
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return;
+        OpenUUNativeMethods.openuu_send_select_display(
+            _runtime, id, mode?.Width ?? 0, mode?.Height ?? 0, mode?.RefreshHz ?? 0, mode?.HiDpi ?? false);
     }
 
     public void SendAppList(IReadOnlyList<RemoteAppSummary> apps)

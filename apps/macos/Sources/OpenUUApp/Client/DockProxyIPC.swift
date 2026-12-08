@@ -111,6 +111,9 @@ struct ParentToProxyControl: Codable, Sendable {
         case cursorUpdate
         case setDebugHUD
         case setVideoPreferences
+        case setClipboardSync
+        case setDisplayTopology
+        case desktopCapabilities
         case setAudioMuted
         case setWanJitterMode
         case setLanguage
@@ -141,6 +144,11 @@ struct ParentToProxyControl: Codable, Sendable {
     var debugHUDPosition: VideoHUDPosition? = nil
     var streamQuality: ClientStreamQuality? = nil
     var prefersChroma444: Bool? = nil
+    var clipboardSyncEnabled: Bool? = nil
+    var displayTopology: HostDisplayTopology? = nil
+    var preferredCodec: UInt32? = nil
+    var desktopCapabilities: UInt32? = nil
+    var desktopActionState: UInt32? = nil
 }
 
 struct ProxyToParentControl: Codable, Sendable {
@@ -156,6 +164,10 @@ struct ProxyToParentControl: Codable, Sendable {
         case toggleAudioMute
         case setDebugHUD
         case setVideoPreferences
+        case setClipboardSync
+        case selectDisplay
+        case openFullDesktop
+        case desktopAction
         case windowClosedByUser
         case cancelIncomingBlob
         case reopenRequested
@@ -194,6 +206,12 @@ struct ProxyToParentControl: Codable, Sendable {
     var debugHUDPosition: VideoHUDPosition? = nil
     var streamQuality: ClientStreamQuality? = nil
     var prefersChroma444: Bool? = nil
+    var clipboardSyncEnabled: Bool? = nil
+    var displayID: UInt32? = nil
+    var displayMode: HostDisplayModeInfo? = nil
+    var preferredCodec: UInt32? = nil
+    var desktopAction: DesktopSessionAction? = nil
+    var desktopActionEnabled: Bool? = nil
 }
 
 enum DockProxyWireCodec {

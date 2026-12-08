@@ -8,7 +8,7 @@
   <b>English</b> · <a href="./README.zh-CN.md">简体中文</a> · <a href="https://openuu.1kb.ren">Website</a>
 </p>
 
-> **Third-party fork.** `x6nux-oss/OpenUU` publishes its own desktop builds and update channels. The hosted website and web client linked here belong to the [upstream OpenUU project](https://github.com/onekb/OpenUU).
+> **Third-party fork.** `x6nux-oss/OpenUU` publishes its own desktop builds and update channels. The hosted website and web client linked here belong to the upstream OpenUU project.
 
 <p align="center">
   <b>Free, open-source remote desktop that can put a single app from another computer on your screen as a real window.</b>
@@ -17,7 +17,7 @@
 <p align="center">
   <a href="https://github.com/x6nux-oss/OpenUU/releases/latest"><img src="https://img.shields.io/github/v/release/x6nux-oss/OpenUU?style=flat-square&color=18181b&label=Release" alt="Latest Release" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-3f3f46?style=flat-square" alt="MIT License" /></a>
-  <a href="https://github.com/onekb/OpenUU/stargazers"><img src="https://img.shields.io/github/stars/onekb/OpenUU?style=flat-square&color=18181b" alt="GitHub Stars" /></a>
+  <a href="https://github.com/x6nux-oss/OpenUU/stargazers"><img src="https://img.shields.io/github/stars/x6nux-oss/OpenUU?style=flat-square&color=18181b" alt="GitHub Stars" /></a>
 </p>
 
 <p align="center">
@@ -175,7 +175,8 @@ Install `OpenUU-*-iOS-unsigned.ipa` with **AltStore**, **SideStore**, **Sideload
 - **macOS adaptive streaming.** Per-window send backlog and receiver feedback adjust bitrate, frame rate and resolution as congestion builds, then recover gradually. Bounded refresh retries improve the final static image. With a VP9-capable Mac host, macOS and Windows controllers support software VP9 fallback and can enable **True Color (4:4:4)** in the session to preserve colored text detail. VP9 uses more CPU and may reduce the achievable frame rate.
 - **macOS HiDPI supersampling.** Enable **HiDPI Supersampling** to capture a single window's native 2× Retina pixels and downsample on the host before encoding at 1× logical size. Use the **4K HiDPI** virtual display with a 1× monitor. Full desktop output is capped at 1080p while this setting is enabled. Quality and network conditions can lower the output resolution.
 - **Video stats.** The macOS and Windows controllers show FPS, bitrate, codec, resolution, and decode time on one line. Choose any of six positions along the top or bottom edge in **Security & Quality**.
-- **Remote window toolbar.** Move the pointer to the top edge to access full screen, fit to window, live quality, VP9 4:4:4, video stats, and audio controls.
+- **Remote window toolbar.** Move the pointer to the window edge to open the toolbar. It includes view-only mode, screenshots, recording, local zoom and sizing, keyboard shortcuts, mouse settings, and per-session clipboard sync. You can explicitly send clipboard text or files to the remote window.
+- **Desktop session controls.** In full desktop view, choose a monitor and one of its supported display modes or view all monitors. A macOS host opens a window for each monitor. A Windows host sends one combined desktop. The toolbar offers codec selection, chat, voice calls, lock and restart, local input blocking, and privacy mode according to the host’s capabilities. macOS hosts can create a virtual display for the session. Switching control direction requires Host Mode on the original controller and a separately authenticated reverse connection. Windows service mode supports the other applicable actions and currently omits role switching.
 - **10 languages and three update channels.** The four native clients and the website speak Simplified Chinese, Traditional Chinese, English, Japanese, Korean, German, Spanish, French, Portuguese (Brazil) and Russian, switchable without a restart. The Web Client is in Simplified Chinese and English. Pick **Stable**, **Beta** or **Dev** in Settings.
 - **End-to-end security.** TLS 1.3 with Ed25519 channel-bound authentication, a zero-knowledge PIN proof (WebRTC DTLS in the browser), lockout after repeated wrong passwords, trusted-device lists, and optional virtual display isolation.
 
@@ -293,7 +294,7 @@ For VP9 support in a local Windows build, install `libvpx:x64-windows-static` wi
 
 ## Feedback and License
 
-If OpenUU is useful to you, a Star on GitHub helps. Bug reports, platform requests (Linux, for example) and technical proposals are welcome in [Issues](https://github.com/onekb/OpenUU/issues). For security and supply-chain audit reasons, external pull requests aren't accepted (see [#5](https://github.com/onekb/OpenUU/issues/5)).
+If OpenUU is useful to you, a Star on GitHub helps. Bug reports, platform requests (Linux, for example) and technical proposals are welcome in [Issues](https://github.com/x6nux-oss/OpenUU/issues).
 
 Released under the [MIT License](./LICENSE).
 
@@ -301,10 +302,10 @@ Released under the [MIT License](./LICENSE).
 
 ## Star History
 
-<a href="https://www.star-history.com/#onekb/OpenUU&type=date">
+<a href="https://www.star-history.com/#x6nux-oss/OpenUU&type=date">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=onekb/OpenUU&type=date&theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=onekb/OpenUU&type=date" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=onekb/OpenUU&type=date" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=x6nux-oss/OpenUU&type=date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=x6nux-oss/OpenUU&type=date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=x6nux-oss/OpenUU&type=date" />
  </picture>
 </a>

@@ -354,7 +354,7 @@
       "footer.health_down_title": "暂时无法访问连接服务（/health）",
 
       "self_host_prompt": `请帮我部署一套私有的 OpenUU 跨网寻址（Coord）与打洞中继（Relay）服务器。
-开源仓库地址：https://github.com/onekb/OpenUU （请先拉取或阅读仓库下的 deploy/ 目录与 README.md）。
+开源仓库地址：https://github.com/x6nux-oss/OpenUU （请先拉取或阅读仓库下的 deploy/ 目录与 README.md）。
 
 部署要求：
 1. 云服务器方案请参考 \`deploy/docker-compose.yml\`、\`deploy/Dockerfile.coord\` 与 \`deploy/Caddyfile\`；零暴露公网 IP 方案请参考 \`deploy/cloudflare-worker\` 与 \`deploy/cloudflare-relay-worker\`（Cloudflare Workers + D1 + Tunnel）。
@@ -672,7 +672,7 @@
       "footer.health_down_title": "暫時無法存取連線服務（/health）",
 
       "self_host_prompt": `請幫我部署一套私有的 OpenUU 跨網尋址（Coord）與打洞中繼（Relay）伺服器。
-開源倉庫網址：https://github.com/onekb/OpenUU （請先拉取或閱讀倉庫下的 deploy/ 目錄與 README.md）。
+開源倉庫網址：https://github.com/x6nux-oss/OpenUU （請先拉取或閱讀倉庫下的 deploy/ 目錄與 README.md）。
 
 部署需求：
 1. 雲端伺服器方案請參考 \`deploy/docker-compose.yml\`、\`deploy/Dockerfile.coord\` 與 \`deploy/Caddyfile\`；零暴露公網 IP 方案請參考 \`deploy/cloudflare-worker\` 與 \`deploy/cloudflare-relay-worker\`（Cloudflare Workers + D1 + Tunnel）。
@@ -990,7 +990,7 @@
       "footer.health_down_title": "Signaling service (/health) is unreachable right now",
 
       "self_host_prompt": `Please help me deploy a private OpenUU WAN Signaling (Coord) and Traversal Relay server.
-Repository: https://github.com/onekb/OpenUU (please review the deploy/ directory and README.md first).
+Repository: https://github.com/x6nux-oss/OpenUU (please review the deploy/ directory and README.md first).
 
 Requirements:
 1. For VPS deployment, follow \`deploy/docker-compose.yml\`, \`deploy/Dockerfile.coord\`, and \`deploy/Caddyfile\`; for zero-exposed-IP deployment, follow \`deploy/cloudflare-worker\` and \`deploy/cloudflare-relay-worker\` (Cloudflare Workers + D1 + Tunnel).
@@ -1000,7 +1000,7 @@ Requirements:
     }
   };
 
-  const I18N_ASSET_VER = "20261207-1";
+  const I18N_ASSET_VER = "20261208-1";
   let currentLang = detectInitialLang();
   const pendingLoads = {};
 

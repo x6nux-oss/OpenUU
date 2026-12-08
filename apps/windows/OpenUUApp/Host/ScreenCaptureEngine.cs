@@ -15,7 +15,8 @@ public sealed record ClientStreamQualityConfig(
     int MaxFps = 0,
     int MaxBitrateKbps = 0,
     bool PreferHevc = false,
-    bool HevcUnsupported = false
+    bool HevcUnsupported = false,
+    uint PreferredCodec = 0 // 0=Auto, 1=H.264, 2=HEVC, 4=VP9 (Windows falls back to H.264)
 );
 
 public sealed unsafe class ScreenCaptureEngine : IDisposable
@@ -33,6 +34,13 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
     public EncodedFrameHandler? OnEncodedFrame { get; set; }
     public Action? OnSecureDesktopBlocked { get; set; }
 
+    /// <summary>
+    /// 当前桌面采集路径能否排除本进程的隐私遮挡层：
+    /// DXGI 桌面复制会遵守 WDA_EXCLUDEFROMCAPTURE；GDI BitBlt（非主屏）无法保证。
+    /// </summary>
+    public bool CanExcludeCaptureOverlay => _isFullDesktop && _useDesktopDxgi;
+    public volatile bool PrivacyCaptureActive;
+
     private readonly object _sync = new();
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
@@ -41,6 +49,8 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
     private uint _targetWindowId;
     private bool _isFullDesktop;
     private bool _isFloatingPopover;
+    private WindowsDisplayTarget? _desktopTarget;
+    private bool _useDesktopDxgi = true;
 
     private float _logicalWidth;
     private float _logicalHeight;
@@ -181,11 +191,26 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
     }
 
     public (int ScreenW, int ScreenH) StartDesktopCapture(uint windowId, int fps)
+        => StartDesktopCapture(null, windowId, fps);
+
+    internal (int ScreenW, int ScreenH) StartDesktopCapture(WindowsDisplayTarget? target, uint windowId, int fps)
     {
         Stop();
-        int screenW = Math.Max(640, Win32Interop.GetSystemMetrics(Win32Interop.SM_CXSCREEN));
-        int screenH = Math.Max(480, Win32Interop.GetSystemMetrics(Win32Interop.SM_CYSCREEN));
-        double dpiScale = Win32Interop.GetDpiScale(IntPtr.Zero);
+        int screenW;
+        int screenH;
+        double dpiScale;
+        if (target != null)
+        {
+            screenW = Math.Max(64, target.Width);
+            screenH = Math.Max(64, target.Height);
+            dpiScale = target.DpiScale;
+        }
+        else
+        {
+            screenW = Math.Max(640, Win32Interop.GetSystemMetrics(Win32Interop.SM_CXSCREEN));
+            screenH = Math.Max(480, Win32Interop.GetSystemMetrics(Win32Interop.SM_CYSCREEN));
+            dpiScale = Win32Interop.GetDpiScale(IntPtr.Zero);
+        }
         if (dpiScale <= 0.1) dpiScale = 1.0;
 
         lock (_sync)
@@ -194,6 +219,8 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
             _targetWindowId = windowId;
             _isFullDesktop = true;
             _isFloatingPopover = false;
+            _desktopTarget = target;
+            _useDesktopDxgi = DesktopCaptureUsesDxgi(target);
             _physicalWidth = screenW;
             _physicalHeight = screenH;
             _logicalWidth = (float)(screenW / dpiScale);
@@ -214,6 +241,12 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
 
         return ((int)_logicalWidth, (int)_logicalHeight);
     }
+
+    internal static bool DesktopCaptureUsesDxgi(WindowsDisplayTarget? target)
+        // DXGI duplication only exposes the primary adapter output; the all-displays aggregate spans
+        // multiple outputs and therefore must always use GDI.
+        => target == null ||
+           (!target.IsAllDisplays && target.IsPrimary && target.Left == 0 && target.Top == 0);
 
     public void Stop()
     {
@@ -361,6 +394,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
 
         IntPtr encoder = IntPtr.Zero;
         IntPtr dxgiCap = IntPtr.Zero;
+        GdiDesktopCapturer? gdiCap = null;
         byte actualCodec = 1;
         int activeEncW = 0;
         int activeEncH = 0;
@@ -382,17 +416,31 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         {
             if (_isFullDesktop)
             {
-                dxgiCap = OpenUUNativeMethods.openuu_dxgi_capturer_create(out int scrW, out int scrH);
-                if (scrW > 0 && scrH > 0)
+                if (_useDesktopDxgi)
                 {
-                    double dpi = Win32Interop.GetDpiScale(IntPtr.Zero);
-                    if (dpi <= 0.1) dpi = 1.0;
-                    lock (_sync)
+                    dxgiCap = OpenUUNativeMethods.openuu_dxgi_capturer_create(out int scrW, out int scrH);
+                    if (scrW > 0 && scrH > 0)
                     {
-                        _physicalWidth = scrW;
-                        _physicalHeight = scrH;
-                        _logicalWidth = (float)(scrW / dpi);
-                        _logicalHeight = (float)(scrH / dpi);
+                        double dpi = Win32Interop.GetDpiScale(IntPtr.Zero);
+                        if (dpi <= 0.1) dpi = 1.0;
+                        lock (_sync)
+                        {
+                            _physicalWidth = scrW;
+                            _physicalHeight = scrH;
+                            _logicalWidth = (float)(scrW / dpi);
+                            _logicalHeight = (float)(scrH / dpi);
+                        }
+                    }
+                }
+                else if (_desktopTarget is { } desktopTarget)
+                {
+                    try
+                    {
+                        gdiCap = new GdiDesktopCapturer(desktopTarget);
+                    }
+                    catch (Exception ex)
+                    {
+                        OpenUULogger.Shared.Error("CAPTURE", $"GdiDesktopCapturer create failed win={_targetWindowId}: {ex.Message}");
                     }
                 }
             }
@@ -470,7 +518,15 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     reportedH = dims.ReportedH;
 
                     int bitrate = ComputeBitrate(activeEncW, activeEncH, activeFps, tier, rtt, cong, q);
-                    bool wantHevc = !q.HevcUnsupported && !_isFloatingPopover && (tier.PrefersHevc() || q.PreferHevc || q.Mode is 3 or 4);
+                    bool hevcAllowed = !q.HevcUnsupported && !_isFloatingPopover;
+                    // Explicit client preference wins; VP9 (4) is unsupported here, so fall back to H.264.
+                    bool wantHevc = q.PreferredCodec switch
+                    {
+                        1 => false,
+                        2 => hevcAllowed,
+                        4 => false,
+                        _ => hevcAllowed && (tier.PrefersHevc() || q.PreferHevc || q.Mode is 3 or 4)
+                    };
                     byte preferredCodec = wantHevc ? (byte)2 : (byte)1;
                     encoder = OpenUUNativeMethods.openuu_encoder_create(
                         activeEncW,
@@ -507,14 +563,26 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                 {
                     if (_isFullDesktop)
                     {
-                        capRc = OpenUUNativeMethods.openuu_dxgi_capturer_grab_bgra(
-                            dxgiCap,
-                            activeEncW,
-                            activeEncH,
-                            pBgra,
-                            activeEncW * 4,
-                            out curHash
-                        );
+                        if (gdiCap != null)
+                        {
+                            capRc = gdiCap.Grab(activeEncW, activeEncH, pBgra, activeEncW * 4, out curHash);
+                        }
+                        else if (dxgiCap != IntPtr.Zero)
+                        {
+                            capRc = OpenUUNativeMethods.openuu_dxgi_capturer_grab_bgra_with_options(
+                                dxgiCap,
+                                activeEncW,
+                                activeEncH,
+                                pBgra,
+                                activeEncW * 4,
+                                out curHash,
+                                PrivacyCaptureActive ? 0 : 1
+                            );
+                        }
+                        else
+                        {
+                            capRc = -2;
+                        }
                     }
                     else
                     {
@@ -643,6 +711,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         {
             if (encoder != IntPtr.Zero)
                 OpenUUNativeMethods.openuu_encoder_destroy(encoder);
+            gdiCap?.Dispose();
             if (dxgiCap != IntPtr.Zero)
                 OpenUUNativeMethods.openuu_dxgi_capturer_destroy(dxgiCap);
         }
