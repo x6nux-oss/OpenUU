@@ -1,5 +1,6 @@
 import CoreMedia
 import CoreVideo
+import COpenUUVPX
 import XCTest
 @testable import OpenUUApp
 
@@ -28,6 +29,65 @@ final class SoftwareVideoCodecTests: XCTestCase {
 
     func testFourTwoZeroRoundTripWhenLibVPXIsAvailable() throws {
         try roundTrip(chroma: .yuv420)
+    }
+
+    func testWindowsVP9DecoderPreservesFullRangeBGRA() throws {
+        guard SoftwareVideoCodecEnvironment.isAvailable else {
+            throw XCTSkip("libvpx is not linked")
+        }
+        let width = 64
+        let height = 64
+        let source = try makeBGRABuffer(width: width, height: height)
+        let encoder = try SoftwareVideoEncoder(configuration: .init(
+            width: width, height: height, fps: 30, bitrateKbps: 3_000, chroma: .yuv444
+        ))
+        defer { encoder.stop() }
+        let encoded = try XCTUnwrap(encoder.encode(pixelBuffer: source, presentationTimeUS: 0, forceKeyframe: true))
+        let payload = try XCTUnwrap(SoftwareVP9Wire.payload(width: width, height: height, bitstream: encoded.data, chroma: .yuv444))
+        let decoder = try XCTUnwrap(openuu_vpx_decoder_create(Int32(width), Int32(height), true))
+        defer { openuu_vpx_decoder_destroy(decoder) }
+        var output = [UInt8](repeating: 0, count: width * height * 4)
+        let outputSize = output.count
+        var wrongSize = payload
+        wrongSize[1] = 32
+        XCTAssertFalse(wrongSize.withUnsafeBytes { bytes in
+            openuu_win_vp9_decode_bgra(decoder, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, &output, outputSize)
+        })
+        XCTAssertTrue(payload.withUnsafeBytes { bytes in
+            openuu_win_vp9_decode_bgra(decoder, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, &output, outputSize)
+        })
+        let offset = (24 * width + 48) * 4
+        XCTAssertEqual(Double(output[offset]), 192, accuracy: 8)
+        XCTAssertEqual(Double(output[offset + 1]), 96, accuracy: 8)
+        XCTAssertEqual(Double(output[offset + 2]), 72, accuracy: 8)
+        XCTAssertEqual(output[offset + 3], 255)
+    }
+
+    func testHighBitrateVP9KeyframeFitsVideoPacket() throws {
+        guard SoftwareVideoCodecEnvironment.isAvailable else {
+            throw XCTSkip("libvpx is not linked")
+        }
+        let width = 3840
+        let height = 2160
+        var random: UInt64 = 1
+        let pixels = (0..<(width * height * 3 / 8)).map { _ in
+            random = random &* 6_364_136_223_846_793_005 &+ 1
+            return random
+        }
+        for fps: Int32 in [20, 60, 120] {
+            let encoder = try XCTUnwrap(openuu_vpx_encoder_create(Int32(width), Int32(height), fps, 120_000, true))
+            defer { openuu_vpx_encoder_destroy(encoder) }
+            var output: UnsafePointer<UInt8>?
+            var outputSize = 0
+            var keyframe = false
+            XCTAssertTrue(pixels.withUnsafeBytes { bytes in
+                openuu_vpx_encoder_encode(encoder, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count,
+                                         0, true, &output, &outputSize, &keyframe)
+            })
+            XCTAssertTrue(keyframe)
+            XCTAssertGreaterThan(outputSize, 0)
+            XCTAssertLessThanOrEqual(outputSize + SoftwareVP9Wire.actualSizeHeaderBytes, 16 * 1024 * 1024, "\(fps) FPS")
+        }
     }
 
     func testHardwareEncoderFailureProducesSoftwareKeyframe() throws {

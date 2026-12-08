@@ -34,7 +34,7 @@ bool openuu_vpx_available(void) { return true; }
 
 OpenUUVpxEncoder *openuu_vpx_encoder_create(int width, int height, int fps, int bitrate_kbps, bool chroma444) {
     size_t frame_bytes = image_bytes(width, height, chroma444);
-    if (!frame_bytes || fps < 1 || fps > 120 || bitrate_kbps < 1 || bitrate_kbps > 100000) return NULL;
+    if (!frame_bytes || fps < 1 || fps > 120 || bitrate_kbps < 1 || bitrate_kbps > 120000) return NULL;
     OpenUUVpxEncoder *encoder = calloc(1, sizeof(*encoder));
     if (!encoder) return NULL;
     vpx_codec_iface_t *iface = vpx_codec_vp9_cx();
@@ -59,6 +59,7 @@ OpenUUVpxEncoder *openuu_vpx_encoder_create(int width, int height, int fps, int 
     }
     vpx_codec_control(&encoder->codec, VP8E_SET_CPUUSED, 8);
     vpx_codec_control(&encoder->codec, VP8E_SET_ENABLEAUTOALTREF, 0u);
+    vpx_codec_control(&encoder->codec, VP8E_SET_MAX_INTRA_BITRATE_PCT, (unsigned int)fps * 5u);
     vpx_codec_control(&encoder->codec, VP9E_SET_ROW_MT, 1u);
     encoder->format = chroma444 ? VPX_IMG_FMT_I444 : VPX_IMG_FMT_I420;
     encoder->frame_bytes = frame_bytes;
@@ -67,7 +68,7 @@ OpenUUVpxEncoder *openuu_vpx_encoder_create(int width, int height, int fps, int 
 }
 
 bool openuu_vpx_encoder_set_bitrate(OpenUUVpxEncoder *encoder, int bitrate_kbps) {
-    if (!encoder || bitrate_kbps < 1 || bitrate_kbps > 100000) return false;
+    if (!encoder || bitrate_kbps < 1 || bitrate_kbps > 120000) return false;
     vpx_codec_enc_cfg_t config = encoder->config;
     config.rc_target_bitrate = (unsigned int)bitrate_kbps;
     if (vpx_codec_enc_config_set(&encoder->codec, &config) != VPX_CODEC_OK) return false;
@@ -123,18 +124,25 @@ OpenUUVpxDecoder *openuu_vpx_decoder_create(int width, int height, bool chroma44
     return decoder;
 }
 
-bool openuu_vpx_decoder_decode(OpenUUVpxDecoder *decoder, const uint8_t *input, size_t input_len,
-                               uint8_t *output, size_t output_len) {
-    if (!decoder || !input || input_len == 0 || input_len > UINT_MAX || !output || output_len != decoder->frame_bytes) return false;
+static vpx_image_t *decode_frame(OpenUUVpxDecoder *decoder, const uint8_t *input, size_t input_len) {
+    if (!input || input_len == 0 || input_len > UINT_MAX) return NULL;
     vpx_codec_stream_info_t stream = { .sz = sizeof(stream) };
     vpx_codec_err_t peek = vpx_codec_peek_stream_info(vpx_codec_vp9_dx(), input, (unsigned int)input_len, &stream);
-    if (peek == VPX_CODEC_OK && stream.is_kf && (stream.w != decoder->width || stream.h != decoder->height)) return false;
-    if (!decoder->has_keyframe && (peek != VPX_CODEC_OK || !stream.is_kf)) return false;
-    if (vpx_codec_decode(&decoder->codec, input, (unsigned int)input_len, NULL, 0) != VPX_CODEC_OK) return false;
+    if (peek == VPX_CODEC_OK && stream.is_kf && (stream.w != decoder->width || stream.h != decoder->height)) return NULL;
+    if (!decoder->has_keyframe && (peek != VPX_CODEC_OK || !stream.is_kf)) return NULL;
+    if (vpx_codec_decode(&decoder->codec, input, (unsigned int)input_len, NULL, 0) != VPX_CODEC_OK) return NULL;
     vpx_codec_iter_t iter = NULL;
     vpx_image_t *image = vpx_codec_get_frame(&decoder->codec, &iter);
-    if (!image || image->fmt != decoder->format || image->d_w != decoder->width || image->d_h != decoder->height) return false;
+    if (!image || image->fmt != decoder->format || image->d_w != decoder->width || image->d_h != decoder->height) return NULL;
     decoder->has_keyframe = true;
+    return image;
+}
+
+bool openuu_vpx_decoder_decode(OpenUUVpxDecoder *decoder, const uint8_t *input, size_t input_len,
+                               uint8_t *output, size_t output_len) {
+    if (!decoder || !output || output_len != decoder->frame_bytes) return false;
+    vpx_image_t *image = decode_frame(decoder, input, input_len);
+    if (!image) return false;
     for (int plane = 0; plane < 3; plane++) {
         unsigned int width = decoder->width;
         unsigned int height = decoder->height;
@@ -145,6 +153,46 @@ bool openuu_vpx_decoder_decode(OpenUUVpxDecoder *decoder, const uint8_t *input, 
         for (unsigned int row = 0; row < height; row++) {
             memcpy(output, image->planes[plane] + row * image->stride[plane], width);
             output += width;
+        }
+    }
+    return true;
+}
+
+static uint8_t rounded_color(int scaled) {
+    if (scaled <= 0) return 0;
+    if (scaled >= (255 << 14)) return 255;
+    return (uint8_t)((scaled + (1 << 13)) >> 14);
+}
+
+bool openuu_win_vp9_decode_bgra(OpenUUVpxDecoder *decoder, const uint8_t *input, size_t input_len,
+                                uint8_t *output, size_t output_len) {
+    if (!decoder || !input || input_len <= 4 || !output ||
+        output_len < (size_t)decoder->width * decoder->height * 4) return false;
+    unsigned int width = ((unsigned int)input[0] << 8) | input[1];
+    unsigned int height = ((unsigned int)input[2] << 8) | input[3];
+    if (width != decoder->width || height != decoder->height) return false;
+
+    vpx_image_t *image = decode_frame(decoder, input + 4, input_len - 4);
+    if (!image) return false;
+    const int blue_from_cb = 30402;
+    const int green_from_cb = -3069;
+    const int green_from_cr = -7669;
+    const int red_from_cr = 25802;
+    for (unsigned int row = 0; row < height; row++) {
+        const uint8_t *luma = image->planes[VPX_PLANE_Y] + row * image->stride[VPX_PLANE_Y];
+        unsigned int chroma_row = row >> image->y_chroma_shift;
+        const uint8_t *cb_row = image->planes[VPX_PLANE_U] + chroma_row * image->stride[VPX_PLANE_U];
+        const uint8_t *cr_row = image->planes[VPX_PLANE_V] + chroma_row * image->stride[VPX_PLANE_V];
+        for (unsigned int column = 0; column < width; column++) {
+            unsigned int chroma_column = column >> image->x_chroma_shift;
+            int cb = cb_row[chroma_column] - 128;
+            int cr = cr_row[chroma_column] - 128;
+            int luminance = luma[column] << 14;
+            output[0] = rounded_color(luminance + blue_from_cb * cb);
+            output[1] = rounded_color(luminance + green_from_cb * cb + green_from_cr * cr);
+            output[2] = rounded_color(luminance + red_from_cr * cr);
+            output[3] = 255;
+            output += 4;
         }
     }
     return true;
@@ -166,5 +214,7 @@ void openuu_vpx_encoder_destroy(OpenUUVpxEncoder *encoder) {}
 OpenUUVpxDecoder *openuu_vpx_decoder_create(int width, int height, bool chroma444) { return NULL; }
 bool openuu_vpx_decoder_decode(OpenUUVpxDecoder *decoder, const uint8_t *input, size_t input_len,
                                uint8_t *output, size_t output_len) { return false; }
+bool openuu_win_vp9_decode_bgra(OpenUUVpxDecoder *decoder, const uint8_t *input, size_t input_len,
+                                uint8_t *output, size_t output_len) { return false; }
 void openuu_vpx_decoder_destroy(OpenUUVpxDecoder *decoder) {}
 #endif

@@ -151,6 +151,7 @@ try {
     Assert-Check "mock-host MOCK_EVENT text_commit (Windows Chinese IME)" ($mockLog -match 'MOCK_EVENT.*"type":"text_commit".*OpenUU Windows')
     Assert-Check "mock-host MOCK_EVENT key (key_code:8, modifiers:8)" ($mockLog -match 'MOCK_EVENT.*"type":"key".*"key_code":8.*"modifiers":8')
     Assert-Check "mock-host MOCK_EVENT clipboard_sync" ($mockLog -match 'MOCK_EVENT.*"type":"clipboard_sync".*Hello from Windows E2E')
+    Assert-Check "Remote clipboard image supports paste and history without duplicate writes" ($clientLog -match 'REMOTE_CLIPBOARD_IMAGE PASS')
     Assert-Check "Zero unhandled UI crash in OpenUU log" (-not ($clientLog -match "\[CRASH\]"))
     Assert-Check "Screenshot windows_01_home.png saved" ((Test-Path (Join-Path $ArtifactDir "windows_01_home.png")) -and ((Get-Item (Join-Path $ArtifactDir "windows_01_home.png")).Length -gt 2048))
     Assert-Check "Screenshot windows_02_connected_workspace.png saved" ((Test-Path (Join-Path $ArtifactDir "windows_02_connected_workspace.png")) -and ((Get-Item (Join-Path $ArtifactDir "windows_02_connected_workspace.png")).Length -gt 2048))

@@ -18,4 +18,6 @@ void openuu_vpx_encoder_destroy(OpenUUVpxEncoder *encoder);
 OpenUUVpxDecoder *openuu_vpx_decoder_create(int width, int height, bool chroma444);
 bool openuu_vpx_decoder_decode(OpenUUVpxDecoder *decoder, const uint8_t *input, size_t input_len,
                                uint8_t *output, size_t output_len);
+bool openuu_win_vp9_decode_bgra(OpenUUVpxDecoder *decoder, const uint8_t *input, size_t input_len,
+                                uint8_t *output, size_t output_len);
 void openuu_vpx_decoder_destroy(OpenUUVpxDecoder *decoder);

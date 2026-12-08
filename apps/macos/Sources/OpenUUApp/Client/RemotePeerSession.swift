@@ -23,7 +23,7 @@ enum RemoteSessionPhase: Equatable {
     }
 }
 
-enum ClientStreamQuality: UInt32, CaseIterable, Hashable, Identifiable {
+enum ClientStreamQuality: UInt32, Codable, CaseIterable, Hashable, Identifiable, Sendable {
     case auto = 0
     case standard = 4
     case hd = 3
@@ -88,9 +88,16 @@ final class RemotePeerSession: ObservableObject, Identifiable {
 
     var autoOpenFullDesktopOnConnect: Bool = false
     var showDebugHUD: Bool = false {
-        didSet {
-            broadcastToSessionProxies(ParentToProxyControl(kind: .setDebugHUD, boolValue: showDebugHUD))
-        }
+        didSet { sendDebugHUDSettings() }
+    }
+    var debugHUDPosition: VideoHUDPosition = .bottomLeft {
+        didSet { sendDebugHUDSettings() }
+    }
+
+    private func sendDebugHUDSettings() {
+        broadcastToSessionProxies(ParentToProxyControl(
+            kind: .setDebugHUD, boolValue: showDebugHUD, debugHUDPosition: debugHUDPosition
+        ))
     }
 
     private var isWanMode: Bool = false
@@ -113,6 +120,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
     var onStateMutated: (() -> Void)?
     var onConnected: ((_ session: RemotePeerSession, _ remoteName: String, _ remoteDeviceID: String) -> Void)?
     var onStatusLog: ((String) -> Void)?
+    var onDebugHUDChanged: ((Bool?, VideoHUDPosition?) -> Void)?
     var onRemoteClipboard: ((_ hash: String, _ kind: Int32, _ text: String?, _ mime: String?, _ imgB64: String?) -> Void)?
     var onRemoteClipboardFile: ((URL) -> Void)?
     var onBeforePasteShortcut: (() -> Void)?
@@ -371,7 +379,10 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                 kind: .syncInitialState,
                 boolValue: showDebugHUD,
                 secondBoolValue: isAudioMuted,
-                thirdBoolValue: isWanMode
+                thirdBoolValue: isWanMode,
+                debugHUDPosition: debugHUDPosition,
+                streamQuality: streamQuality,
+                prefersChroma444: prefersChroma444
             ),
             to: appKey
         )
@@ -459,6 +470,17 @@ final class RemotePeerSession: ObservableObject, Identifiable {
 
         case .toggleAudioMute:
             isAudioMuted.toggle()
+
+        case .setDebugHUD:
+            guard let windowID = msg.windowID, windowToDockKey[windowID] == appKey else { return }
+            onDebugHUDChanged?(msg.debugHUDVisible, msg.debugHUDPosition)
+
+        case .setVideoPreferences:
+            guard phase.isConnected, let windowID = msg.windowID, windowToDockKey[windowID] == appKey else { return }
+            if let quality = msg.streamQuality { setStreamQuality(quality) }
+            if let prefer444 = msg.prefersChroma444, SoftwareVideoCodecEnvironment.isAvailable {
+                setPrefersChroma444(prefer444)
+            }
 
         case .cancelIncomingBlob:
             if let blobID = msg.blobID, !blobID.isEmpty {
@@ -675,6 +697,9 @@ final class RemotePeerSession: ObservableObject, Identifiable {
 
     private func sendVideoPreferences() {
         bridge.sendStreamQuality(qualityMode: streamQuality.rawValue, prefer444: prefersChroma444)
+        broadcastToSessionProxies(ParentToProxyControl(
+            kind: .setVideoPreferences, streamQuality: streamQuality, prefersChroma444: prefersChroma444
+        ))
     }
 
     private func resetQualityState() {
@@ -742,7 +767,10 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                 boolValue: showDebugHUD,
                 stringValue: "clear_suppressed",
                 secondBoolValue: isAudioMuted,
-                thirdBoolValue: isWanMode
+                thirdBoolValue: isWanMode,
+                debugHUDPosition: debugHUDPosition,
+                streamQuality: streamQuality,
+                prefersChroma444: prefersChroma444
             ),
             to: appKey
         )

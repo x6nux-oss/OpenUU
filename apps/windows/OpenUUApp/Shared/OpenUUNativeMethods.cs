@@ -6,6 +6,7 @@ internal static unsafe class OpenUUNativeMethods
 {
     private const string CoreDll = "openuu_core";
     private const string MediaDll = "openuu_win_media";
+    private const string Vp9Dll = "openuu_win_vp9";
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void ControlCallback(IntPtr userCtx, IntPtr eventJsonUtf8);
@@ -162,14 +163,16 @@ internal static unsafe class OpenUUNativeMethods
     );
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int openuu_send_stream_quality(
+    internal static extern int openuu_send_stream_quality_with_codecs(
         IntPtr rt,
         uint qualityMode,
         uint maxLongEdge,
         uint maxFps,
         uint maxBitrateKbps,
         [MarshalAs(UnmanagedType.I1)] bool preferHevc,
-        [MarshalAs(UnmanagedType.I1)] bool hevcUnsupported
+        [MarshalAs(UnmanagedType.I1)] bool hevcUnsupported,
+        [MarshalAs(UnmanagedType.I1)] bool supportsVp9,
+        [MarshalAs(UnmanagedType.I1)] bool prefer444
     );
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
@@ -451,4 +454,32 @@ internal static unsafe class OpenUUNativeMethods
 
     [DllImport(MediaDll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void openuu_waveout_destroy(IntPtr player);
+
+    [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool openuu_vpx_available();
+
+    [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    internal static extern IntPtr openuu_vpx_decoder_create(
+        int width,
+        int height,
+        [MarshalAs(UnmanagedType.I1)] bool chroma444
+    );
+
+    [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool openuu_win_vp9_decode_bgra(
+        IntPtr decoder,
+        [In] byte[] input,
+        nuint inputLen,
+        [Out] byte[] output,
+        nuint outputLen
+    );
+
+    [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    internal static extern void openuu_vpx_decoder_destroy(IntPtr decoder);
 }

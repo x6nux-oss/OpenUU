@@ -71,16 +71,16 @@
                 HorizontalAlignment="Center"
                 Margin="0,7,0,0"
                 Height="30"
-                MinWidth="310"
-                MaxWidth="460"
+                MaxWidth="620"
                 CornerRadius="15"
                 Background="#D818181B"
                 BorderBrush="#38FFFFFF"
                 BorderThickness="1"
                 Visibility="Collapsed"
                 MouseLeftButtonDown="HoverTitlebarPill_MouseLeftButtonDown">
-            <Grid Margin="8,0,8,0">
+            <Grid Margin="5,0">
                 <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
@@ -89,49 +89,68 @@
 
                 <Button x:Name="CloseRemoteBtn"
                         Grid.Column="0"
-                        Content="{DynamicResource L_proxy_close_remote}"
+                        Content="⊠"
                         Click="CloseRemoteBtn_Click"
                         ToolTip="{DynamicResource L_proxy_close_remote_tip}"
-                        Padding="9,3"
-                        FontSize="11"
+                        AutomationProperties.Name="{Binding ToolTip, RelativeSource={RelativeSource Self}}"
+                        Width="24"
+                        Padding="0,3"
+                        FontSize="13"
                         Style="{StaticResource DarkDangerCapsuleButtonStyle}" />
 
+                <Button x:Name="DisplayBtn"
+                        Grid.Column="1"
+                        Content="&#xE7F4;"
+                        Click="DisplayBtn_Click"
+                        ToolTip="{DynamicResource L_proxy_toolbar_display}"
+                        AutomationProperties.Name="{Binding ToolTip, RelativeSource={RelativeSource Self}}"
+                        FontFamily="Segoe MDL2 Assets"
+                        Width="24"
+                        Padding="0,3"
+                        Margin="3,0,0,0"
+                        Foreground="#E4E4E7"
+                        Style="{StaticResource DarkCapsuleButtonStyle}" />
+
                 <TextBlock x:Name="HoverTitleText"
-                           Grid.Column="1"
+                           Grid.Column="2"
                            Text="{DynamicResource L_proxy_default_title}"
                            Foreground="#F4F4F5"
                            FontSize="11.5"
                            FontWeight="Medium"
                            VerticalAlignment="Center"
                            HorizontalAlignment="Center"
-                           Margin="10,0"
+                           Margin="3,0"
                            TextTrimming="CharacterEllipsis"
                            IsHitTestVisible="False" />
 
                 <Button x:Name="MuteAudioBtn"
-                        Grid.Column="2"
-                        Content="🔊"
+                        Grid.Column="3"
+                        Content="&#xE767;"
                         Click="MuteAudioBtn_Click"
                         ToolTip="{DynamicResource L_proxy_audio_on_tip}"
-                        Padding="7,3"
-                        Margin="0,0,5,0"
-                        FontSize="11"
+                        AutomationProperties.Name="{Binding ToolTip, RelativeSource={RelativeSource Self}}"
+                        FontFamily="Segoe MDL2 Assets"
+                        Width="24"
+                        Padding="0,3"
+                        Margin="0,0,3,0"
                         Foreground="#4ADE80"
                         Style="{StaticResource DarkCapsuleButtonStyle}" />
 
                 <Button x:Name="CloseStreamBtn"
-                        Grid.Column="3"
-                        Content="{DynamicResource L_proxy_close_stream}"
+                        Grid.Column="4"
+                        Content="&#xE8BB;"
                         Click="CloseStreamBtn_Click"
                         ToolTip="{DynamicResource L_proxy_close_stream_tip}"
-                        Padding="9,3"
-                        FontSize="11"
+                        AutomationProperties.Name="{Binding ToolTip, RelativeSource={RelativeSource Self}}"
+                        FontFamily="Segoe MDL2 Assets"
+                        Width="24"
+                        Padding="0,3"
                         Foreground="#CBD5E1"
                         Style="{StaticResource DarkCapsuleButtonStyle}" />
             </Grid>
         </Border>
 
-        <!-- Bottom-Left Click-Through Live Video Debug HUD -->
+        <!-- Click-Through Single-Line Video Debug HUD -->
         <Border x:Name="DebugHudBox"
                 VerticalAlignment="Bottom"
                 HorizontalAlignment="Left"
@@ -148,7 +167,9 @@
                        FontFamily="Consolas"
                        FontSize="11"
                        Foreground="#73FA9E"
-                       LineHeight="15" />
+                       LineHeight="15"
+                       TextWrapping="NoWrap"
+                       TextTrimming="CharacterEllipsis" />
         </Border>
 
         <!-- Drag-and-Drop File Zone Overlay -->

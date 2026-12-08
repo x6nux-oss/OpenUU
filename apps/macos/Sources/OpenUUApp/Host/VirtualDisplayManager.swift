@@ -8,6 +8,9 @@ import Foundation
 @MainActor
 final class VirtualDisplayManager {
     private var virtualDisplayObject: AnyObject?
+    private var appliedResolution: VirtualDisplayResolution?
+    private var teardownTask: Task<Bool, Never>?
+    private var displayRevision = 0
     var resolution = VirtualDisplayResolution.standard
     private(set) var displayID: CGDirectDisplayID = 0 {
         didSet {
@@ -39,10 +42,26 @@ final class VirtualDisplayManager {
     /// ~100-200 ms and `CGDisplayCopyDisplayMode` stays nil for up to ~1.5 s. AX moves issued in that window
     /// are silently ignored (the window simply stays on the main display).
     var displayBounds: CGRect? {
-        guard displayID != 0 else { return nil }
+        guard activeMode != nil else { return nil }
         let bounds = CGDisplayBounds(displayID)
-        guard bounds.width > 0, bounds.height > 0, CGDisplayCopyDisplayMode(displayID) != nil else { return nil }
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
         return bounds
+    }
+
+    var backingScale: CGFloat? {
+        guard let mode = activeMode else { return nil }
+        return CGFloat(mode.pixelWidth) / CGFloat(mode.width)
+    }
+
+    private var activeMode: CGDisplayMode? {
+        guard displayID != 0, appliedResolution == resolution,
+              let mode = CGDisplayCopyDisplayMode(displayID), matchesResolution(mode, resolution) else { return nil }
+        return mode
+    }
+
+    private func matchesResolution(_ mode: CGDisplayMode, _ resolution: VirtualDisplayResolution) -> Bool {
+        mode.width == Int(resolution.width) && mode.height == Int(resolution.height) &&
+            mode.pixelWidth == Int(resolution.pixelWidth) && mode.pixelHeight == Int(resolution.pixelHeight)
     }
 
     /// Region of the virtual display where windows may be placed (below its menu bar, with small margins).
@@ -61,40 +80,53 @@ final class VirtualDisplayManager {
         return vb.insetBy(dx: -2, dy: -2).contains(frame)
     }
 
+    func applySelectedResolution() async -> Bool {
+        if await ensureVirtualDisplayReady() { return true }
+        guard !Task.isCancelled, displayID == 0 || !Self.isDisplayOnline(displayID) else { return false }
+        destroyVirtualDisplay()
+        return await ensureVirtualDisplayReady()
+    }
+
     /// Creates the display if needed and waits (WITHOUT blocking the main thread) until it is fully usable.
     func ensureVirtualDisplayReady(timeout: TimeInterval = 3.0) async -> Bool {
-        guard ensureVirtualDisplay() else { return false }
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        if isActive, let appliedResolution, appliedResolution != resolution {
+            if appliedResolution.isHiDPI == resolution.isHiDPI,
+               let modes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode],
+               let mode = modes.first(where: { matchesResolution($0, resolution) }),
+               CGDisplaySetDisplayMode(displayID, mode, nil) == .success {
+                self.appliedResolution = resolution
+            } else {
+                destroyVirtualDisplay()
+            }
+        }
+        let revision = displayRevision
+        let targetResolution = resolution
+        if let teardownTask {
+            let retired = await teardownTask.value
+            guard displayRevision == revision, resolution == targetResolution else { return false }
+            self.teardownTask = nil
+            guard retired else { return false }
+        }
+        guard !Task.isCancelled, ensureVirtualDisplay() else { return false }
         let deadline = Date().addingTimeInterval(timeout)
         let targetID = displayID
-        let targetResolution = resolution
-        func matchesTarget(_ mode: CGDisplayMode) -> Bool {
-            mode.width == Int(targetResolution.width) && mode.height == Int(targetResolution.height)
-                && mode.pixelWidth == Int(targetResolution.pixelWidth) && mode.pixelHeight == Int(targetResolution.pixelHeight)
-        }
-        func targetIsActive() -> Bool {
-            displayID == targetID && CGDisplayCopyDisplayMode(targetID).map(matchesTarget) == true
-        }
-        while displayID == targetID, displayBounds == nil, Date() < deadline {
+        while !Task.isCancelled, displayRevision == revision, resolution == targetResolution {
+            if displayBounds != nil { return true }
+            guard Date() < deadline else { break }
+            if CGDisplayCopyDisplayMode(targetID) != nil,
+               let modes = CGDisplayCopyAllDisplayModes(targetID, options) as? [CGDisplayMode],
+               let mode = modes.first(where: { matchesResolution($0, targetResolution) }) {
+                _ = CGDisplaySetDisplayMode(targetID, mode, nil)
+            }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        guard displayID == targetID, displayBounds != nil else { return false }
-        if targetIsActive() { return true }
-        try? await Task.sleep(for: .milliseconds(500))
-        guard displayID == targetID else { return false }
-        if targetIsActive() { return true }
-        let modes = CGDisplayCopyAllDisplayModes(targetID, nil) as? [CGDisplayMode]
-        let mode = modes?.first(where: matchesTarget)
-        guard let mode, CGDisplaySetDisplayMode(targetID, mode, nil) == .success else { return false }
-        while displayID == targetID, !targetIsActive(), Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(50))
-        }
-        return targetIsActive()
+        return false
     }
 
     /// Creates the configured virtual display if not already active.
     /// NOTE: returns as soon as the display object exists; use `ensureVirtualDisplayReady()` before moving windows.
-    @discardableResult
-    func ensureVirtualDisplay() -> Bool {
+    private func ensureVirtualDisplay() -> Bool {
         if isActive { return true }
 
         guard let descClass = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
@@ -105,16 +137,11 @@ final class VirtualDisplayManager {
         }
 
         let desc = descClass.init()
-        desc.setValue("OpenUU Virtual Display", forKey: "name")
-        desc.setValue(NSNumber(value: resolution.pixelWidth), forKey: "maxPixelsWide")
-        desc.setValue(NSNumber(value: resolution.pixelHeight), forKey: "maxPixelsHigh")
-        let pointsPerMillimeter = 3.2
-        let physicalSize = NSSize(
-            width: Double(resolution.width) / pointsPerMillimeter,
-            height: Double(resolution.height) / pointsPerMillimeter
-        )
-        desc.setValue(NSValue(size: physicalSize), forKey: "sizeInMillimeters")
-        desc.setValue(NSNumber(value: 0x0001), forKey: "productID")
+        desc.setValue(resolution.isHiDPI ? "OpenUU Virtual Display 4K HiDPI" : "OpenUU Virtual Display", forKey: "name")
+        desc.setValue(NSNumber(value: 3840), forKey: "maxPixelsWide")
+        desc.setValue(NSNumber(value: resolution.isHiDPI ? 2160 : 3840), forKey: "maxPixelsHigh")
+        desc.setValue(NSValue(size: NSSize(width: 600, height: 337.5)), forKey: "sizeInMillimeters")
+        desc.setValue(NSNumber(value: resolution.isHiDPI ? 0x0002 : 0x0001), forKey: "productID")
         desc.setValue(NSNumber(value: 0xC4A3), forKey: "vendorID")
         desc.setValue(NSNumber(value: 0x0001), forKey: "serialNum")
         // Required sRGB color primaries for CGVirtualDisplayDescriptor on macOS 14-27
@@ -142,12 +169,15 @@ final class VirtualDisplayManager {
             return false
         }
 
-        guard let mode = createDisplayMode(modeClass: modeClass, width: resolution.width, height: resolution.height, refreshRate: 120.0) else {
-            return false
+        var resolutions = resolution.isHiDPI ? [resolution] : VirtualDisplayResolution.presets.filter { !$0.isHiDPI }
+        if !resolutions.contains(resolution) { resolutions.append(resolution) }
+        let modes = resolutions.compactMap { mode in
+            createDisplayMode(modeClass: modeClass, width: mode.width, height: mode.height, refreshRate: 120.0)
         }
+        guard modes.count == resolutions.count else { return false }
         let settings = settingsClass.init()
         settings.setValue(NSNumber(value: resolution.isHiDPI ? 1 : 0), forKey: "hiDPI")
-        settings.setValue([mode], forKey: "modes")
+        settings.setValue(modes, forKey: "modes")
 
         let applySel = NSSelectorFromString("applySettings:")
         guard created.responds(to: applySel), let applyIMP = created.method(for: applySel) else {
@@ -160,6 +190,7 @@ final class VirtualDisplayManager {
         if let idNum = created.value(forKey: "displayID") as? NSNumber, idNum.uint32Value != 0 {
             let vid = CGDirectDisplayID(idNum.uint32Value)
             self.virtualDisplayObject = created
+            self.appliedResolution = resolution
             self.displayID = vid
             // Do NOT Thread.sleep here (this runs on the main actor): readiness is awaited asynchronously
             // by `ensureVirtualDisplayReady()`.
@@ -169,26 +200,41 @@ final class VirtualDisplayManager {
     }
 
     func destroyVirtualDisplay() {
+        displayRevision += 1
+        let oldID = displayID
+        guard oldID != 0 else {
+            returnAllWindowsToMainDisplay()
+            return
+        }
         let snapshot = movedWindows
         let pidsSnapshot = knownSharedPIDs
-        let oldID = displayID
         returnAllWindowsToMainDisplay()
         virtualDisplayObject = nil
+        appliedResolution = nil
         displayID = 0
 
         // WindowServer performs an asynchronous display-reconfiguration pass when a CGVirtualDisplay is deallocated,
         // which can shift windows that were just moved back. Re-apply their saved main-display positions once the
         // virtual display has actually gone offline.
-        Task { @MainActor in
-            for _ in 0..<12 {
+        teardownTask = Task { @MainActor in
+            for _ in 0..<40 {
                 try? await Task.sleep(for: .milliseconds(50))
-                if oldID == 0 || CGDisplayIsOnline(oldID) == 0 {
+                if !Self.isDisplayOnline(oldID) {
                     break
                 }
             }
             try? await Task.sleep(for: .milliseconds(120))
             Self.restoreWindows(snapshot, extraPIDs: pidsSnapshot, virtualDisplayID: oldID)
+            return !Self.isDisplayOnline(oldID)
         }
+    }
+
+    private static func isDisplayOnline(_ displayID: CGDirectDisplayID) -> Bool {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &displays, &count) == .success else { return false }
+        return displays.prefix(Int(count)).contains(displayID)
     }
 
     /// Move (and if necessary shrink) a target window so it lies FULLY inside the virtual display.

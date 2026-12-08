@@ -40,6 +40,7 @@ final class AppState: ObservableObject {
     let sleepPreventer = SleepPreventer()
     let dockProxyManager = DockProxyManager()
     let virtualDisplayManager = VirtualDisplayManager()
+    private var captureSchemeTask: Task<Void, Never>?
     let clipboardSync = ClipboardSyncManager()
     let notificationMonitor = NotificationBadgeMonitor()
     let clientNotificationManager = ClientNotificationManager.shared
@@ -73,6 +74,7 @@ final class AppState: ObservableObject {
         static let videoQuality = "openuu.host.videoQuality"
         static let videoBitrateLimit = "openuu.host.videoBitrateLimitMbps"
         static let debugHUD = "openuu.client.showDebugHUD"
+        static let debugHUDPosition = "openuu.client.debugHUDPosition"
         static let remoteAudioSync = "openuu.host.remoteAudioSync"
         static let muteHostAudio = "openuu.host.muteHostAudio"
         static let suppressAntiFraudWarning = "openuu.host.suppressAntiFraudWarning"
@@ -170,7 +172,10 @@ final class AppState: ObservableObject {
             captureManager.hostVideoQuality = hostVideoQuality
         }
     }
-    @Published var hostBitrateLimitMbps = min(16, max(0, UserDefaults.standard.integer(forKey: PrefKey.videoBitrateLimit))) {
+    @Published var hostBitrateLimitMbps = min(
+        HostVideoQuality.maxBitrateLimitMbps,
+        max(0, UserDefaults.standard.integer(forKey: PrefKey.videoBitrateLimit))
+    ) {
         didSet {
             UserDefaults.standard.set(hostBitrateLimitMbps, forKey: PrefKey.videoBitrateLimit)
             captureManager.hostBitrateLimitMbps = hostBitrateLimitMbps
@@ -182,6 +187,13 @@ final class AppState: ObservableObject {
             for sess in sessions.values {
                 sess.showDebugHUD = showDebugHUD
             }
+        }
+    }
+    @Published var debugHUDPosition = UserDefaults.standard.string(forKey: PrefKey.debugHUDPosition)
+        .flatMap(VideoHUDPosition.init(rawValue:)) ?? .bottomLeft {
+        didSet {
+            UserDefaults.standard.set(debugHUDPosition.rawValue, forKey: PrefKey.debugHUDPosition)
+            for sess in sessions.values { sess.debugHUDPosition = debugHUDPosition }
         }
     }
     @Published var clipboardSyncEnabled: Bool = UserDefaults.standard.object(forKey: PrefKey.clipboardSync) as? Bool ?? true {
@@ -221,7 +233,12 @@ final class AppState: ObservableObject {
     @Published var virtualDisplayResolution = UserDefaults.standard.string(forKey: PrefKey.virtualResolution)
         .flatMap(VirtualDisplayResolution.init) ?? .standard {
         didSet {
-            UserDefaults.standard.set(virtualDisplayResolution.label, forKey: PrefKey.virtualResolution)
+            UserDefaults.standard.set(virtualDisplayResolution.preferenceValue, forKey: PrefKey.virtualResolution)
+            virtualDisplayManager.resolution = virtualDisplayResolution
+            if virtualDisplayResolution != oldValue, isHostRunning, captureScheme == .virtualDisplay,
+               !captureManager.isRelocationPaused {
+                applyCaptureScheme()
+            }
         }
     }
     @Published var hasAccessibilityPermission: Bool = InputInjector.hasAccessibilityPermission(prompt: false)
@@ -383,6 +400,7 @@ final class AppState: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                self.captureSchemeTask?.cancel()
                 self.hostBridge.stopHost()
                 self.captureManager.audioStreamer.stopSynchronously()
                 for s in self.sessions.values {
@@ -912,6 +930,11 @@ final class AppState: ObservableObject {
             wanConfig: currentWanConfigModel()
         )
         sess.showDebugHUD = showDebugHUD
+        sess.debugHUDPosition = debugHUDPosition
+        sess.onDebugHUDChanged = { [weak self] visible, position in
+            if let visible { self?.showDebugHUD = visible }
+            if let position { self?.debugHUDPosition = position }
+        }
         sess.onStateMutated = { [weak self] in
             self?.objectWillChange.send()
         }
@@ -1372,6 +1395,8 @@ final class AppState: ObservableObject {
     }
 
     func stopHostService() async {
+        captureSchemeTask?.cancel()
+        captureManager.useVirtualDisplayMode = false
         await captureManager.stopAll()
         activeStreamCount = 0
         hostLinkBadge = ""
@@ -1388,6 +1413,7 @@ final class AppState: ObservableObject {
     }
 
     func stopAllHostStreams() async {
+        captureSchemeTask?.cancel()
         await captureManager.stopAll()
         activeStreamCount = 0
         hostBridge.sendWindowTopology([])
@@ -1511,45 +1537,36 @@ final class AppState: ObservableObject {
     }
 
     func applyCaptureScheme() {
-        let useVirtual = (captureScheme == .virtualDisplay)
-        captureManager.useVirtualDisplayMode = useVirtual
+        captureSchemeTask?.cancel()
+        captureManager.useVirtualDisplayMode = false
         captureManager.isRelocationPaused = false
-        if useVirtual {
-            let ok = virtualDisplayManager.ensureVirtualDisplay()
-            statusLog = ok
-                ? L10n.t("log.virtual_display_on")
-                : L10n.t("log.virtual_display_fallback")
-            if !ok {
-                captureManager.useVirtualDisplayMode = false
-                inputInjector.setVirtualDisplayID(0)
-            } else {
-                let displayID = virtualDisplayManager.displayID
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let ready = await self.virtualDisplayManager.ensureVirtualDisplayReady()
-                    guard self.virtualDisplayManager.displayID == displayID else { return }
-                    if ready {
-                        self.inputInjector.setVirtualDisplayID(displayID)
-                        await self.captureManager.syncNow()
-                    } else {
-                        self.captureManager.useVirtualDisplayMode = false
-                        self.virtualDisplayManager.destroyVirtualDisplay()
-                        self.statusLog = L10n.t("log.virtual_display_fallback")
-                        await self.captureManager.syncNow()
-                    }
+        if captureScheme == .virtualDisplay {
+            captureSchemeTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let ready = await self.virtualDisplayManager.applySelectedResolution()
+                guard !Task.isCancelled else { return }
+                self.captureManager.useVirtualDisplayMode = ready
+                if ready {
+                    self.statusLog = L10n.t("log.virtual_display_on")
+                } else {
+                    self.virtualDisplayManager.destroyVirtualDisplay()
+                    self.statusLog = L10n.t("log.virtual_display_fallback")
                 }
+                await self.captureManager.syncNow(refreshDesktop: true)
             }
         } else {
             inputInjector.setVirtualDisplayID(0)
             virtualDisplayManager.destroyVirtualDisplay()
             statusLog = L10n.t("log.main_display_restored")
-            Task { @MainActor [weak self] in
-                await self?.captureManager.syncNow()
+            captureSchemeTask = Task { @MainActor [weak self] in
+                guard !Task.isCancelled else { return }
+                await self?.captureManager.syncNow(refreshDesktop: true)
             }
         }
     }
 
     func returnWindowsToMainDisplay() {
+        captureSchemeTask?.cancel()
         captureManager.isRelocationPaused = true
         inputInjector.setVirtualDisplayID(0)
         virtualDisplayManager.destroyVirtualDisplay()

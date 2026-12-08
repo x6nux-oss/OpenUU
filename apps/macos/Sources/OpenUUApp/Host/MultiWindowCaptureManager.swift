@@ -83,7 +83,13 @@ final class MultiWindowCaptureManager {
     var useVirtualDisplayMode: Bool = false
     var isRelocationPaused: Bool = false
     var lastInteractedWindowID: UInt32 = 0
-    var hiDPIDownsamplingEnabled = false
+    var hiDPIDownsamplingEnabled = false {
+        didSet {
+            for engine in engines.values {
+                engine.setHiDPIDownsamplingEnabled(hiDPIDownsamplingEnabled)
+            }
+        }
+    }
     var dynamicResolutionEnabled: Bool = true {
         didSet {
             for engine in engines.values {
@@ -237,6 +243,10 @@ final class MultiWindowCaptureManager {
             let engine = ScreenCaptureEngine()
             engine.dynamicResolutionEnabled = dynamicResolutionEnabled
             engine.hiDPIDownsamplingEnabled = hiDPIDownsamplingEnabled
+            let virtualScale = virtualDisplayManager.flatMap { manager in
+                manager.displayID == display.displayID ? manager.backingScale : nil
+            }
+            engine.usesVirtualDisplayHiDPI = (virtualScale ?? 1) > 1
             engine.networkTier = networkTier
             engine.linkRTTMs = linkRTTMs
             engine.clientQuality = clientQuality
@@ -245,11 +255,12 @@ final class MultiWindowCaptureManager {
             engine.onEncodedFrame = { [weak self] codec, flags, winID, pts, w, h, data in
                 self?.onEncodedFrame?(codec, flags, winID, pts, w, h, data) ?? false
             }
-            fullDesktopSize = CGSize(width: CGFloat(display.width), height: CGFloat(display.height))
+            fullDesktopSize = CGDisplayBounds(display.displayID).size
             isSharingFullDesktop = true
             engines[Self.fullDesktopWindowID] = engine
             publishTopology(from: lastAppWindows, force: true)
-            try await engine.startDesktopCapture(display: display, windowID: Self.fullDesktopWindowID, fps: targetFPS)
+            try await engine.startDesktopCapture(display: display, windowID: Self.fullDesktopWindowID,
+                                                 fps: targetFPS, scaleFactor: virtualScale ?? 2)
             OpenUULogger.shared.info("CAPTURE", "started full_desktop display=\(display.displayID) res=\(display.width)x\(display.height) fps=\(targetFPS)")
             onStatus?(L10n.f("log.host_desktop_started", display.width, display.height))
         } catch {
@@ -271,7 +282,10 @@ final class MultiWindowCaptureManager {
         ensurePolling()
     }
 
-    func syncNow() async {
+    func syncNow(refreshDesktop: Bool = false) async {
+        if refreshDesktop, isSharingFullDesktop {
+            await startFullDesktopSharing()
+        }
         await syncAppWindows(forcePublish: true)
     }
 
@@ -577,11 +591,11 @@ final class MultiWindowCaptureManager {
         }
     }
 
-    private func startEngine(for window: SCWindow, isNormalWindow: Bool, usesVirtualDisplayHiDPI: Bool) async throws {
+    private func startEngine(for window: SCWindow, isNormalWindow: Bool, virtualDisplayScale: CGFloat?) async throws {
         let engine = ScreenCaptureEngine()
         engine.dynamicResolutionEnabled = dynamicResolutionEnabled
         engine.hiDPIDownsamplingEnabled = hiDPIDownsamplingEnabled
-        engine.usesVirtualDisplayHiDPI = usesVirtualDisplayHiDPI
+        engine.usesVirtualDisplayHiDPI = (virtualDisplayScale ?? 1) > 1
         engine.networkTier = networkTier
         engine.linkRTTMs = linkRTTMs
         engine.clientQuality = clientQuality
@@ -605,9 +619,11 @@ final class MultiWindowCaptureManager {
         try await engine.startCapture(
             window: window,
             fps: targetFPS,
+            scaleFactor: virtualDisplayScale ?? 2,
             treatAsFloatingPopover: !isNormalWindow
         )
         engines[window.windowID] = engine
+        engine.setHiDPIDownsamplingEnabled(hiDPIDownsamplingEnabled)
     }
 
     /// Maximum `windowLayer` captured as an interactive popover/menu (`NSMenu` is `101`); excludes macOS
@@ -1192,7 +1208,7 @@ final class MultiWindowCaptureManager {
         // normal windows onto the virtual display — UNLESS the app's primary window could not be moved onto the
         // virtual display (e.g. WeChat is in macOS Full Screen on the Host's physical monitor, where snatching child
         // windows onto an invisible virtual display would hide newly opened images/links/videos from the Host user).
-        if activelyIsolatingOnVD,
+        if useVirtualDisplayMode && !isRelocationPaused,
            let vdm = virtualDisplayManager,
            await vdm.ensureVirtualDisplayReady() {
             var movedAny = false
@@ -1413,13 +1429,12 @@ final class MultiWindowCaptureManager {
         // 2. Start engines for newly opened windows across all shared apps, and sync size for existing windows
         //    (including floating popovers such as WeChat's search dropdown, which expands dynamically while typing).
         var startedAny = false
-        let hiDPIDisplayBounds = virtualDisplayManager?.resolution.isHiDPI == true
-            ? virtualDisplayManager?.displayBounds?.insetBy(dx: -2, dy: -2)
-            : nil
+        let virtualBounds = virtualDisplayManager?.displayBounds?.insetBy(dx: -2, dy: -2)
+        let virtualScale = virtualDisplayManager?.backingScale
         for win in appWindows {
-            let usesHiDPI = hiDPIDisplayBounds?.contains(win.frame) == true
+            let displayScale = virtualBounds?.contains(win.frame) == true ? virtualScale : nil
             if trackedIDs.contains(win.windowID) {
-                engines[win.windowID]?.updateWindowLogicalSize(win.frame.size, usesVirtualDisplayHiDPI: usesHiDPI)
+                engines[win.windowID]?.updateWindowGeometry(win.frame, virtualDisplayScale: displayScale)
                 continue
             }
             let isNormal = isNormalAppWindow(win)
@@ -1431,7 +1446,7 @@ final class MultiWindowCaptureManager {
                 }
             }
             do {
-                try await startEngine(for: win, isNormalWindow: isNormal, usesVirtualDisplayHiDPI: usesHiDPI)
+                try await startEngine(for: win, isNormalWindow: isNormal, virtualDisplayScale: displayScale)
                 startedAny = true
                 let appName = win.owningApplication?.applicationName ?? "App"
                 OpenUULogger.shared.info("CAPTURE", "started win=\(win.windowID) app=\(appName) layer=\(win.windowLayer) normal=\(isNormal) frame=\(Int(win.frame.origin.x)),\(Int(win.frame.origin.y)) \(Int(win.frame.width))x\(Int(win.frame.height))")

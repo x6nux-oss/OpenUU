@@ -7,10 +7,18 @@ final class VideoSettingsTests: XCTestCase {
         XCTAssertEqual(VirtualDisplayResolution.presets.prefix(3).map(\.pickerLabel), [
             "1K · 1920×1080", "2K · 2560×1440", "4K · 3840×2160",
         ])
-        let retina = try XCTUnwrap(VirtualDisplayResolution("1920×1080"))
+        let fullHD = try XCTUnwrap(VirtualDisplayResolution("1920×1080"))
+        XCTAssertFalse(fullHD.isHiDPI)
+        XCTAssertEqual(fullHD.pixelWidth, 1920)
+        XCTAssertEqual(fullHD.pixelHeight, 1080)
+        let retina = try XCTUnwrap(VirtualDisplayResolution("4k-hidpi"))
         XCTAssertTrue(retina.isHiDPI)
+        XCTAssertEqual(retina.width, 1920)
+        XCTAssertEqual(retina.height, 1080)
         XCTAssertEqual(retina.pixelWidth, 3840)
         XCTAssertEqual(retina.pixelHeight, 2160)
+        XCTAssertTrue(VirtualDisplayResolution.presets.contains(retina))
+        XCTAssertNotEqual(fullHD, retina)
         XCTAssertFalse(VirtualDisplayResolution.presets[1].isHiDPI)
         XCTAssertFalse(VirtualDisplayResolution.standard.isHiDPI)
 
@@ -26,6 +34,7 @@ final class VideoSettingsTests: XCTestCase {
 
     func testPresetsAndManualBitrateReachEncoder() {
         let engine = ScreenCaptureEngine()
+        XCTAssertEqual(HostVideoQuality.maxBitrateLimitMbps, 120)
         let size = CGSize(width: 1920, height: 1080)
         for (preset, expectedWidth) in [(HostVideoQuality.standard, 960), (.hd, 1280), (.superHD, 1920), (.bluRay, 2560), (.original, 3840)] {
             engine.hostVideoQuality = preset
@@ -50,6 +59,19 @@ final class VideoSettingsTests: XCTestCase {
         XCTAssertEqual(engine.computeTargetBitrate(width: 960, height: 540, fps: 60), 1_200_000)
     }
 
+    func testManualBitrateRaisesLanCapWithoutChangingAuto() {
+        let engine = ScreenCaptureEngine()
+        engine.hostVideoQuality = .original
+        engine.clientQuality.mode = .original
+
+        XCTAssertEqual(engine.computeTargetBitrate(width: 3840, height: 2160, fps: 120), 16_000_000)
+        engine.hostBitrateLimitMbps = 120
+        XCTAssertGreaterThan(engine.computeTargetBitrate(width: 3840, height: 2160, fps: 120), 16_000_000)
+        XCTAssertLessThanOrEqual(engine.computeTargetBitrate(width: 3840, height: 2160, fps: 120), 120_000_000)
+        engine.hostBitrateLimitMbps = 10
+        XCTAssertLessThanOrEqual(engine.computeTargetBitrate(width: 3840, height: 2160, fps: 120), 10_000_000)
+    }
+
     func testUncappedFPSStillHonorsNetworkAndClientLimits() {
         let engine = ScreenCaptureEngine()
         XCTAssertEqual(engine.effectiveTargetFPS(baseFPS: 120), 120)
@@ -69,11 +91,27 @@ final class VideoSettingsTests: XCTestCase {
         let downsampled = engine.effectiveEncodeDimensions(for: size)
         XCTAssertEqual(downsampled.w, 1202)
         XCTAssertEqual(downsampled.h, 750)
+        let capture = engine.effectiveCaptureDimensions(for: size, encoding: downsampled)
+        XCTAssertEqual(capture.w, 2404)
+        XCTAssertEqual(capture.h, 1500)
 
         engine.hiDPIDownsamplingEnabled = false
         let native = engine.effectiveEncodeDimensions(for: size)
         XCTAssertEqual(native.w, 2404)
         XCTAssertEqual(native.h, 1500)
+    }
+
+    func testSingleWindowSupersamplingPreservesLogicalSizeAbove1080p() {
+        let engine = ScreenCaptureEngine()
+        let size = CGSize(width: 2400, height: 1350)
+        engine.hiDPIDownsamplingEnabled = true
+
+        let encoding = engine.effectiveEncodeDimensions(for: size)
+        let capture = engine.effectiveCaptureDimensions(for: size, encoding: encoding)
+        XCTAssertEqual(encoding.w, 2400)
+        XCTAssertEqual(encoding.h, 1350)
+        XCTAssertEqual(capture.w, 4800)
+        XCTAssertEqual(capture.h, 2700)
     }
 
     func testOneKVirtualDisplayCapturesFourKAndEncodesOneK() {

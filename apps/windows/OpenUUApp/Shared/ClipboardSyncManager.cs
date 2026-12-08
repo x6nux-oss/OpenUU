@@ -30,10 +30,10 @@ public sealed class ClipboardSyncManager
     private uint _lastSequenceNumber;
     private readonly Queue<string> _recentHashes = new();
     private readonly HashSet<string> _recentHashSet = new(StringComparer.Ordinal);
-    private DateTime _postApplyCooldownUntilUtc = DateTime.MinValue;
-    private bool _lastAppliedWasImage;
 
     private const int MaxRecentHashes = 64;
+    private const string ExcludeClipboardFormat = "ExcludeClipboardContentFromMonitorProcessing";
+    private const string RemoteImageClipboardFormat = "OpenUU.ClipboardSync.RemoteImage";
     private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".webp", ".bmp", ".gif"
@@ -67,8 +67,6 @@ public sealed class ClipboardSyncManager
         _pollTimer = null;
         _recentHashes.Clear();
         _recentHashSet.Clear();
-        _postApplyCooldownUntilUtc = DateTime.MinValue;
-        _lastAppliedWasImage = false;
     }
 
     public void SyncNowIfChanged()
@@ -119,12 +117,18 @@ public sealed class ClipboardSyncManager
         {
             var sc = new StringCollection();
             foreach (var p in existing) sc.Add(p);
-            System.Windows.Forms.Clipboard.SetFileDropList(sc);
-            _lastSequenceNumber = Win32Interop.GetClipboardSequenceNumber();
+            if (singleImage)
+            {
+                var dataObj = new System.Windows.Forms.DataObject();
+                dataObj.SetFileDropList(sc);
+                WriteRemoteClipboardImage(dataObj);
+            }
+            else
+            {
+                System.Windows.Forms.Clipboard.SetFileDropList(sc);
+                _lastSequenceNumber = Win32Interop.GetClipboardSequenceNumber();
+            }
         });
-        _postApplyCooldownUntilUtc = DateTime.UtcNow.AddSeconds(1.0);
-        _lastAppliedWasImage = singleImage;
-
         if (!forceWriteForDropPaste)
         {
             var names = string.Join(", ", existing.Select(Path.GetFileName));
@@ -152,8 +156,6 @@ public sealed class ClipboardSyncManager
                     System.Windows.Forms.Clipboard.SetText(text, System.Windows.Forms.TextDataFormat.UnicodeText);
                     _lastSequenceNumber = Win32Interop.GetClipboardSequenceNumber();
                 });
-                _postApplyCooldownUntilUtc = DateTime.UtcNow.AddMilliseconds(800);
-                _lastAppliedWasImage = false;
                 OnStatusLog?.Invoke(L10n.F("clip.applied_text", text.Length));
                 break;
             }
@@ -165,42 +167,57 @@ public sealed class ClipboardSyncManager
                 catch { return; }
                 if (bytes.Length == 0) return;
 
-                var hashes = new List<string> { hash, Sha256Hex("image:", bytes) };
-                if (ComputeCanonicalImagePixelHashFromBytes(bytes) is { } pxHash)
-                    hashes.Add(pxHash);
+                var hashes = ComputeImageHashes(bytes);
+                hashes.Add(hash);
                 if (HasSeenAny(hashes)) return;
-                RecordSeen(hashes);
 
                 RunOnStaClipboard(() =>
                 {
+                    var current = System.Windows.Forms.Clipboard.GetDataObject();
+                    if (current != null && !current.GetDataPresent(ExcludeClipboardFormat, false) &&
+                        ExtractPngFromClipboard(current) is { } currentPng && ComputeImageHashes(currentPng).Any(hashes.Contains))
+                    {
+                        RecordSeen(hashes);
+                        return;
+                    }
+
                     using var ms = new MemoryStream(bytes);
                     using var bmp = new Bitmap(ms);
+                    using var clipboardImage = new Bitmap(bmp);
+                    if (ComputeCanonicalImagePixelHash(clipboardImage) is { } clipboardPixelHash)
+                        hashes.Add(clipboardPixelHash);
+
                     var dataObj = new System.Windows.Forms.DataObject();
-                    dataObj.SetImage(new Bitmap(bmp));
+                    dataObj.SetImage(clipboardImage);
                     if ((mimeType ?? "image/png").Contains("png", StringComparison.OrdinalIgnoreCase))
                     {
                         dataObj.SetData("PNG", new MemoryStream(bytes));
                     }
-                    System.Windows.Forms.Clipboard.SetDataObject(dataObj, true);
-                    _lastSequenceNumber = Win32Interop.GetClipboardSequenceNumber();
+                    WriteRemoteClipboardImage(dataObj);
+                    RecordSeen(hashes);
+                    int kb = Math.Max(1, bytes.Length / 1024);
+                    OnStatusLog?.Invoke(L10n.F("clip.applied_img", kb));
                 });
-                _postApplyCooldownUntilUtc = DateTime.UtcNow.AddSeconds(1.0);
-                _lastAppliedWasImage = true;
-                int kb = Math.Max(1, bytes.Length / 1024);
-                OnStatusLog?.Invoke(L10n.F("clip.applied_img", kb));
                 break;
             }
         }
+    }
+
+    private void WriteRemoteClipboardImage(System.Windows.Forms.DataObject dataObj)
+    {
+        using var marker = new MemoryStream(new byte[] { 1 });
+        dataObj.SetData(RemoteImageClipboardFormat, false, marker);
+        System.Windows.Forms.Clipboard.SetDataObject(dataObj, true);
+        _lastSequenceNumber = Win32Interop.GetClipboardSequenceNumber();
     }
 
     private void CheckLocalClipboardIfChanged()
     {
         if (!_isRunning || !IsEnabled) return;
         uint curSeq = Win32Interop.GetClipboardSequenceNumber();
-        if (curSeq == _lastSequenceNumber) return;
+        uint previousSequence = _lastSequenceNumber;
+        if (curSeq == previousSequence) return;
         _lastSequenceNumber = curSeq;
-
-        bool inPostApplyWindow = DateTime.UtcNow < _postApplyCooldownUntilUtc;
 
         try
         {
@@ -208,7 +225,8 @@ public sealed class ClipboardSyncManager
             if (dataObj == null) return;
 
             // Respect Windows password manager concealed clipboard markers (1Password, Bitwarden, KeePass, Windows Cloud Clipboard)
-            if (dataObj.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing") ||
+            if (dataObj.GetDataPresent(ExcludeClipboardFormat, false) ||
+                dataObj.GetDataPresent(RemoteImageClipboardFormat, false) ||
                 dataObj.GetDataPresent("Clipboard Viewer Ignore"))
             {
                 return;
@@ -247,11 +265,6 @@ public sealed class ClipboardSyncManager
                         RecordSeen(candidateHashes);
                         return;
                     }
-                    if (inPostApplyWindow && _lastAppliedWasImage && singleImage)
-                    {
-                        RecordSeen(candidateHashes);
-                        return;
-                    }
                     RecordSeen(candidateHashes);
                     OnSendFiles?.Invoke(regularFiles);
                 }
@@ -259,17 +272,17 @@ public sealed class ClipboardSyncManager
             }
 
             // Priority 2: Image on clipboard (Win+Shift+S Snipping Tool, browser Copy Image, WeChat Copy Image)
-            var imgPayload = ExtractImageFromClipboard(dataObj);
-            if (imgPayload != null)
+            if (ExtractPngFromClipboard(dataObj) is { } pngBytes)
             {
-                var (mime, imgBytes) = imgPayload.Value;
-                if (imgBytes.Length > 0 && imgBytes.Length <= MaxImageBytes)
+                var hashes = ComputeImageHashes(pngBytes);
+                if (HasSeenAny(hashes)) return;
+                if (CompressPngIfNeeded(pngBytes) is { } imgPayload)
                 {
+                    var (mime, imgBytes) = imgPayload;
                     string dataHash = Sha256Hex("image:", imgBytes);
-                    var hashes = new List<string> { dataHash };
-                    if (ComputeCanonicalImagePixelHashFromBytes(imgBytes) is { } pxHash)
-                        hashes.Add(pxHash);
-                    if (HasSeenAny(hashes) || (inPostApplyWindow && _lastAppliedWasImage))
+                    if (imgBytes != pngBytes)
+                        hashes.AddRange(ComputeImageHashes(imgBytes));
+                    if (HasSeenAny(hashes))
                     {
                         RecordSeen(hashes);
                         return;
@@ -299,9 +312,12 @@ public sealed class ClipboardSyncManager
                 }
             }
         }
+        catch (ExternalException)
+        {
+            _lastSequenceNumber = previousSequence;
+        }
         catch
         {
-            // Clipboard may be momentarily locked by another process; next tick or pre-paste will catch up
         }
     }
 
@@ -429,59 +445,48 @@ public sealed class ClipboardSyncManager
         return Sha256Hex($"img-px:{origW}x{origH}:", rgba);
     }
 
-    private static (string MimeType, byte[] Data)? ExtractImageFromClipboard(System.Windows.Forms.IDataObject dataObj)
+    private static List<string> ComputeImageHashes(byte[] bytes)
     {
-        if (dataObj.GetDataPresent("PNG") && dataObj.GetData("PNG") is MemoryStream pngStream)
-        {
-            byte[] pngBytes = pngStream.ToArray();
-            if (pngBytes.Length > 0)
-                return CompressPngIfNeeded(pngBytes);
-        }
-
-        if (System.Windows.Forms.Clipboard.ContainsImage())
-        {
-            using var img = System.Windows.Forms.Clipboard.GetImage();
-            if (img != null)
-            {
-                using var ms = new MemoryStream();
-                img.Save(ms, ImageFormat.Png);
-                return CompressPngIfNeeded(ms.ToArray(), img);
-            }
-        }
-        return null;
+        var hashes = new List<string> { Sha256Hex("image:", bytes) };
+        if (ComputeCanonicalImagePixelHashFromBytes(bytes) is { } pixelHash)
+            hashes.Add(pixelHash);
+        return hashes;
     }
 
-    private static (string MimeType, byte[] Data)? CompressPngIfNeeded(byte[] pngBytes, Image? existingImg = null)
+    private static byte[]? ExtractPngFromClipboard(System.Windows.Forms.IDataObject dataObj)
+    {
+        var rawPng = dataObj.GetData("PNG", false);
+        if (rawPng is MemoryStream { Length: > 0 } pngStream)
+            return pngStream.ToArray();
+        if (rawPng is byte[] { Length: > 0 } pngBytes)
+            return pngBytes;
+
+        using var img = dataObj.GetData(System.Windows.Forms.DataFormats.Bitmap) as Image;
+        if (img == null) return null;
+        using var ms = new MemoryStream();
+        img.Save(ms, ImageFormat.Png);
+        return ms.ToArray();
+    }
+
+    private static (string MimeType, byte[] Data)? CompressPngIfNeeded(byte[] pngBytes)
     {
         if (pngBytes.Length <= PngToJpegThreshold)
             return ("image/png", pngBytes);
 
         try
         {
-            Image? owned = null;
-            var src = existingImg;
-            if (src == null)
+            using var sourceStream = new MemoryStream(pngBytes);
+            using var src = Image.FromStream(sourceStream);
+            var jpegCodec = ImageCodecInfo.GetImageEncoders().FirstOrDefault(c => c.FormatID == ImageFormat.Jpeg.Guid);
+            if (jpegCodec != null)
             {
-                owned = Image.FromStream(new MemoryStream(pngBytes));
-                src = owned;
-            }
-            try
-            {
-                var jpegCodec = ImageCodecInfo.GetImageEncoders().FirstOrDefault(c => c.FormatID == ImageFormat.Jpeg.Guid);
-                if (jpegCodec != null)
-                {
-                    using var encParams = new EncoderParameters(1);
-                    encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 88L);
-                    using var jpgStream = new MemoryStream();
-                    src.Save(jpgStream, jpegCodec, encParams);
-                    byte[] jpgBytes = jpgStream.ToArray();
-                    if (jpgBytes.Length <= MaxImageBytes)
-                        return ("image/jpeg", jpgBytes);
-                }
-            }
-            finally
-            {
-                owned?.Dispose();
+                using var encParams = new EncoderParameters(1);
+                encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 88L);
+                using var jpgStream = new MemoryStream();
+                src.Save(jpgStream, jpegCodec, encParams);
+                byte[] jpgBytes = jpgStream.ToArray();
+                if (jpgBytes.Length <= MaxImageBytes)
+                    return ("image/jpeg", jpgBytes);
             }
         }
         catch

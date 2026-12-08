@@ -3,7 +3,6 @@ import AppKit
 import CoreMedia
 import Foundation
 
-/// Real-time video stream telemetry displayed in the bottom-left Debug HUD overlay.
 struct VideoStreamTelemetry: Sendable {
     let codecName: String
     let fps: Int

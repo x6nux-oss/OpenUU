@@ -8,20 +8,26 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### English
 
-- Add live quality switching and receiver feedback on Windows controllers, and show the measured scale in the video debug overlay.
-- Add macOS streaming quality and bitrate controls, up to 120 FPS or unlimited capture, and controller-side quality switching.
-- Adapt video quality to per-window send queues and receiver feedback; retry static-frame refresh and fall back to software VP9 when supported. Add an optional VP9 4:4:4 mode for macOS peers.
-- Add 1K HiDPI virtual-display supersampling: capture the 4K backing image and use Lanczos filtering before encoding at logical size. Correct the debug overlay's scale label.
+- Add live quality switching and receiver feedback on Windows controllers. On macOS and Windows, show video stats and measured scale in a compact, single-line overlay with six selectable positions.
+- Add display and video settings to the macOS and Windows remote window toolbars, including full screen, fit to window, quality, and video stats.
+- Allow synced images in Windows clipboard history. Skip duplicate clipboard writes and prevent synced images from echoing back to the sender.
+- Add macOS streaming quality controls, a numeric bitrate limit field supporting up to 120 Mbps, up to 120 FPS or unlimited capture, and controller-side quality switching.
+- Adapt video quality to per-window send queues and receiver feedback. Retry static-frame refresh and fall back to software VP9 when supported. macOS and Windows controllers can enable VP9 True Color (4:4:4) with a compatible Mac host.
+- Apply virtual-display resolution changes to the running host and verify the actual macOS display mode. Separate native 1K/2K/4K modes from a fixed 4K HiDPI model with a 1920×1080 logical desktop. Use Lanczos filtering before encoding shared windows at logical size.
+- Apply single-window HiDPI supersampling while sharing. Capture native 2× Retina pixels and downsample to 1× logical size before encoding, subject to the selected quality and network limits.
 - Automate macOS ARM64 and Windows x64 releases from Stable and Beta tags and from branch pushes for Dev. Use `vX.Y.Z-pre.N` for new Beta tags and keep the 10 highest Beta versions by SemVer, including legacy `-exp.N` releases, and the latest five Dev releases.
 - Check `x6nux-oss/OpenUU` GitHub Releases for Stable, Beta, and Dev updates.
 - Size desktop single-app windows to the remote window once on open, within the local screen's limits. Send subsequent resize requests only during deliberate resizing on the controller.
 
 ### 简体中文
 
-- Windows 控制端新增会话内画质切换和接收端反馈，画面调试浮窗直接显示实际缩放比例。
-- 新增 macOS 画质、码率与最高 120 FPS 或无上限帧率设置，控制端可在会话中切换画质。
-- 根据每个窗口的发送队列和接收端反馈自适应调整画质；静帧补刷失败时重试，双方支持时可回退至软件 VP9。macOS 双端新增可选的 VP9 4:4:4 模式。
-- 新增 1K HiDPI 虚拟副屏超采样：采集 4K 像素画面，用 Lanczos 滤波缩至逻辑尺寸后编码；修正调试浮窗的缩放比例标注。
+- Windows 控制端新增会话内画质切换和接收端反馈。macOS 和 Windows 的画面监控浮窗改单行，显示实际缩放比例并提供六个停靠位置。
+- macOS 和 Windows 远程窗口工具栏新增显示与画面设置，包括全屏、适应窗口、画质和画面监控。
+- Windows 剪贴板历史可以保留同步图片。跳过重复写入，避免同步图片被回传给发送端。
+- 新增 macOS 画质设置、最高 120 Mbps 的码率上限输入框，以及最高 120 FPS 或无上限的帧率设置，控制端可在会话中切换画质。
+- 根据每个窗口的发送队列和接收端反馈自适应调整画质。静帧补刷失败时重试，双方支持时可回退至软件 VP9。macOS 和 Windows 控制端连接兼容的 Mac 被控端时，可开启 VP9 真彩（4:4:4）。
+- 修复运行中切换虚拟屏分辨率不生效的问题，并核验 macOS 实际显示模式。普通 1K/2K/4K 与固定 4K HiDPI 型号分开，后者提供 1920×1080 逻辑桌面。共享窗口通过 Lanczos 滤波缩至逻辑尺寸后编码。
+- 单窗口 HiDPI 超采样可在共享中切换。以 Retina 原生 2× 像素采集，缩至 1× 逻辑尺寸后编码，实际输出受画质档位和网络状况限制。
 - 自动构建并发布 macOS ARM64 和 Windows x64。稳定版与 Beta 由标签触发，Dev 由分支提交推送触发。新 Beta 使用 `vX.Y.Z-pre.N` 标签，按语义版本号保留最高的 10 个 Beta（含旧 `-exp.N` 版本），并保留最近五个 Dev。
 - 稳定版、Beta 和 Dev 更新统一查询 `x6nux-oss/OpenUU` 的 GitHub Releases。
 - 桌面单应用窗口首次打开时按被控端逻辑尺寸对齐，并限制在控制端可用区域内。后续仅在控制端主动调整窗口时发送尺寸请求。

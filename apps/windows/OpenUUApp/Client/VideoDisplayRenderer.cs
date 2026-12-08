@@ -27,6 +27,7 @@ public sealed class FastVideoRouter : IDisposable
     private bool _isWanMode;
 
     public Action<uint>? OnHevcUnsupported { get; set; }
+    public Action<uint>? OnVp9Unsupported { get; set; }
     public Action<uint, VideoReceiverFeedback>? OnVideoFeedback { get; set; }
 
     public void SetWanJitterMode(bool enabled)
@@ -52,6 +53,7 @@ public sealed class FastVideoRouter : IDisposable
             var created = new VideoDisplayRenderer();
             created.SetWanJitterMode(_isWanMode);
             created.OnHevcUnsupported = wid => OnHevcUnsupported?.Invoke(wid);
+            created.OnVp9Unsupported = wid => OnVp9Unsupported?.Invoke(wid);
             created.OnVideoFeedback = sample => OnVideoFeedback?.Invoke(windowId, sample);
             _entries[windowId] = new Entry { Renderer = created, Width = 0, Height = 0 };
             return created;
@@ -84,6 +86,7 @@ public sealed class FastVideoRouter : IDisposable
                 var created = new VideoDisplayRenderer();
                 created.SetWanJitterMode(_isWanMode);
                 created.OnHevcUnsupported = wid => OnHevcUnsupported?.Invoke(wid);
+                created.OnVp9Unsupported = wid => OnVp9Unsupported?.Invoke(wid);
                 created.OnVideoFeedback = sample => OnVideoFeedback?.Invoke(windowId, sample);
                 _entries[packet.WindowId] = new Entry
                 {
@@ -180,6 +183,7 @@ public sealed class VideoDisplayRenderer : IDisposable
     private readonly object _stagingLock = new();
 
     private static int _hevcProbeState = -1; // -1 = unknown, 0 = unsupported, 1 = supported
+    private static int _vp9ProbeState = -1;
 
     /// <summary>
     /// Probes once whether Windows Media Foundation can instantiate an HEVC (codec=2) video decoder.
@@ -215,6 +219,35 @@ public sealed class VideoDisplayRenderer : IDisposable
         Volatile.Write(ref _hevcProbeState, 0);
     }
 
+    public static bool ProbeVp9DecoderSupported()
+    {
+        int cached = Volatile.Read(ref _vp9ProbeState);
+        if (cached >= 0) return cached == 1;
+
+        bool supported = false;
+        try
+        {
+            if (OpenUUNativeMethods.openuu_vpx_available())
+            {
+                IntPtr decoder444 = OpenUUNativeMethods.openuu_vpx_decoder_create(64, 64, true);
+                IntPtr decoder420 = OpenUUNativeMethods.openuu_vpx_decoder_create(64, 64, false);
+                supported = decoder444 != IntPtr.Zero && decoder420 != IntPtr.Zero;
+                if (decoder444 != IntPtr.Zero)
+                    OpenUUNativeMethods.openuu_vpx_decoder_destroy(decoder444);
+                if (decoder420 != IntPtr.Zero)
+                    OpenUUNativeMethods.openuu_vpx_decoder_destroy(decoder420);
+            }
+        }
+        catch
+        {
+            supported = false;
+        }
+
+        Volatile.Write(ref _vp9ProbeState, supported ? 1 : 0);
+        OpenUULogger.Shared.Info("VIDEO", $"VP9 decoder capability probe: supported={supported}");
+        return supported;
+    }
+
     private long _totalDecodedFrames;
     private int _hevcFallbackActive;
     public long TotalDecodedFrames => Interlocked.Read(ref _totalDecodedFrames);
@@ -225,6 +258,7 @@ public sealed class VideoDisplayRenderer : IDisposable
     public Action<VideoStreamTelemetry>? OnTelemetryUpdated { get; set; }
     public Action<uint>? OnRequestKeyframe { get; set; }
     public Action<uint>? OnHevcUnsupported { get; set; }
+    public Action<uint>? OnVp9Unsupported { get; set; }
     public Action<VideoReceiverFeedback>? OnVideoFeedback { get; set; }
 
     private readonly object _feedbackLock = new();
@@ -285,6 +319,11 @@ public sealed class VideoDisplayRenderer : IDisposable
         bool hevcCreateFailed = false;
         bool hevcFallbackReported = false;
         int consecutiveHevcKeyframeErrors = 0;
+        bool vp9Disabled = false;
+        int consecutiveVp9KeyframeErrors = 0;
+        int vp9Width = 0;
+        int vp9Height = 0;
+        bool vp9Chroma444 = false;
 
         var sw = Stopwatch.StartNew();
         long statsWindowStartMs = 0;
@@ -299,6 +338,16 @@ public sealed class VideoDisplayRenderer : IDisposable
         double feedbackMaxRenderQueueMs = 0;
         int feedbackSkipped = 0;
         bool unsupportedCodecWarned = false;
+
+        void DisableVp9(uint windowId)
+        {
+            if (vp9Disabled) return;
+            if (decoder != IntPtr.Zero && activeCodec == 4)
+                DestroyDecoder(ref decoder, ref activeCodec);
+            vp9Disabled = true;
+            OpenUULogger.Shared.Warn("VIDEO", L10n.T("video.vp9_missing"));
+            OnVp9Unsupported?.Invoke(windowId);
+        }
 
         try
         {
@@ -332,7 +381,7 @@ public sealed class VideoDisplayRenderer : IDisposable
                     var packet = batch[i];
                     if (packet.Data.Length == 0) continue;
 
-                    if (packet.Codec is not (1 or 2))
+                    if (packet.Codec is not (1 or 2 or 4))
                     {
                         feedbackSkipped++;
                         if (!unsupportedCodecWarned)
@@ -343,11 +392,31 @@ public sealed class VideoDisplayRenderer : IDisposable
                         continue;
                     }
                     byte pktCodec = packet.Codec;
+                    bool isVp9 = pktCodec == 4;
+                    int packetVp9Width = 0;
+                    int packetVp9Height = 0;
+                    bool packetVp9Chroma444 = false;
+                    if (isVp9 &&
+                        (!TryParseVp9Payload(
+                            packet.Data,
+                            packet.Flags,
+                            out packetVp9Width,
+                            out packetVp9Height,
+                            out packetVp9Chroma444
+                        )))
+                    {
+                        feedbackSkipped++;
+                        OnRequestKeyframe?.Invoke(packet.WindowId);
+                        continue;
+                    }
+
                     double renderQueueMs = Math.Max(0, Stopwatch.GetElapsedTime(packet.ReceivedAtTicks).TotalMilliseconds);
                     feedbackMaxRenderQueueMs = Math.Max(feedbackMaxRenderQueueMs, renderQueueMs);
 
                     // Deduplicate repeated HEVC packets after decoder creation/decode fallback has already fired
                     if (pktCodec == 2 && hevcCreateFailed)
+                        continue;
+                    if (isVp9 && vp9Disabled)
                         continue;
 
                     if (pktCodec == 1 && hevcCreateFailed)
@@ -357,18 +426,47 @@ public sealed class VideoDisplayRenderer : IDisposable
                         Volatile.Write(ref _hevcFallbackActive, 0);
                     }
 
-                    if (decoder == IntPtr.Zero || activeCodec != pktCodec)
+                    bool keyframe = (packet.Flags & 0x01) != 0;
+                    bool vp9FormatChanged = isVp9 &&
+                        decoder != IntPtr.Zero &&
+                        activeCodec == 4 &&
+                        (vp9Width != packetVp9Width ||
+                         vp9Height != packetVp9Height ||
+                         vp9Chroma444 != packetVp9Chroma444);
+                    bool needsNewDecoder = decoder == IntPtr.Zero || activeCodec != pktCodec || vp9FormatChanged;
+                    if (needsNewDecoder && (isVp9 || activeCodec == 4) && !keyframe)
                     {
-                        if (decoder != IntPtr.Zero)
+                        feedbackSkipped++;
+                        OnRequestKeyframe?.Invoke(packet.WindowId);
+                        continue;
+                    }
+                    if (needsNewDecoder)
+                    {
+                        IntPtr newDecoder;
+                        if (isVp9)
                         {
-                            OpenUUNativeMethods.openuu_decoder_destroy(decoder);
-                            decoder = IntPtr.Zero;
+                            if (!ProbeVp9DecoderSupported())
+                            {
+                                DisableVp9(packet.WindowId);
+                                continue;
+                            }
+                            newDecoder = OpenUUNativeMethods.openuu_vpx_decoder_create(
+                                packetVp9Width,
+                                packetVp9Height,
+                                packetVp9Chroma444
+                            );
                         }
-                        activeCodec = pktCodec;
-                        decoder = OpenUUNativeMethods.openuu_decoder_create(activeCodec);
-                        if (decoder == IntPtr.Zero)
+                        else
                         {
-                            if (activeCodec == 2)
+                            newDecoder = OpenUUNativeMethods.openuu_decoder_create(pktCodec);
+                        }
+                        if (newDecoder == IntPtr.Zero)
+                        {
+                            if (isVp9)
+                            {
+                                DisableVp9(packet.WindowId);
+                            }
+                            else if (pktCodec == 2)
                             {
                                 hevcCreateFailed = true;
                                 Volatile.Write(ref _hevcFallbackActive, 1);
@@ -382,16 +480,36 @@ public sealed class VideoDisplayRenderer : IDisposable
                             }
                             continue;
                         }
+                        DestroyDecoder(ref decoder, ref activeCodec);
+                        decoder = newDecoder;
+                        activeCodec = pktCodec;
+                        if (isVp9)
+                        {
+                            vp9Width = packetVp9Width;
+                            vp9Height = packetVp9Height;
+                            vp9Chroma444 = packetVp9Chroma444;
+                        }
                     }
 
                     double t0 = sw.Elapsed.TotalMilliseconds;
-                    int rc = DecodeNativePacket(decoder, packet, out int decW, out int decH);
+                    int rc = isVp9
+                        ? DecodeVp9Packet(decoder, packet, packetVp9Width, packetVp9Height, out int decW, out int decH)
+                        : DecodeNativePacket(decoder, packet, out decW, out decH);
 
                     double decodeMs = Math.Max(0.01, sw.Elapsed.TotalMilliseconds - t0);
 
                     if (rc < 0)
                     {
-                        if (activeCodec == 2 && Interlocked.Read(ref _totalDecodedFrames) == 0 && (packet.Flags & 0x01) != 0)
+                        if (isVp9 && keyframe)
+                        {
+                            consecutiveVp9KeyframeErrors++;
+                            if (consecutiveVp9KeyframeErrors >= 3)
+                            {
+                                DisableVp9(packet.WindowId);
+                                continue;
+                            }
+                        }
+                        else if (activeCodec == 2 && Interlocked.Read(ref _totalDecodedFrames) == 0 && keyframe)
                         {
                             consecutiveHevcKeyframeErrors++;
                             if (consecutiveHevcKeyframeErrors >= 3)
@@ -419,6 +537,8 @@ public sealed class VideoDisplayRenderer : IDisposable
                     {
                         consecutiveHevcKeyframeErrors = 0;
                         Volatile.Write(ref _hevcFallbackActive, 0);
+                        if (isVp9)
+                            consecutiveVp9KeyframeErrors = 0;
                         long total = Interlocked.Increment(ref _totalDecodedFrames);
                         if (total == 1 || total == 5 || total % 60 == 0)
                         {
@@ -465,7 +585,12 @@ public sealed class VideoDisplayRenderer : IDisposable
                             int logH = Math.Max(1, packet.Height / 2);
                             double scale = (double)decW / logW;
 
-                            string codecName = packet.Codec == 2 ? "HEVC" : "H.264";
+                            string codecName = packet.Codec switch
+                            {
+                                2 => "HEVC",
+                                4 => packetVp9Chroma444 ? "VP9 4:4:4" : "VP9",
+                                _ => "H.264"
+                            };
                             var snap = new VideoStreamTelemetry(
                                 CodecName: codecName,
                                 Fps: fps,
@@ -510,8 +635,7 @@ public sealed class VideoDisplayRenderer : IDisposable
         }
         finally
         {
-            if (decoder != IntPtr.Zero)
-                OpenUUNativeMethods.openuu_decoder_destroy(decoder);
+            DestroyDecoder(ref decoder, ref activeCodec);
         }
     }
 
@@ -640,6 +764,76 @@ public sealed class VideoDisplayRenderer : IDisposable
 
         maxRenderQueueMs = 0;
         skipped = 0;
+    }
+
+    private static bool TryParseVp9Payload(byte[] data, byte flags, out int width, out int height, out bool chroma444)
+    {
+        width = 0;
+        height = 0;
+        chroma444 = false;
+        if (data.Length <= 4) return false;
+        width = data[0] << 8 | data[1];
+        height = data[2] << 8 | data[3];
+        chroma444 = (flags & 0x04) != 0;
+        return width is >= 2 and <= 3840 &&
+               height is >= 2 and <= 3840 &&
+               width % 2 == 0 &&
+               height % 2 == 0;
+    }
+
+    private static void DestroyDecoder(ref IntPtr decoder, ref byte codec)
+    {
+        if (decoder == IntPtr.Zero) return;
+        if (codec == 4)
+            OpenUUNativeMethods.openuu_vpx_decoder_destroy(decoder);
+        else
+            OpenUUNativeMethods.openuu_decoder_destroy(decoder);
+        decoder = IntPtr.Zero;
+        codec = 0;
+    }
+
+    private int DecodeVp9Packet(
+        IntPtr decoder,
+        EncodedVideoPacket packet,
+        int width,
+        int height,
+        out int decW,
+        out int decH
+    )
+    {
+        decW = width;
+        decH = height;
+        int required = width * height * 4;
+        lock (_stagingLock)
+        {
+            byte[] target = _bgraStaging;
+            bool replaceStaging = _stagingW != width || _stagingH != height || _bgraStaging.Length != required;
+            if (replaceStaging)
+                target = new byte[required];
+
+            if (!OpenUUNativeMethods.openuu_win_vp9_decode_bgra(
+                    decoder,
+                    packet.Data,
+                    (nuint)packet.Data.Length,
+                    target,
+                    (nuint)target.Length
+                ))
+            {
+                return -1;
+            }
+
+            if (replaceStaging)
+            {
+                _bgraStaging = target;
+                _stagingW = width;
+                _stagingH = height;
+            }
+            _stagingFrameSize = (
+                packet.Width > 0 ? packet.Width : (ushort)width,
+                packet.Height > 0 ? packet.Height : (ushort)height
+            );
+        }
+        return 1;
     }
 
     private unsafe int DecodeNativePacket(IntPtr decoder, EncodedVideoPacket packet, out int decW, out int decH)

@@ -331,18 +331,22 @@ public sealed unsafe class OpenUUBridge : IDisposable
         uint maxFps = 0,
         uint maxBitrateKbps = 0,
         bool preferHevc = false,
-        bool hevcUnsupported = false
+        bool hevcUnsupported = false,
+        bool supportsVp9 = false,
+        bool prefer444 = false
     )
     {
         if (_disposed || _runtime == IntPtr.Zero) return;
-        OpenUUNativeMethods.openuu_send_stream_quality(
+        OpenUUNativeMethods.openuu_send_stream_quality_with_codecs(
             _runtime,
             qualityMode,
             maxLongEdge,
             maxFps,
             maxBitrateKbps,
             preferHevc && !hevcUnsupported,
-            hevcUnsupported
+            hevcUnsupported,
+            supportsVp9,
+            prefer444 && supportsVp9
         );
     }
 

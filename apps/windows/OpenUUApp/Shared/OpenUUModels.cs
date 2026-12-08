@@ -511,3 +511,36 @@ public sealed record VideoStreamTelemetry(
     int SkippedBurstFrames,
     long UpdatedAtTicks
 );
+
+public enum DebugHudPosition
+{
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+public static class DebugHudPositionExtensions
+{
+    public static string ToCode(this DebugHudPosition position) => position switch
+    {
+        DebugHudPosition.TopLeft => "top_left",
+        DebugHudPosition.TopCenter => "top_center",
+        DebugHudPosition.TopRight => "top_right",
+        DebugHudPosition.BottomCenter => "bottom_center",
+        DebugHudPosition.BottomRight => "bottom_right",
+        _ => "bottom_left",
+    };
+
+    public static DebugHudPosition FromCode(string? code) => code?.ToLowerInvariant() switch
+    {
+        "top_left" => DebugHudPosition.TopLeft,
+        "top_center" => DebugHudPosition.TopCenter,
+        "top_right" => DebugHudPosition.TopRight,
+        "bottom_center" => DebugHudPosition.BottomCenter,
+        "bottom_right" => DebugHudPosition.BottomRight,
+        _ => DebugHudPosition.BottomLeft,
+    };
+}

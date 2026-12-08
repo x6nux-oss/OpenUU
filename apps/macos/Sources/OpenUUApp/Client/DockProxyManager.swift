@@ -559,6 +559,9 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
     private var knownWindows: [UInt32: ParentToProxyWindowSpec] = [:]
     private var locallyClosedWindows: Set<UInt32> = []
     private var showDebugHUD = false
+    private var debugHUDPosition: VideoHUDPosition = .bottomLeft
+    private var streamQuality: ClientStreamQuality = .auto
+    private var prefersChroma444 = false
     private var isAudioMuted = false
     private var isTerminatingProgrammatically = false
     private var parentWatchTimer: Timer?
@@ -778,6 +781,15 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
     // MARK: - Parent -> Child Control Dispatch
 
     private func handleParentControl(_ msg: ParentToProxyControl) {
+        if let position = msg.debugHUDPosition {
+            debugHUDPosition = position
+            for ctrl in proxyWindows.values { ctrl.setDebugHUDPosition(position) }
+        }
+        if let quality = msg.streamQuality { streamQuality = quality }
+        if let prefer444 = msg.prefersChroma444 { prefersChroma444 = prefer444 }
+        if msg.streamQuality != nil || msg.prefersChroma444 != nil {
+            for ctrl in proxyWindows.values { ctrl.setVideoPreferences(streamQuality, prefersChroma444: prefersChroma444) }
+        }
         switch msg.kind {
         case .syncInitialState:
             if let hud = msg.boolValue {
@@ -835,6 +847,9 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
                     ctrl.setDebugHUDVisible(visible)
                 }
             }
+
+        case .setVideoPreferences:
+            break
 
         case .setAudioMuted:
             if let muted = msg.boolValue {
@@ -984,6 +999,9 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
             }
         )
         controller.setDebugHUDVisible(showDebugHUD)
+        controller.setDebugHUDPosition(debugHUDPosition)
+        controller.setVideoPreferences(streamQuality, prefersChroma444: prefersChroma444)
+        controller.onDisplayControl = { [weak self] message in self?.ipcClient.sendControl(message) }
         controller.setAudioMuted(isAudioMuted)
         controller.onToggleAudioMute = { [weak self] in
             self?.ipcClient.sendControl(ProxyToParentControl(kind: .toggleAudioMute))

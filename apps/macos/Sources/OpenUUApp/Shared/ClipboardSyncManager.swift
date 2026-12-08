@@ -18,13 +18,15 @@ final class ClipboardSyncManager {
 
     private var pollTimer: Timer?
     private var isRunning = false
-    private var lastObservedChangeCount: Int = NSPasteboard.general.changeCount
+    private let pasteboard: NSPasteboard
+    private var lastObservedChangeCount: Int
     private var recentHashes: [String] = []
     private var recentHashSet: Set<String> = []
     private var postApplyCooldownUntil: CFAbsoluteTime = 0
     private var lastAppliedWasImage: Bool = false
 
     private static let maxRecentHashes = 64
+    private static let remoteImageType = NSPasteboard.PasteboardType("ren.onekb.openuu.clipboard.remote-image")
     private static let concealedTypes: Set<String> = [
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
@@ -37,10 +39,15 @@ final class ClipboardSyncManager {
     private static let maxImageBytes = 12 * 1024 * 1024   // 12 MiB
     private static let pngToJpegThreshold = 5 * 1024 * 1024
 
+    init(pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
+        lastObservedChangeCount = pasteboard.changeCount
+    }
+
     func start() {
         guard !isRunning else { return }
         isRunning = true
-        lastObservedChangeCount = NSPasteboard.general.changeCount
+        lastObservedChangeCount = pasteboard.changeCount
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -67,7 +74,7 @@ final class ClipboardSyncManager {
 
     /// Call after an internal pasteboard write (e.g., dropped file injection) so we don't echo it back to peer.
     func ignoreCurrentPasteboardChange(forFiles urls: [URL] = []) {
-        lastObservedChangeCount = NSPasteboard.general.changeCount
+        lastObservedChangeCount = pasteboard.changeCount
         if !urls.isEmpty {
             var hashes = [computeFileListContentHash(urls)]
             if urls.count == 1, Self.isImageFile(urls[0]),
@@ -104,7 +111,7 @@ final class ClipboardSyncManager {
         }
         recordSeen(hashes)
 
-        let pb = NSPasteboard.general
+        let pb = pasteboard
         pb.clearContents()
         pb.writeObjects(existing as [NSURL])
         lastObservedChangeCount = pb.changeCount
@@ -121,7 +128,7 @@ final class ClipboardSyncManager {
             return
         }
 
-        let pb = NSPasteboard.general
+        let pb = pasteboard
         switch clipKind {
         case 0: // TEXT
             guard let text, !text.isEmpty else { return }
@@ -150,18 +157,24 @@ final class ClipboardSyncManager {
             if hasSeenAny(hashes) {
                 return
             }
-            recordSeen(hashes)
-
-            pb.clearContents()
             let mime = (mimeType ?? "image/png").lowercased()
+            let item = NSPasteboardItem()
             if mime == "image/jpeg" || mime == "image/jpg" {
-                pb.setData(data, forType: NSPasteboard.PasteboardType("public.jpeg"))
+                item.setData(data, forType: NSPasteboard.PasteboardType("public.jpeg"))
                 if let img = NSImage(data: data), let tiff = img.tiffRepresentation {
-                    pb.setData(tiff, forType: .tiff)
+                    item.setData(tiff, forType: .tiff)
+                    if let pixelHash = computeCanonicalImagePixelHash(data: tiff) {
+                        hashes.append(pixelHash)
+                    }
                 }
             } else {
-                pb.setData(data, forType: .png)
+                item.setData(data, forType: .png)
             }
+            item.setData(Data([1]), forType: Self.remoteImageType)
+
+            pb.clearContents()
+            guard pb.writeObjects([item]) else { return }
+            recordSeen(hashes)
             lastObservedChangeCount = pb.changeCount
             postApplyCooldownUntil = CFAbsoluteTimeGetCurrent() + 1.0
             lastAppliedWasImage = true
@@ -175,14 +188,14 @@ final class ClipboardSyncManager {
 
     private func checkLocalPasteboardIfChanged() {
         guard isRunning, isEnabled else { return }
-        let pb = NSPasteboard.general
+        let pb = pasteboard
         let currentCount = pb.changeCount
         guard currentCount != lastObservedChangeCount else { return }
         lastObservedChangeCount = currentCount
 
         let rawTypes = Set((pb.types ?? []).map(\.rawValue))
         // Never sync concealed/transient items from password managers (1Password, Keychain, etc.).
-        if !rawTypes.isDisjoint(with: Self.concealedTypes) {
+        if rawTypes.contains(Self.remoteImageType.rawValue) || !rawTypes.isDisjoint(with: Self.concealedTypes) {
             return
         }
 

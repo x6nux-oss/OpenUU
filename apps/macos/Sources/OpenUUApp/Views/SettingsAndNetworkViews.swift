@@ -143,16 +143,20 @@ struct SecurityAndQualityView: View {
                         HStack {
                             Text(L10n.t("settings.video_bitrate"))
                                 .frame(width: 128, alignment: .leading)
-                            Stepper(value: $state.hostBitrateLimitMbps, in: 0...16) {
-                                if state.hostBitrateLimitMbps > 0 {
-                                    Text("\(state.hostBitrateLimitMbps) Mbps")
-                                } else if state.hostVideoQuality.bitrateLimitMbps > 0 {
-                                    Text(L10n.f("settings.video_bitrate_preset", state.hostVideoQuality.bitrateLimitMbps))
-                                } else {
-                                    Text(L10n.t("settings.video_quality.auto"))
-                                }
+                            TextField("0", value: Binding(
+                                get: { state.hostBitrateLimitMbps },
+                                set: { state.hostBitrateLimitMbps = min(HostVideoQuality.maxBitrateLimitMbps, max(0, $0)) }
+                            ), format: .number)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 80)
+                                .multilineTextAlignment(.trailing)
+                                .accessibilityLabel(L10n.t("settings.video_bitrate"))
+                            Text("Mbps")
+                            if state.hostBitrateLimitMbps == 0,
+                               state.hostVideoQuality.bitrateLimitMbps > 0 {
+                                Text(L10n.f("settings.video_bitrate_preset", state.hostVideoQuality.bitrateLimitMbps))
+                                    .foregroundStyle(.secondary)
                             }
-                            .accessibilityLabel(L10n.t("settings.video_bitrate"))
                             Button(L10n.t("settings.video_quality.auto")) {
                                 state.hostBitrateLimitMbps = 0
                             }
@@ -173,6 +177,14 @@ struct SecurityAndQualityView: View {
                         }
                         Toggle(L10n.t("settings.debug_hud"), isOn: $state.showDebugHUD)
                             .toggleStyle(.checkbox)
+                        if state.showDebugHUD {
+                            Picker(L10n.t("settings.hud_position"), selection: $state.debugHUDPosition) {
+                                ForEach(VideoHUDPosition.allCases, id: \.self) { position in
+                                    Text(position.label).tag(position)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -28,6 +28,7 @@ public sealed class UserPrefsModel
     public bool DynamicRes { get; set; } = true;
     public int TargetFps { get; set; } = 45;
     public bool DebugHud { get; set; } = false;
+    public string DebugHudPosition { get; set; } = "bottom_left";
     public bool MapCtrlToMacCommand { get; set; } = true;
     public string CaptureScheme { get; set; } = "main";
     public double DrawerHeight { get; set; } = 215.0;
@@ -237,6 +238,22 @@ public sealed class AppState : ObservableBase, IDisposable
                 foreach (var s in _sessions.Values)
                     s.ShowDebugHud = value;
                 _prefs.DebugHud = value;
+                SavePrefs();
+            }
+        }
+    }
+
+    private DebugHudPosition _debugHudPlacement = DebugHudPosition.BottomLeft;
+    public DebugHudPosition DebugHudPlacement
+    {
+        get => _debugHudPlacement;
+        set
+        {
+            if (SetField(ref _debugHudPlacement, value))
+            {
+                foreach (var s in _sessions.Values)
+                    s.DebugHudPlacement = value;
+                _prefs.DebugHudPosition = value.ToCode();
                 SavePrefs();
             }
         }
@@ -705,6 +722,7 @@ public sealed class AppState : ObservableBase, IDisposable
         _dynamicResolutionBoost = _prefs.DynamicRes;
         _targetFps = _prefs.TargetFps is 30 or 45 or 60 ? _prefs.TargetFps : 45;
         _showDebugHud = _prefs.DebugHud;
+        _debugHudPlacement = DebugHudPositionExtensions.FromCode(_prefs.DebugHudPosition);
         _mapCtrlToMacCommand = _prefs.MapCtrlToMacCommand;
         _captureScheme = string.IsNullOrWhiteSpace(_prefs.CaptureScheme) ? "main" : _prefs.CaptureScheme;
         _suppressAntiFraudWarning = _prefs.SuppressAntiFraudWarning;
@@ -1198,8 +1216,11 @@ public sealed class AppState : ObservableBase, IDisposable
         )
         {
             ShowDebugHud = _showDebugHud,
+            DebugHudPlacement = _debugHudPlacement,
             MapCtrlToMacCommandPref = _mapCtrlToMacCommand
         };
+        sess.DebugHudVisibilityChanged += SyncDebugHudFromSession;
+        sess.DebugHudPositionChanged += SyncDebugHudPlacementFromSession;
 
         sess.OnStateMutated = () =>
         {
@@ -1245,6 +1266,28 @@ public sealed class AppState : ObservableBase, IDisposable
         _sessions[device.Id] = sess;
         _activeSessionOrder.Insert(0, device.Id);
         return sess;
+    }
+
+    private void SyncDebugHudFromSession(bool visible)
+    {
+        if (_showDebugHud == visible) return;
+        _showDebugHud = visible;
+        _prefs.DebugHud = visible;
+        SavePrefs();
+        OnPropertyChanged(nameof(ShowDebugHud));
+        foreach (var session in _sessions.Values)
+            session.ShowDebugHud = visible;
+    }
+
+    private void SyncDebugHudPlacementFromSession(DebugHudPosition position)
+    {
+        if (_debugHudPlacement == position) return;
+        _debugHudPlacement = position;
+        _prefs.DebugHudPosition = position.ToCode();
+        SavePrefs();
+        OnPropertyChanged(nameof(DebugHudPlacement));
+        foreach (var session in _sessions.Values)
+            session.DebugHudPlacement = position;
     }
 
     private void RefreshConnectedSessionsList()

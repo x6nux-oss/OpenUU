@@ -310,6 +310,7 @@ public partial class MainWindow : Window
 
             DynResCheck.IsChecked = _state.DynamicResolutionBoost;
             DebugHudCheck.IsChecked = _state.ShowDebugHud;
+            DebugHudPositionCombo.SelectedIndex = (int)_state.DebugHudPlacement;
             RemoteAudioCheck.IsChecked = _state.RemoteAudioEnabled;
             MuteHostAudioCheck.IsChecked = _state.MuteHostAudioDuringRemote;
             MuteHostAudioCheck.IsEnabled = _state.RemoteAudioEnabled;
@@ -796,6 +797,23 @@ public partial class MainWindow : Window
             if (qualityCombo.SelectedItem is System.Windows.Controls.ComboBoxItem { Tag: ClientStreamQualityMode quality })
                 sess.StreamQuality = quality;
         };
+        if (sess.SupportsVp9)
+        {
+            var chk444 = new System.Windows.Controls.CheckBox
+            {
+                Content = "4:4:4",
+                ToolTip = L10n.T("session.chroma444_tip"),
+                IsChecked = sess.PrefersChroma444,
+                IsEnabled = sess.IsConnected,
+                VerticalAlignment = VerticalAlignment.Center,
+                FontSize = 11.5,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            System.Windows.Automation.AutomationProperties.SetName(chk444, L10n.T("session.chroma444_tip"));
+            chk444.Checked += (_, _) => sess.SetPrefersChroma444(true);
+            chk444.Unchecked += (_, _) => sess.SetPrefersChroma444(false);
+            rightStack.Children.Add(chk444);
+        }
         var btnAudio = new System.Windows.Controls.Button
         {
             Content = sess.IsAudioMuted ? L10n.T("home.audio_muted") : L10n.T("home.audio_on"),
@@ -1789,6 +1807,12 @@ public partial class MainWindow : Window
         _state.SilentClickMode = SilentClickCheck.IsChecked == true;
         _state.HoverCursorSync = HoverCursorCheck.IsChecked == true;
         _state.PreventDisplaySleep = PreventSleepCheck.IsChecked == true;
+    }
+
+    private void DebugHudPositionCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingUi || !IsInitialized || DebugHudPositionCombo.SelectedIndex < 0) return;
+        _state.DebugHudPlacement = (DebugHudPosition)DebugHudPositionCombo.SelectedIndex;
     }
 
     private void RelaunchAdminBtn_Click(object sender, RoutedEventArgs e) => _state.RelaunchAsAdministrator();

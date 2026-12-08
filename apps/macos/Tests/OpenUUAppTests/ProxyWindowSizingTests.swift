@@ -4,6 +4,35 @@ import XCTest
 
 @MainActor
 final class ProxyWindowSizingTests: XCTestCase {
+    func testToolbarSettingsSurviveProxyIPC() throws {
+        let request = ProxyToParentControl(kind: .setVideoPreferences, windowID: 7, streamQuality: .original)
+        let decodedRequest = try JSONDecoder().decode(ProxyToParentControl.self, from: JSONEncoder().encode(request))
+        XCTAssertEqual(decodedRequest.kind, .setVideoPreferences)
+        XCTAssertEqual(decodedRequest.windowID, 7)
+        XCTAssertEqual(decodedRequest.streamQuality, .original)
+
+        let settings = ParentToProxyControl(kind: .syncInitialState, debugHUDPosition: .topCenter,
+                                            streamQuality: .original, prefersChroma444: true)
+        let decodedSettings = try JSONDecoder().decode(ParentToProxyControl.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(decodedSettings.debugHUDPosition, .topCenter)
+        XCTAssertEqual(decodedSettings.streamQuality, .original)
+        XCTAssertEqual(decodedSettings.prefersChroma444, true)
+    }
+
+    func testVideoStatsRespectAllSixPositionsAndFitNarrowWindows() {
+        let bounds = CGRect(x: 0, y: 0, width: 700, height: 400)
+        let positions = VideoHUDPosition.allCases.map {
+            $0.frame(in: bounds, width: 300, height: 24, topInset: 10).origin
+        }
+        XCTAssertEqual(positions, [
+            CGPoint(x: 10, y: 366), CGPoint(x: 200, y: 366), CGPoint(x: 390, y: 366),
+            CGPoint(x: 10, y: 10), CGPoint(x: 200, y: 10), CGPoint(x: 390, y: 10),
+        ])
+        let narrow = CGRect(x: 0, y: 0, width: 120, height: 80)
+        let frame = VideoHUDPosition.topRight.frame(in: narrow, width: 300, height: 24, topInset: 38)
+        XCTAssertEqual(frame, CGRect(x: 10, y: 18, width: 100, height: 24))
+    }
+
     func testRemoteSizeChangesOnlyUpdateVideoAfterInitialFit() throws {
         let controller = ProxyWindowController(bridge: SizingTestSink())
 

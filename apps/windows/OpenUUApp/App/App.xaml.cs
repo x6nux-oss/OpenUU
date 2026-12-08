@@ -600,6 +600,49 @@ public partial class OpenUUApplication : System.Windows.Application
         sess.Bridge.SendKey(activeWinId, 8 /* C */, isDown: false, isRepeat: false, modifiers: KeyCodeMapper.ModCmd);
         sess.Bridge.SendClipboardText("win-e2e-clip-hash-1", "Hello from Windows E2E");
 
+        const string TestImage = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC";
+        var clipboard = System.Windows.Forms.Clipboard.GetDataObject();
+        try
+        {
+            _state.ClipboardSync.ApplyRemoteClipboard("win-e2e-clip-image-1", 1, null, "image/png", TestImage);
+            var received = System.Windows.Forms.Clipboard.GetDataObject();
+            using var receivedImage = System.Windows.Forms.Clipboard.GetImage();
+            bool canPaste = receivedImage is { Width: 2, Height: 2 };
+            bool canEnterHistory = received?.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing", false) == false;
+            bool hasSourceMarker = received?.GetDataPresent("OpenUU.ClipboardSync.RemoteImage", false) == true;
+            uint sequence = Win32Interop.GetClipboardSequenceNumber();
+            _state.ClipboardSync.ApplyRemoteClipboard("win-e2e-clip-image-2", 1, null, "image/png", TestImage);
+            bool deduplicated = Win32Interop.GetClipboardSequenceNumber() == sequence;
+            var freshClipboardSync = new ClipboardSyncManager();
+            freshClipboardSync.ApplyRemoteClipboard("win-e2e-clip-image-3", 1, null, "image/png", TestImage);
+            bool didNotRewriteCurrentImage = Win32Interop.GetClipboardSequenceNumber() == sequence;
+            bool echoed = false;
+            var originalOnSendImage = _state.ClipboardSync.OnSendImage;
+            try
+            {
+                _state.ClipboardSync.OnSendImage = (_, _, _) => echoed = true;
+                if (receivedImage != null)
+                {
+                    System.Windows.Forms.Clipboard.SetImage(receivedImage);
+                    _state.ClipboardSync.SyncNowIfChanged();
+                }
+            }
+            finally
+            {
+                _state.ClipboardSync.OnSendImage = originalOnSendImage;
+            }
+            bool passed = canPaste && canEnterHistory && hasSourceMarker && deduplicated && didNotRewriteCurrentImage && !echoed;
+            OpenUULogger.Shared.Info("OpenUUE2E", $"REMOTE_CLIPBOARD_IMAGE {(passed ? "PASS" : "FAIL")}");
+        }
+        finally
+        {
+            if (clipboard != null)
+                System.Windows.Forms.Clipboard.SetDataObject(clipboard, true);
+            else
+                System.Windows.Forms.Clipboard.Clear();
+            _state.ClipboardSync.IgnoreCurrentClipboardChange();
+        }
+
         OpenUULogger.Shared.Info("OpenUUE2E", $"E2E_ALL_SENT decoded_frames={sess.TotalDecodedFramesAcrossWindows()}");
 
         await Task.Delay(1200);

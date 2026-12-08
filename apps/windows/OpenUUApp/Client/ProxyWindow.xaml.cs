@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -34,6 +36,7 @@ public partial class ProxyWindow : Window
     private bool _isApplyingProgrammaticSize;
     private System.Windows.Size? _interactiveResizeStart;
     private bool _isDebugHudEnabled;
+    private DebugHudPosition _debugHudPlacement = DebugHudPosition.BottomLeft;
     private bool _isAudioMuted;
     private string? _lastBadgeText;
     private long _lastResizeSentMs;
@@ -43,6 +46,14 @@ public partial class ProxyWindow : Window
     private CancellationTokenSource? _settleAspectCts;
     private DispatcherTimer? _hudIdleTimer;
     private VideoStreamTelemetry? _lastTelemetry;
+    private bool _isFullscreen;
+    private bool _fitToWindow;
+    private bool _isToolbarPinned;
+    private bool _isDisplayMenuOpen;
+    private bool _suppressResizeSync;
+    private WindowState _preFullscreenState;
+    private bool _preFullscreenTopmost;
+    private Win32Interop.RECT _preFullscreenRect;
 
     private bool _isLeftMouseDown;
     private bool _didStartLocalDragOut;
@@ -56,6 +67,16 @@ public partial class ProxyWindow : Window
     public bool IsFloatingPopover { get; private set; }
     public bool IsOverlayPreview { get; private set; }
     public bool MapCtrlToMacCommand { get; set; } = true;
+    private RemotePeerSession? _session;
+    public RemotePeerSession? Session
+    {
+        get => _session;
+        set
+        {
+            _session = value;
+            RefreshSessionToolbar();
+        }
+    }
     public System.Windows.Size RemoteLogicalSize { get; private set; } = new(960, 640);
     internal bool UsesRemoteWindowSize => !IsFloatingPopover && _currentWindowId != 0 &&
                                           _currentWindowId != MultiWindowCaptureManager.FullDesktopWindowId;
@@ -81,6 +102,8 @@ public partial class ProxyWindow : Window
         _onDebugLog = onDebugLog;
 
         InitializeComponent();
+        ApplyDebugHudPlacement();
+        HoverTitlebarPill.IsVisibleChanged += (_, _) => ApplyDebugHudPlacement();
 
         Left = initialOrigin.X;
         Top = initialOrigin.Y;
@@ -114,7 +137,12 @@ public partial class ProxyWindow : Window
         };
 
         SourceInitialized += OnSourceInitialized;
-        Loaded += (_, _) => InteractiveSurface.Focus();
+        Loaded += (_, _) =>
+        {
+            UpdateDebugHudBounds();
+            RefreshSessionToolbar();
+            InteractiveSurface.Focus();
+        };
         LocationChanged += (_, _) =>
         {
             if (!IsFloatingPopover)
@@ -176,7 +204,8 @@ public partial class ProxyWindow : Window
 
     private IntPtr OnWindowMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (message == WmSizing && UsesRemoteWindowSize && _hasAutoSized && !_isApplyingProgrammaticSize)
+        if (message == WmSizing && UsesRemoteWindowSize && _hasAutoSized && !_isApplyingProgrammaticSize &&
+            !_suppressResizeSync && !_isFullscreen && !_fitToWindow)
         {
             _interactiveResizeStart ??= new System.Windows.Size(ActualWidth, ActualHeight);
         }
@@ -184,8 +213,8 @@ public partial class ProxyWindow : Window
         {
             _interactiveResizeStart = null;
             UpdateLayout();
-            if (UsesRemoteWindowSize && (ActualWidth != start.Width || ActualHeight != start.Height ||
-                                        _lastResizeSent != default))
+            if (UsesRemoteWindowSize && !_suppressResizeSync && !_isFullscreen && !_fitToWindow &&
+                (ActualWidth != start.Width || ActualHeight != start.Height || _lastResizeSent != default))
                 SendRemoteWindowSize(((float)ActualWidth, (float)ActualHeight));
             _lastResizeSent = default;
         }
@@ -195,12 +224,34 @@ public partial class ProxyWindow : Window
     public void RefreshLocalizedUi()
     {
         bool isDesktop = _currentWindowId == MultiWindowCaptureManager.FullDesktopWindowId;
-        CloseStreamBtn.Content = isDesktop ? L10n.T("proxy.exit_desktop") : L10n.T("proxy.close_stream");
+        CloseStreamBtn.ToolTip = L10n.T(isDesktop ? "proxy.exit_desktop" : "proxy.close_stream_tip");
         MuteAudioBtn.ToolTip = _isAudioMuted ? L10n.T("proxy.audio_muted_tip") : L10n.T("proxy.audio_on_tip");
+        RefreshSessionToolbar();
         if (!IsFloatingPopover)
             WindowTaskbarInfo.Description = string.IsNullOrWhiteSpace(_lastBadgeText) ? Title : L10n.F("proxy.unread_desc", Title, _lastBadgeText);
         if (_isDebugHudEnabled && !IsFloatingPopover && _lastTelemetry != null)
             UpdateHudDisplay(_lastTelemetry, IsTelemetryIdle(_lastTelemetry));
+    }
+
+    public void RefreshSessionToolbar()
+    {
+        var session = Session;
+        DisplayBtn.IsEnabled = session != null;
+        DisplayBtn.ToolTip = L10n.T("proxy.toolbar_display");
+    }
+
+    private static MenuItem DisplayMenuItem(
+        string header, Action action, bool checkable = false, bool isChecked = false, bool enabled = true)
+    {
+        var item = new MenuItem
+        {
+            Header = header,
+            IsCheckable = checkable,
+            IsChecked = isChecked,
+            IsEnabled = enabled,
+        };
+        item.Click += (_, _) => action();
+        return item;
     }
 
     public void UpdateWindowTitle(string title)
@@ -305,7 +356,7 @@ public partial class ProxyWindow : Window
         _currentWindowId = windowId;
         bool isDesktop = windowId == MultiWindowCaptureManager.FullDesktopWindowId;
         CloseRemoteBtn.Visibility = isDesktop ? Visibility.Collapsed : Visibility.Visible;
-        CloseStreamBtn.Content = isDesktop ? L10n.T("proxy.exit_desktop") : L10n.T("proxy.close_stream");
+        CloseStreamBtn.ToolTip = L10n.T(isDesktop ? "proxy.exit_desktop" : "proxy.close_stream_tip");
 
         double logW = Math.Max(50.0, reportedWidth / 2.0);
         double logH = Math.Max(36.0, reportedHeight / 2.0);
@@ -315,7 +366,8 @@ public partial class ProxyWindow : Window
         UpdateVideoImageSize();
 
         bool recentlyResizedByUser = (Environment.TickCount64 - _lastUserResizeMs) < 750;
-        if (!_hasAutoSized || (!UsesRemoteWindowSize && sizeChanged && !recentlyResizedByUser))
+        if (!_hasAutoSized || (!_isFullscreen && !_fitToWindow && !UsesRemoteWindowSize &&
+                               sizeChanged && !recentlyResizedByUser))
         {
             _hasAutoSized = true;
             _isApplyingProgrammaticSize = true;
@@ -370,7 +422,9 @@ public partial class ProxyWindow : Window
 
     private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (IsFloatingPopover || _isApplyingProgrammaticSize || !_hasAutoSized || _currentWindowId == 0)
+        UpdateDebugHudBounds();
+        if (IsFloatingPopover || _isApplyingProgrammaticSize || _suppressResizeSync ||
+            _isFullscreen || _fitToWindow || !_hasAutoSized || _currentWindowId == 0)
             return;
 
         long now = Environment.TickCount64;
@@ -395,7 +449,8 @@ public partial class ProxyWindow : Window
                 await Task.Delay(320, ct);
                 Dispatcher.Invoke(() =>
                 {
-                    if (ct.IsCancellationRequested || RemoteLogicalSize.Width <= 10 || RemoteLogicalSize.Height <= 10)
+                    if (ct.IsCancellationRequested || _isFullscreen || _fitToWindow ||
+                        RemoteLogicalSize.Width <= 10 || RemoteLogicalSize.Height <= 10)
                         return;
                     if (Math.Abs(ActualWidth - RemoteLogicalSize.Width) <= 8 &&
                         Math.Abs(ActualHeight - RemoteLogicalSize.Height) <= 8)
@@ -438,6 +493,16 @@ public partial class ProxyWindow : Window
 
     private void UpdateVideoImageSize()
     {
+        if (_isFullscreen || _fitToWindow)
+        {
+            VideoImage.Stretch = Stretch.Uniform;
+            VideoImage.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
+            VideoImage.VerticalAlignment = VerticalAlignment.Center;
+            VideoImage.Width = double.NaN;
+            VideoImage.Height = double.NaN;
+            return;
+        }
+        VideoImage.Stretch = Stretch.Fill;
         var frame = Renderer.PresentedFrameSize;
         bool showAtRemoteSize = UsesRemoteWindowSize && frame.Width > 0 && frame.Height > 0;
         VideoImage.HorizontalAlignment = showAtRemoteSize ? System.Windows.HorizontalAlignment.Left : System.Windows.HorizontalAlignment.Stretch;
@@ -484,21 +549,49 @@ public partial class ProxyWindow : Window
         }
     }
 
+    public void SetDebugHudPlacement(DebugHudPosition position)
+    {
+        _debugHudPlacement = position;
+        ApplyDebugHudPlacement();
+    }
+
+    private void ApplyDebugHudPlacement()
+    {
+        double topInset = HoverTitlebarPill.IsVisible ? HoverTitlebarPill.Height + 10 : 10;
+        var (horizontal, vertical, margin) = _debugHudPlacement switch
+        {
+            DebugHudPosition.TopLeft => (System.Windows.HorizontalAlignment.Left, VerticalAlignment.Top, new Thickness(10, topInset, 0, 0)),
+            DebugHudPosition.TopCenter => (System.Windows.HorizontalAlignment.Center, VerticalAlignment.Top, new Thickness(0, topInset, 0, 0)),
+            DebugHudPosition.TopRight => (System.Windows.HorizontalAlignment.Right, VerticalAlignment.Top, new Thickness(0, topInset, 10, 0)),
+            DebugHudPosition.BottomCenter => (System.Windows.HorizontalAlignment.Center, VerticalAlignment.Bottom, new Thickness(0, 0, 0, 10)),
+            DebugHudPosition.BottomRight => (System.Windows.HorizontalAlignment.Right, VerticalAlignment.Bottom, new Thickness(0, 0, 10, 10)),
+            _ => (System.Windows.HorizontalAlignment.Left, VerticalAlignment.Bottom, new Thickness(10, 0, 0, 10)),
+        };
+        DebugHudBox.HorizontalAlignment = horizontal;
+        DebugHudBox.VerticalAlignment = vertical;
+        DebugHudBox.Margin = margin;
+    }
+
+    private void UpdateDebugHudBounds()
+    {
+        double available = Math.Max(40, ActualWidth - 24);
+        DebugHudBox.MaxWidth = available;
+        DebugHudText.MaxWidth = Math.Max(20, available - 20);
+    }
+
     private static bool IsTelemetryIdle(VideoStreamTelemetry s)
         => Stopwatch.GetElapsedTime(s.UpdatedAtTicks).TotalSeconds >= 0.65;
 
     private void UpdateHudDisplay(VideoStreamTelemetry s, bool isIdle)
     {
-        string fpsText = isIdle ? L10n.T("proxy.hud_idle_fps") : L10n.F("proxy.hud_live_fps", s.Fps, s.HostFps);
+        string fpsText = isIdle ? L10n.T("proxy.hud_idle_fps") : $"{s.Fps}/{s.HostFps} FPS";
         string brText = isIdle ? "0.00 Mbps" : $"{s.BitrateMbps:F2} Mbps";
-        string gapText = isIdle ? L10n.T("proxy.hud_idle_gap") : L10n.F("proxy.hud_live_gap", s.MaxGapMs);
-        int kb = Math.Max(1, s.LastFrameBytes / 1024);
-        string kind = s.IsLastKeyframe ? "IDR" : "P";
-
-        DebugHudText.Text =
-            $"● {fpsText} | {brText} | {gapText}\n" +
-            L10n.F("proxy.hud_line2", s.CodecName, s.EncodedWidth, s.EncodedHeight, s.ScaleRatio, s.AvgDecodeMs) + "\n" +
-            L10n.F("proxy.hud_line3", s.LogicalWidth, s.LogicalHeight, kb, kind);
+        string gapText = isIdle ? "-" : $"{s.MaxGapMs} ms";
+        string stats = L10n.F("proxy.hud_single_line", fpsText, brText, gapText,
+            s.CodecName, s.EncodedWidth, s.EncodedHeight, s.ScaleRatio, s.AvgDecodeMs);
+        int frameKB = Math.Max(1, s.LastFrameBytes / 1024);
+        string frameKind = s.IsLastKeyframe ? "I" : "P";
+        DebugHudText.Text = $"{stats} · {s.LogicalWidth}×{s.LogicalHeight} pt · {frameKB} KB {frameKind}";
     }
 
     // ========================================================================
@@ -510,16 +603,27 @@ public partial class ProxyWindow : Window
         if (UsesRemoteWindowSize && !double.IsNaN(VideoImage.Width))
             return ((float)Math.Clamp(localPt.X, 0, VideoImage.Width), (float)Math.Clamp(localPt.Y, 0, VideoImage.Height));
 
-        double w = Math.Max(1.0, InteractiveSurface.ActualWidth);
-        double h = Math.Max(1.0, InteractiveSurface.ActualHeight);
-        double normX = Math.Clamp(localPt.X / w, 0.0, 1.0);
-        double normY = Math.Clamp(localPt.Y / h, 0.0, 1.0);
+        Rect content = RemoteVideoRect();
+        double normX = Math.Clamp((localPt.X - content.Left) / Math.Max(1.0, content.Width), 0.0, 1.0);
+        double normY = Math.Clamp((localPt.Y - content.Top) / Math.Max(1.0, content.Height), 0.0, 1.0);
         return ((float)(normX * RemoteLogicalSize.Width), (float)(normY * RemoteLogicalSize.Height));
     }
 
     private bool IsOverRemoteContent(System.Windows.Point point) =>
-        !UsesRemoteWindowSize || (!double.IsNaN(VideoImage.Width) &&
-            point.X >= 0 && point.X < VideoImage.Width && point.Y >= 0 && point.Y < VideoImage.Height);
+        _isFullscreen || _fitToWindow
+            ? RemoteVideoRect().Contains(point)
+            : !UsesRemoteWindowSize || (!double.IsNaN(VideoImage.Width) &&
+                point.X >= 0 && point.X < VideoImage.Width && point.Y >= 0 && point.Y < VideoImage.Height);
+
+    private Rect RemoteVideoRect()
+    {
+        double w = Math.Max(1.0, InteractiveSurface.ActualWidth);
+        double h = Math.Max(1.0, InteractiveSurface.ActualHeight);
+        if ((!_isFullscreen && !_fitToWindow) || VideoImage.ActualWidth <= 0 || VideoImage.ActualHeight <= 0)
+            return new Rect(0, 0, w, h);
+        var origin = VideoImage.TranslatePoint(new System.Windows.Point(0, 0), InteractiveSurface);
+        return new Rect(origin.X, origin.Y, VideoImage.ActualWidth, VideoImage.ActualHeight);
+    }
 
     private void UpdateImeCandidatePosition(System.Windows.Point localPt)
     {
@@ -553,8 +657,8 @@ public partial class ProxyWindow : Window
 
         if (!IsFloatingPopover)
         {
-            bool nearTop = local.Y <= 34.0 && !_isLeftMouseDown;
-            HoverTitlebarPill.Visibility = nearTop ? Visibility.Visible : Visibility.Collapsed;
+            bool nearTop = local.Y <= 44.0 && !_isLeftMouseDown;
+            HoverTitlebarPill.Visibility = (_isToolbarPinned || _isDisplayMenuOpen || nearTop) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         if (_currentWindowId == 0) return;
@@ -598,7 +702,8 @@ public partial class ProxyWindow : Window
 
     private void OnSurfaceMouseLeave(object sender, System.Windows.Input.MouseEventArgs e)
     {
-        HoverTitlebarPill.Visibility = Visibility.Collapsed;
+        if (!_isToolbarPinned && !_isDisplayMenuOpen)
+            HoverTitlebarPill.Visibility = Visibility.Collapsed;
         if (_currentWindowId != 0 && !_isLeftMouseDown)
         {
             _bridge.SendMouse(_currentWindowId, 0, 0, type: 4, modifiers: 0);
@@ -700,8 +805,14 @@ public partial class ProxyWindow : Window
 
     private void OnSurfacePreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
-        if (_currentWindowId == 0) return;
         Key actualKey = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (actualKey == Key.F11)
+        {
+            ToggleFullscreen();
+            e.Handled = true;
+            return;
+        }
+        if (_currentWindowId == 0) return;
 
         // Let Windows Chinese/Japanese/Korean IME process composition keys unimpeded!
         if (actualKey == Key.ImeProcessed)
@@ -914,9 +1025,183 @@ public partial class ProxyWindow : Window
     // Hover Titlebar Capsule Actions
     // ========================================================================
 
+    private void DisplayBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (Session is not { } session) return;
+        var menu = new ContextMenu { PlacementTarget = DisplayBtn, Placement = PlacementMode.Bottom };
+
+        menu.Items.Add(DisplayMenuItem(
+            L10n.T(_isFullscreen ? "proxy.restore" : "proxy.fullscreen"),
+            ToggleFullscreen));
+        menu.Items.Add(DisplayMenuItem(
+            L10n.T("proxy.fit"),
+            ToggleFitToWindow,
+            checkable: true,
+            isChecked: _fitToWindow || _isFullscreen,
+            enabled: !IsFloatingPopover && !_isFullscreen));
+        menu.Items.Add(DisplayMenuItem(
+            L10n.T("proxy.toolbar_pin"),
+            () => SetToolbarPinned(!_isToolbarPinned),
+            checkable: true,
+            isChecked: _isToolbarPinned));
+        menu.Items.Add(new Separator());
+
+        var qualityMenu = new MenuItem { Header = L10n.T("session.video_quality") };
+        foreach (var quality in (ClientStreamQualityMode[])
+                 [
+                     ClientStreamQualityMode.Auto,
+                     ClientStreamQualityMode.Standard,
+                     ClientStreamQualityMode.Hd,
+                     ClientStreamQualityMode.SuperHd,
+                     ClientStreamQualityMode.BluRay,
+                     ClientStreamQualityMode.Original,
+                 ])
+        {
+            qualityMenu.Items.Add(DisplayMenuItem(
+                quality.GetLabel(),
+                () => session.StreamQuality = quality,
+                checkable: true,
+                isChecked: session.StreamQuality == quality,
+                enabled: session.IsConnected));
+        }
+        menu.Items.Add(qualityMenu);
+
+        if (session.SupportsVp9)
+        {
+            menu.Items.Add(DisplayMenuItem(
+                "VP9 4:4:4",
+                () => session.SetPrefersChroma444(!session.PrefersChroma444),
+                checkable: true,
+                isChecked: session.PrefersChroma444,
+                enabled: session.IsConnected));
+        }
+
+        menu.Items.Add(DisplayMenuItem(
+            L10n.T("proxy.toolbar_refresh"),
+            RequestDisplayKeyframe,
+            enabled: session.IsConnected && _currentWindowId != 0));
+        menu.Items.Add(new Separator());
+
+        menu.Items.Add(DisplayMenuItem(
+            L10n.T("proxy.toolbar_hud"),
+            () => session.ShowDebugHud = !session.ShowDebugHud,
+            checkable: true,
+            isChecked: session.ShowDebugHud));
+
+        var positionMenu = new MenuItem { Header = L10n.T("sec.hud_position") };
+        foreach (var position in Enum.GetValues<DebugHudPosition>())
+        {
+            positionMenu.Items.Add(DisplayMenuItem(
+                L10n.T($"hud.pos.{position.ToCode()}"),
+                () =>
+                {
+                    session.DebugHudPlacement = position;
+                    session.ShowDebugHud = true;
+                },
+                checkable: true,
+                isChecked: session.DebugHudPlacement == position));
+        }
+        menu.Items.Add(positionMenu);
+        menu.Closed += (_, _) =>
+        {
+            _isDisplayMenuOpen = false;
+            bool nearTop = InteractiveSurface.IsMouseOver && Mouse.GetPosition(InteractiveSurface).Y <= 44.0;
+            HoverTitlebarPill.Visibility = !IsFloatingPopover && (_isToolbarPinned || nearTop)
+                ? Visibility.Visible : Visibility.Collapsed;
+        };
+        _isDisplayMenuOpen = true;
+        menu.IsOpen = true;
+    }
+
+    private void RequestDisplayKeyframe()
+    {
+        if (_currentWindowId != 0)
+            _bridge.RequestKeyframe(_currentWindowId);
+    }
+
+    private void ToggleFitToWindow()
+    {
+        if (IsFloatingPopover || _isFullscreen) return;
+        _fitToWindow = !_fitToWindow;
+        UpdateVideoImageSize();
+    }
+
+    private void SetToolbarPinned(bool pinned)
+    {
+        _isToolbarPinned = pinned;
+        if (IsFloatingPopover) return;
+        if (pinned)
+            HoverTitlebarPill.Visibility = Visibility.Visible;
+        else if (!_isDisplayMenuOpen && _lastMouseLocalPt.Y > 44.0)
+            HoverTitlebarPill.Visibility = Visibility.Collapsed;
+    }
+
+    private void ToggleFullscreen()
+    {
+        if (IsFloatingPopover) return;
+        if (_isFullscreen)
+        {
+            ExitFullscreen();
+            return;
+        }
+        _preFullscreenState = WindowState;
+        _preFullscreenTopmost = Topmost;
+        if (_hwnd != IntPtr.Zero)
+            Win32Interop.GetWindowRect(_hwnd, out _preFullscreenRect);
+        _isFullscreen = true;
+        _suppressResizeSync = true;
+        if (WindowState != WindowState.Normal)
+            WindowState = WindowState.Normal;
+        if (_hwnd != IntPtr.Zero)
+        {
+            var bounds = System.Windows.Forms.Screen.FromHandle(_hwnd).Bounds;
+            Win32Interop.SetWindowPos(_hwnd, Win32Interop.HWND_TOPMOST,
+                bounds.Left, bounds.Top, bounds.Width, bounds.Height, 0);
+        }
+        else
+        {
+            WindowState = WindowState.Maximized;
+        }
+        Topmost = true;
+        UpdateVideoImageSize();
+        RefreshSessionToolbar();
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            _suppressResizeSync = false;
+            UpdateVideoImageSize();
+        });
+    }
+
+    private void ExitFullscreen()
+    {
+        if (!_isFullscreen) return;
+        _isFullscreen = false;
+        _suppressResizeSync = true;
+        WindowState = WindowState.Normal;
+        if (_preFullscreenState == WindowState.Maximized)
+        {
+            WindowState = WindowState.Maximized;
+        }
+        else if (_hwnd != IntPtr.Zero && _preFullscreenRect.Width > 0)
+        {
+            Win32Interop.SetWindowPos(_hwnd,
+                _preFullscreenTopmost ? Win32Interop.HWND_TOPMOST : Win32Interop.HWND_NOTOPMOST,
+                _preFullscreenRect.Left, _preFullscreenRect.Top,
+                _preFullscreenRect.Width, _preFullscreenRect.Height, 0);
+        }
+        Topmost = _preFullscreenTopmost;
+        UpdateVideoImageSize();
+        RefreshSessionToolbar();
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            _suppressResizeSync = false;
+            UpdateVideoImageSize();
+        });
+    }
+
     private void HoverTitlebarPill_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ChangedButton == MouseButton.Left)
+        if (e.ChangedButton == MouseButton.Left && !_isFullscreen)
         {
             try { DragMove(); } catch { }
         }
@@ -933,7 +1218,7 @@ public partial class ProxyWindow : Window
     public void SetAudioMuted(bool muted)
     {
         _isAudioMuted = muted;
-        MuteAudioBtn.Content = muted ? "🔇" : "🔊";
+        MuteAudioBtn.Content = muted ? "\uE74F" : "\uE767";
         MuteAudioBtn.Foreground = muted
             ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(148, 163, 184))
             : new SolidColorBrush(System.Windows.Media.Color.FromRgb(74, 222, 128));

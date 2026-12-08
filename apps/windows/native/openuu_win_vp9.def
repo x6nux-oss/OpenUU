@@ -1,0 +1,6 @@
+LIBRARY openuu_win_vp9
+EXPORTS
+    openuu_vpx_available
+    openuu_vpx_decoder_create
+    openuu_win_vp9_decode_bgra
+    openuu_vpx_decoder_destroy

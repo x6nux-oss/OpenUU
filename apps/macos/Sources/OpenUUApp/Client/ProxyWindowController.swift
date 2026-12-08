@@ -38,6 +38,10 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         get { interactiveView.onToggleAudioMute }
         set { interactiveView.onToggleAudioMute = newValue }
     }
+    var onDisplayControl: ((ProxyToParentControl) -> Void)? {
+        get { interactiveView.onDisplayControl }
+        set { interactiveView.onDisplayControl = newValue }
+    }
     var onBeforePasteShortcut: (() -> Void)? {
         get { interactiveView.onBeforePasteShortcut }
         set { interactiveView.onBeforePasteShortcut = newValue }
@@ -77,6 +81,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         window.hidesOnDeactivate = false
         window.isMovableByWindowBackground = false
         window.acceptsMouseMovedEvents = true
+        window.collectionBehavior.insert(.fullScreenPrimary)
         window.standardWindowButton(.closeButton)?.isHidden = true
         window.standardWindowButton(.miniaturizeButton)?.isHidden = true
         window.standardWindowButton(.zoomButton)?.isHidden = true
@@ -114,8 +119,16 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        interactiveView.needsLayout = true
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        interactiveView.needsLayout = true
+    }
+
     func windowWillStartLiveResize(_ notification: Notification) {
-        guard !isFloatingPopover else { return }
+        guard !isFloatingPopover, !interactiveView.scalesVideoToFit else { return }
         isLiveResizing = true
         resizeStartContentSize = window?.contentView?.bounds.size
         lastSentRemoteResizeSize = nil
@@ -166,7 +179,8 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         settleAspectTask?.cancel()
         settleAspectTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(280))
-            guard let self, !Task.isCancelled, !self.isLiveResizing, let win = self.window else { return }
+            guard let self, !Task.isCancelled, !self.isLiveResizing,
+                  !self.interactiveView.scalesVideoToFit, let win = self.window else { return }
             let remote = self.interactiveView.remoteLogicalSize
             guard remote.width > 10, remote.height > 10 else { return }
             let local = win.contentLayoutRect.size
@@ -274,8 +288,10 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         let sizeChanged = abs(interactiveView.remoteLogicalSize.width - logicalW) > 2 ||
                           abs(interactiveView.remoteLogicalSize.height - logicalH) > 2
         interactiveView.remoteLogicalSize = CGSize(width: logicalW, height: logicalH)
+        guard window?.styleMask.contains(.fullScreen) != true else { return }
 
-        let followsHostSize = isFloatingPopover || windowID == MultiWindowCaptureManager.fullDesktopWindowID
+        let followsHostSize = !interactiveView.scalesVideoToFit &&
+            (isFloatingPopover || windowID == MultiWindowCaptureManager.fullDesktopWindowID)
         let recentlyResizedByUser = isLiveResizing || (CFAbsoluteTimeGetCurrent() - lastUserResizeEndedAt < 0.7)
         if (!hasAutoSized || (followsHostSize && sizeChanged && !recentlyResizedByUser)), let win = window {
             let wasFirstAutoSize = !hasAutoSized
@@ -353,6 +369,15 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         interactiveView.setDebugHUDVisible(visible)
     }
 
+    func setDebugHUDPosition(_ position: VideoHUDPosition) {
+        interactiveView.debugHUDPosition = position
+    }
+
+    func setVideoPreferences(_ quality: ClientStreamQuality, prefersChroma444: Bool) {
+        interactiveView.streamQuality = quality
+        interactiveView.prefersChroma444 = prefersChroma444
+    }
+
     func setAudioMuted(_ muted: Bool) {
         interactiveView.setAudioMuted(muted)
     }
@@ -369,6 +394,12 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private let onDebugLog: ((String) -> Void)?
     var onBeforePasteShortcut: (() -> Void)?
     var onToggleAudioMute: (() -> Void)?
+    var onDisplayControl: ((ProxyToParentControl) -> Void)?
+    var streamQuality: ClientStreamQuality = .auto
+    var prefersChroma444 = false
+    private var fitsVideoToWindow = false
+    private var isToolbarPinned = false
+    private var isDisplayMenuOpen = false
     var remoteWindowID: UInt32 = 0 {
         didSet {
             hoverBar.setFullDesktopMode(remoteWindowID == MultiWindowCaptureManager.fullDesktopWindowID)
@@ -383,7 +414,13 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     var usesRemoteWindowSize: Bool {
         !isFloatingPopover && remoteWindowID != 0 && remoteWindowID != MultiWindowCaptureManager.fullDesktopWindowID
     }
+    var scalesVideoToFit: Bool {
+        fitsVideoToWindow || window?.styleMask.contains(.fullScreen) == true
+    }
     private var remoteVideoRect: CGRect {
+        if scalesVideoToFit {
+            return AVMakeRect(aspectRatio: remoteLogicalSize, insideRect: bounds)
+        }
         guard usesRemoteWindowSize else { return bounds }
         return CGRect(x: bounds.minX, y: bounds.maxY - remoteLogicalSize.height,
                       width: remoteLogicalSize.width, height: remoteLogicalSize.height)
@@ -407,6 +444,9 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private let debugHUD = DebugStatsHUDView()
     private let dropOverlay = FileDropOverlayView()
     private var isDebugHUDEnabled = false
+    var debugHUDPosition: VideoHUDPosition = .bottomLeft {
+        didSet { needsLayout = true }
+    }
     private var lastTelemetry: VideoStreamTelemetry?
     private var hudIdleTimer: Timer?
     private var isHoverBarVisible = false
@@ -463,6 +503,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         hoverBar.onMuteClicked = { [weak self] in
             self?.onToggleAudioMute?()
         }
+        hoverBar.onDisplayClicked = { [weak self] button in self?.showDisplayMenu(from: button) }
         addSubview(hoverBar)
     }
 
@@ -504,9 +545,84 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         }
     }
 
-    private func setHoverBarVisible(_ visible: Bool) {
+    private enum DisplayAction {
+        case fullscreen, fit, pin, refresh, stats, color
+        case quality(ClientStreamQuality)
+        case statsPosition(VideoHUDPosition)
+    }
+
+    private func showDisplayMenu(from button: NSView) {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let qualityMenu = NSMenu()
+        let positionMenu = NSMenu()
+        func add(_ menu: NSMenu, title: String, action: DisplayAction, checked: Bool = false, enabled: Bool = true) {
+            let item = NSMenuItem(title: title, action: #selector(runDisplayAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = action
+            item.state = checked ? .on : .off
+            item.isEnabled = enabled
+            menu.addItem(item)
+        }
+        let isFullscreen = window?.styleMask.contains(.fullScreen) == true
+        add(menu, title: L10n.t(isFullscreen ? "proxy.toolbar_exit_fullscreen" : "proxy.toolbar_fullscreen"), action: .fullscreen)
+        add(menu, title: L10n.t("proxy.toolbar_fit"), action: .fit, checked: scalesVideoToFit, enabled: !isFullscreen)
+        add(menu, title: L10n.t("proxy.toolbar_pin"), action: .pin, checked: isToolbarPinned)
+        menu.addItem(.separator())
+        for quality in ClientStreamQuality.allCases {
+            add(qualityMenu, title: L10n.t(quality.labelKey), action: .quality(quality), checked: quality == streamQuality)
+        }
+        let qualityItem = menu.addItem(withTitle: L10n.t("session.video_quality"), action: nil, keyEquivalent: "")
+        qualityItem.submenu = qualityMenu
+        if SoftwareVideoCodecEnvironment.isAvailable {
+            add(menu, title: "VP9 4:4:4", action: .color, checked: prefersChroma444)
+        }
+        add(menu, title: L10n.t("proxy.toolbar_refresh"), action: .refresh)
+        menu.addItem(.separator())
+        add(menu, title: L10n.t("settings.debug_hud"), action: .stats, checked: isDebugHUDEnabled)
+        for position in VideoHUDPosition.allCases {
+            add(positionMenu, title: position.label, action: .statsPosition(position), checked: position == debugHUDPosition)
+        }
+        let positionItem = menu.addItem(withTitle: L10n.t("settings.hud_position"), action: nil, keyEquivalent: "")
+        positionItem.submenu = positionMenu
+        isDisplayMenuOpen = true
+        menu.popUp(positioning: nil, at: CGPoint(x: 0, y: button.bounds.minY - 4), in: button)
+        isDisplayMenuOpen = false
+        let pointer = window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }
+        setHoverBarVisible(pointer.map { bounds.contains($0) && bounds.maxY - $0.y <= 34 } ?? false)
+    }
+
+    @objc private func runDisplayAction(_ item: NSMenuItem) {
+        guard let action = item.representedObject as? DisplayAction else { return }
+        switch action {
+        case .fullscreen:
+            window?.toggleFullScreen(nil)
+        case .fit:
+            fitsVideoToWindow.toggle()
+            needsLayout = true
+        case .pin:
+            isToolbarPinned.toggle()
+            setHoverBarVisible(isToolbarPinned)
+        case .refresh:
+            onDisplayControl?(ProxyToParentControl(kind: .requestVideoKeyframe, windowID: remoteWindowID))
+        case .stats:
+            onDisplayControl?(ProxyToParentControl(kind: .setDebugHUD, windowID: remoteWindowID, debugHUDVisible: !isDebugHUDEnabled))
+        case .statsPosition(let position):
+            onDisplayControl?(ProxyToParentControl(kind: .setDebugHUD, windowID: remoteWindowID, debugHUDVisible: true,
+                                                   debugHUDPosition: position))
+        case .quality(let quality):
+            onDisplayControl?(ProxyToParentControl(kind: .setVideoPreferences, windowID: remoteWindowID, streamQuality: quality))
+        case .color:
+            onDisplayControl?(ProxyToParentControl(kind: .setVideoPreferences, windowID: remoteWindowID,
+                                                   prefersChroma444: !prefersChroma444))
+        }
+    }
+
+    private func setHoverBarVisible(_ requested: Bool) {
+        let visible = !isFloatingPopover && (requested || isToolbarPinned || isDisplayMenuOpen)
         guard visible != isHoverBarVisible else { return }
         isHoverBarVisible = visible
+        needsLayout = true
         if visible {
             hoverBar.isHidden = false
             NSAnimationContext.runAnimationGroup { ctx in
@@ -601,7 +717,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         renderer.displayLayer.frame = remoteVideoRect
         CATransaction.commit()
 
-        let barWidth = min(max(310, bounds.width * 0.58), 440)
+        let barWidth = max(0, min(bounds.width - 16, 360))
         let barHeight: CGFloat = 28
         hoverBar.frame = NSRect(
             x: (bounds.width - barWidth) / 2,
@@ -609,7 +725,10 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             width: barWidth,
             height: barHeight
         )
-        debugHUD.frame = NSRect(x: 10, y: 10, width: 368, height: 62)
+        debugHUD.frame = debugHUDPosition.frame(
+            in: bounds, width: debugHUD.preferredWidth, height: 24,
+            topInset: isHoverBarVisible ? barHeight + 10 : 10
+        )
         dropOverlay.frame = bounds
     }
 
@@ -1122,10 +1241,12 @@ private final class HoverTitlebarView: NSVisualEffectView {
     private let titleLabel = NSTextField(labelWithString: "")
     private let closeRemoteButton = NSButton()
     private let muteButton = NSButton()
+    private let displayButton = NSButton()
     private let closeButton = NSButton()
     var onCloseClicked: (() -> Void)?
     var onCloseRemoteClicked: (() -> Void)?
     var onMuteClicked: (() -> Void)?
+    var onDisplayClicked: ((NSView) -> Void)?
 
     init() {
         super.init(frame: .zero)
@@ -1146,7 +1267,7 @@ private final class HoverTitlebarView: NSVisualEffectView {
 
         closeRemoteButton.bezelStyle = .inline
         closeRemoteButton.isBordered = false
-        closeRemoteButton.imagePosition = .imageLeading
+        closeRemoteButton.imagePosition = .imageOnly
         closeRemoteButton.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         closeRemoteButton.contentTintColor = .systemRed
         closeRemoteButton.refusesFirstResponder = true
@@ -1164,9 +1285,17 @@ private final class HoverTitlebarView: NSVisualEffectView {
         muteButton.action = #selector(handleMute)
         addSubview(muteButton)
 
+        displayButton.bezelStyle = .inline
+        displayButton.isBordered = false
+        displayButton.imagePosition = .imageOnly
+        displayButton.refusesFirstResponder = true
+        displayButton.target = self
+        displayButton.action = #selector(handleDisplay)
+        addSubview(displayButton)
+
         closeButton.bezelStyle = .inline
         closeButton.isBordered = false
-        closeButton.imagePosition = .imageLeading
+        closeButton.imagePosition = .imageOnly
         closeButton.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         closeButton.contentTintColor = .secondaryLabelColor
         closeButton.refusesFirstResponder = true
@@ -1181,10 +1310,14 @@ private final class HoverTitlebarView: NSVisualEffectView {
     private var currentIsDesktop = false
 
     func refreshLocalizedStrings() {
-        closeRemoteButton.title = L10n.t("proxy.close_remote")
         closeRemoteButton.image = NSImage(systemSymbolName: "rectangle.badge.xmark", accessibilityDescription: L10n.t("proxy.close_remote_a11y"))
         closeRemoteButton.toolTip = L10n.t("proxy.close_remote_tip")
+        closeRemoteButton.setAccessibilityLabel(L10n.t("proxy.close_remote_a11y"))
         closeButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: L10n.t("proxy.close_stream_a11y"))
+        let displayLabel = L10n.t("proxy.toolbar_display")
+        displayButton.image = NSImage(systemSymbolName: "display", accessibilityDescription: displayLabel)
+        displayButton.toolTip = displayLabel
+        displayButton.setAccessibilityLabel(displayLabel)
         setAudioMuted(currentMuted)
         setFullDesktopMode(currentIsDesktop)
     }
@@ -1204,13 +1337,14 @@ private final class HoverTitlebarView: NSVisualEffectView {
             accessibilityDescription: muted ? L10n.t("proxy.audio_unmute_a11y") : L10n.t("proxy.audio_mute_a11y")
         )
         muteButton.contentTintColor = muted ? .secondaryLabelColor : .systemGreen
+        muteButton.setAccessibilityLabel(L10n.t(muted ? "proxy.audio_unmute_a11y" : "proxy.audio_mute_a11y"))
         muteButton.toolTip = muted ? L10n.t("proxy.audio_off_tip") : L10n.t("proxy.audio_on_tip")
     }
 
     func setFullDesktopMode(_ isDesktop: Bool) {
         currentIsDesktop = isDesktop
         closeRemoteButton.isHidden = isDesktop
-        closeButton.title = isDesktop ? L10n.t("proxy.exit_remote") : L10n.t("proxy.close_stream")
+        closeButton.setAccessibilityLabel(L10n.t(isDesktop ? "proxy.exit_remote" : "proxy.close_stream_a11y"))
         closeButton.toolTip = isDesktop
             ? L10n.t("proxy.exit_remote_tip")
             : L10n.t("proxy.close_stream_tip")
@@ -1220,18 +1354,17 @@ private final class HoverTitlebarView: NSVisualEffectView {
 
     override func layout() {
         super.layout()
-        let leftBtnW: CGFloat = closeRemoteButton.isHidden ? 0 : max(74, ceil(closeRemoteButton.fittingSize.width) + 6)
-        let muteBtnW: CGFloat = 24
-        let rightBtnW: CGFloat = max(64, ceil(closeButton.fittingSize.width) + 6)
+        let buttonWidth: CGFloat = 26
         let btnH: CGFloat = 20
         if !closeRemoteButton.isHidden {
-            closeRemoteButton.frame = NSRect(x: 8, y: (bounds.height - btnH) / 2, width: leftBtnW, height: btnH)
+            closeRemoteButton.frame = NSRect(x: 6, y: (bounds.height - btnH) / 2, width: buttonWidth, height: btnH)
         }
-        closeButton.frame = NSRect(x: bounds.width - rightBtnW - 8, y: (bounds.height - btnH) / 2, width: rightBtnW, height: btnH)
-        muteButton.frame = NSRect(x: closeButton.frame.minX - muteBtnW - 4, y: (bounds.height - btnH) / 2, width: muteBtnW, height: btnH)
-        let titleStartX = closeRemoteButton.isHidden ? 12 : (leftBtnW + 14)
-        let titleEndX = muteButton.frame.minX - 6
-        titleLabel.frame = NSRect(x: titleStartX, y: (bounds.height - 15) / 2, width: max(40, titleEndX - titleStartX), height: 15)
+        closeButton.frame = NSRect(x: bounds.width - buttonWidth - 6, y: (bounds.height - btnH) / 2, width: buttonWidth, height: btnH)
+        muteButton.frame = closeButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
+        displayButton.frame = muteButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
+        let titleStartX: CGFloat = closeRemoteButton.isHidden ? 12 : buttonWidth + 10
+        let titleEndX = displayButton.frame.minX - 4
+        titleLabel.frame = NSRect(x: titleStartX, y: (bounds.height - 15) / 2, width: max(0, titleEndX - titleStartX), height: 15)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1249,14 +1382,16 @@ private final class HoverTitlebarView: NSVisualEffectView {
     @objc private func handleMute() {
         onMuteClicked?()
     }
+
+    @objc private func handleDisplay() {
+        onDisplayClicked?(displayButton)
+    }
 }
 
-/// Click-through translucent debug HUD in the bottom-left corner of the remote proxy window.
-/// Displays live FPS, bitrate, actual encoded resolution and the ratio of encoded pixels to logical points,
-/// hardware VTDecompressionSession decode latency, and burst frame skip stats.
 @MainActor
 private final class DebugStatsHUDView: NSView {
     private let textLabel = NSTextField(labelWithString: L10n.t("proxy.hud_waiting"))
+    var preferredWidth: CGFloat { ceil(textLabel.intrinsicContentSize.width) + 16 }
 
     init() {
         super.init(frame: .zero)
@@ -1268,7 +1403,7 @@ private final class DebugStatsHUDView: NSView {
 
         textLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
         textLabel.textColor = NSColor(calibratedRed: 0.45, green: 0.98, blue: 0.65, alpha: 1.0)
-        textLabel.maximumNumberOfLines = 3
+        textLabel.maximumNumberOfLines = 1
         textLabel.lineBreakMode = .byTruncatingTail
         addSubview(textLabel)
     }
@@ -1283,32 +1418,24 @@ private final class DebugStatsHUDView: NSView {
 
     override func layout() {
         super.layout()
-        textLabel.frame = bounds.insetBy(dx: 8, dy: 6)
+        let labelHeight = textLabel.intrinsicContentSize.height
+        textLabel.frame = NSRect(x: 8, y: floor((bounds.height - labelHeight) / 2),
+                                 width: max(0, bounds.width - 16), height: labelHeight)
     }
 
     func update(with s: VideoStreamTelemetry, isIdle: Bool) {
-        let fpsText = isIdle ? L10n.t("proxy.hud_fps_idle") : L10n.f("proxy.hud_fps_active", s.fps, s.hostFPS)
+        let fpsText = isIdle ? L10n.t("proxy.hud_fps_idle") : "\(s.fps)/\(s.hostFPS) FPS"
         let bitrateText = isIdle ? "0.00 Mbps" : String(format: "%.2f Mbps", s.bitrateMbps)
-        let gapText = isIdle ? L10n.t("proxy.hud_gap_idle") : L10n.f("proxy.hud_gap_active", s.maxGapMs)
-        let line1 = "● \(fpsText) | \(bitrateText) | \(gapText)"
-        let line2 = L10n.f(
-            "proxy.hud_line2",
-            s.codecName,
-            s.encodedWidth,
-            s.encodedHeight,
-            s.scaleRatio,
-            s.avgDecodeMs
-        )
+        let videoText = String(format: "%@ %d×%d %.2f×", s.codecName, s.encodedWidth, s.encodedHeight, s.scaleRatio)
+        let decodeText = L10n.f("proxy.hud_decode_short", s.avgDecodeMs)
+        let gapText = isIdle ? L10n.t("proxy.hud_gap_idle") : L10n.f("proxy.hud_gap_short", s.maxGapMs)
         let frameKB = max(1, s.lastFrameBytes / 1024)
-        let frameKind = s.isLastKeyframe ? "IDR" : "P"
-        let line3 = L10n.f(
-            "proxy.hud_line3",
-            s.logicalWidth,
-            s.logicalHeight,
-            frameKB,
-            frameKind
-        )
-        textLabel.stringValue = "\(line1)\n\(line2)\n\(line3)"
+        let frameKind = s.isLastKeyframe ? "I" : "P"
+        let text = [fpsText, bitrateText, videoText, decodeText, gapText,
+                    "\(s.logicalWidth)×\(s.logicalHeight) pt", "\(frameKB) KB \(frameKind)"].joined(separator: " · ")
+        guard textLabel.stringValue != text else { return }
+        textLabel.stringValue = text
+        superview?.needsLayout = true
     }
 }
 

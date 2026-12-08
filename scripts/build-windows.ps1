@@ -47,7 +47,7 @@ if ($SyncIcons -or -not (Test-Path $iconPath)) {
 $nativeOutDir = Join-Path $RootDir "build\native-win-x64"
 New-Item -ItemType Directory -Force -Path $nativeOutDir | Out-Null
 
-Write-Host "==> 1/5 Building openuu-core (Rust release cdylib) & openuu-cli..."
+Write-Host "==> 1/6 Building openuu-core (Rust release cdylib) & openuu-cli..."
 cargo rustc --manifest-path (Join-Path $RootDir "Cargo.toml") -p openuu-core --release --lib --crate-type cdylib
 if ($LASTEXITCODE -ne 0) { throw "cargo rustc openuu-core failed with exit code $LASTEXITCODE" }
 
@@ -60,7 +60,7 @@ if (-not (Test-Path $coreDllSrc)) {
 }
 Copy-Item -Force $coreDllSrc (Join-Path $nativeOutDir "openuu_core.dll")
 
-Write-Host "==> 2/5 Building openuu_win_media.dll (Media Foundation & DXGI/DWM helper)..."
+Write-Host "==> 2/6 Building openuu_win_media.dll (Media Foundation & DXGI/DWM helper)..."
 $cppSrc = Join-Path $RootDir "apps\windows\native\openuu_win_media.cpp"
 $mediaDllOut = Join-Path $nativeOutDir "openuu_win_media.dll"
 
@@ -97,6 +97,60 @@ else {
     throw "No C++17 compiler found (install LLVM-MinGW or Visual Studio Build Tools)."
 }
 
+Write-Host "==> 3/6 Building openuu_win_vp9.dll (optional software VP9 decoder)..."
+$vp9DllOut = Join-Path $nativeOutDir "openuu_win_vp9.dll"
+if (Test-Path $vp9DllOut) { Remove-Item -Force $vp9DllOut }
+$vp9Src = Join-Path $RootDir "apps\macos\Sources\COpenUUVPX\openuu_vpx.c"
+$vp9Include = Join-Path $RootDir "apps\macos\Sources\COpenUUVPX\include"
+$vp9Def = Join-Path $RootDir "apps\windows\native\openuu_win_vp9.def"
+$requireVp9 = $env:OPENUU_REQUIRE_VP9 -eq "1"
+
+$vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+$vcpkgInstalled = Join-Path $vcpkgRoot "installed\x64-windows-static"
+$vpxInclude = Join-Path $vcpkgInstalled "include"
+$vpxLib = Get-ChildItem -LiteralPath (Join-Path $vcpkgInstalled "lib") -Filter "vpx*.lib" -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+$msvcCl = Get-Command "cl.exe" -ErrorAction SilentlyContinue
+$vp9Built = $false
+
+if ($msvcCl -and $vpxLib -and (Test-Path (Join-Path $vpxInclude "vpx\vpx_decoder.h"))) {
+    $vp9WorkDir = Join-Path $RootDir "build\vp9-win-x64"
+    if (Test-Path $vp9WorkDir) { Remove-Item -Recurse -Force $vp9WorkDir }
+    New-Item -ItemType Directory -Force -Path $vp9WorkDir | Out-Null
+    Push-Location $vp9WorkDir
+    try {
+        & $msvcCl.Source /nologo /O2 /std:c11 /MT /LD /DOPENUU_HAS_VPX `
+            "/I$vp9Include" "/I$vpxInclude" `
+            $vp9Src "/Fe:$vp9DllOut" /link "/DEF:$vp9Def" $vpxLib.FullName
+        if ($LASTEXITCODE -ne 0) { throw "MSVC VP9 DLL build failed with exit code $LASTEXITCODE" }
+        $linker = Get-Command "link.exe" -ErrorAction SilentlyContinue
+        if ($linker) {
+            $exports = & $linker.Source /dump /exports $vp9DllOut
+            if ($LASTEXITCODE -ne 0) { throw "Could not inspect openuu_win_vp9.dll exports." }
+            $exportText = $exports -join "`n"
+            foreach ($symbol in @("openuu_vpx_available", "openuu_vpx_decoder_create", "openuu_win_vp9_decode_bgra", "openuu_vpx_decoder_destroy")) {
+                if ($exportText -notmatch "\b$symbol\b") { throw "openuu_win_vp9.dll is missing export $symbol." }
+            }
+            $dependencies = & $linker.Source /dump /dependents $vp9DllOut
+            if ($LASTEXITCODE -ne 0) { throw "Could not inspect openuu_win_vp9.dll dependencies." }
+            if ($dependencies -match "VCRUNTIME|MSVCP|ucrtbase") {
+                throw "openuu_win_vp9.dll unexpectedly depends on the Visual C++ runtime."
+            }
+        }
+        $vp9Built = $true
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+if (-not $vp9Built) {
+    if ($requireVp9) {
+        throw "VP9 DLL is required but libvpx x64-windows-static or MSVC cl.exe is unavailable."
+    }
+    Write-Warning "Skipping openuu_win_vp9.dll (install libvpx:x64-windows-static and run from an MSVC environment)."
+}
+
 $csprojPath = Join-Path $RootDir "apps\windows\OpenUUApp\OpenUUApp.csproj"
 [xml]$csprojXml = Get-Content $csprojPath -Encoding UTF8
 $appVersion = ($csprojXml.Project.PropertyGroup.Version | Select-Object -First 1)
@@ -104,7 +158,7 @@ if (-not $appVersion) { $appVersion = "0.8.3" }
 
 function Test-PublishDirLocked([string]$Dir) {
     if (-not (Test-Path $Dir)) { return $false }
-    $probeFiles = @("OpenUU.exe", "OpenUU.dll", "openuu_core.dll", "openuu_win_media.dll", "coreclr.dll")
+    $probeFiles = @("OpenUU.exe", "OpenUU.dll", "openuu_core.dll", "openuu_win_media.dll", "openuu_win_vp9.dll", "coreclr.dll")
     foreach ($name in $probeFiles) {
         $fp = Join-Path $Dir $name
         if (Test-Path $fp) {
@@ -140,7 +194,7 @@ if (Test-Path $publishDir) {
 
 $scValue = if ($SelfContained) { "true" } else { "false" }
 $managedVersion = if ($env:OPENUU_BUILD_VERSION) { $env:OPENUU_BUILD_VERSION } else { $appVersion }
-Write-Host "==> 3/5 Publishing OpenUUApp v$appVersion (.NET 8 WPF win-x64, self-contained=$scValue)..."
+Write-Host "==> 4/6 Publishing OpenUUApp v$appVersion (.NET 8 WPF win-x64, self-contained=$scValue)..."
 dotnet publish $csprojPath `
     -c Release `
     -r win-x64 `
@@ -154,22 +208,31 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXIT
 
 Copy-Item -Force (Join-Path $nativeOutDir "openuu_core.dll") (Join-Path $publishDir "openuu_core.dll")
 Copy-Item -Force (Join-Path $nativeOutDir "openuu_win_media.dll") (Join-Path $publishDir "openuu_win_media.dll")
+if ($vp9Built) {
+    Copy-Item -Force (Join-Path $nativeOutDir "openuu_win_vp9.dll") (Join-Path $publishDir "openuu_win_vp9.dll")
+    $vpxCopyright = Join-Path $vcpkgInstalled "share\libvpx\copyright"
+    Copy-Item -Force $vpxCopyright (Join-Path $publishDir "libvpx-copyright.txt")
+    Copy-Item -Force (Join-Path $RootDir "apps\windows\native\libvpx-PATENTS.txt") (Join-Path $publishDir "libvpx-PATENTS.txt")
+}
 
 # Optional Authenticode signing if configured
 if ($env:OPENUU_WINDOWS_CERT_SHA1) {
     $signtool = Get-Command "signtool.exe" -ErrorAction SilentlyContinue
     if ($signtool) {
         Write-Host "==> Signing binaries with certificate $($env:OPENUU_WINDOWS_CERT_SHA1)..."
-        & $signtool.Source sign /sha1 $env:OPENUU_WINDOWS_CERT_SHA1 /fd SHA256 `
-            (Join-Path $publishDir "openuu_core.dll") `
-            (Join-Path $publishDir "openuu_win_media.dll") `
+        $signFiles = @(
+            (Join-Path $publishDir "openuu_core.dll"),
+            (Join-Path $publishDir "openuu_win_media.dll"),
             (Join-Path $publishDir "OpenUU.exe")
+        )
+        if ($vp9Built) { $signFiles += (Join-Path $publishDir "openuu_win_vp9.dll") }
+        & $signtool.Source sign /sha1 $env:OPENUU_WINDOWS_CERT_SHA1 /fd SHA256 $signFiles
     }
 }
 
 $zipPath = Join-Path $RootDir "build\OpenUU-Windows-x64.zip"
 if (-not $SkipZip) {
-    Write-Host "==> 4/5 Creating portable archive $zipPath ..."
+    Write-Host "==> 5/6 Creating portable archive $zipPath ..."
     if (Test-Path $zipPath) {
         Remove-Item -Force $zipPath
     }
@@ -192,7 +255,7 @@ if (-not $SkipInstaller) {
     }
 
     if ($isccPath) {
-        Write-Host "==> 5/5 Building Windows Setup installer $setupPath (Inno Setup)..."
+        Write-Host "==> 6/6 Building Windows Setup installer $setupPath (Inno Setup)..."
         $issFile = Join-Path $RootDir "apps\windows\installer\OpenUU.iss"
         $outBuildDir = Join-Path $RootDir "build"
         & $isccPath "/Q" "/DMyAppVersion=$appVersion" "/DPublishDir=$publishDir" "/DOutputDir=$outBuildDir" $issFile

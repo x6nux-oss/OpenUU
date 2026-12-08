@@ -66,6 +66,28 @@ enum DockProxyFrameKind: UInt8 {
     case control = 2
 }
 
+enum VideoHUDPosition: String, Codable, CaseIterable, Sendable {
+    case topLeft, topCenter, topRight, bottomLeft, bottomCenter, bottomRight
+
+    var label: String { L10n.t("settings.hud_position.\(rawValue)") }
+
+    func frame(in bounds: CGRect, width: CGFloat, height: CGFloat, topInset: CGFloat) -> CGRect {
+        let margin: CGFloat = 10
+        let fittedWidth = max(0, min(width, bounds.width - margin * 2))
+        let fittedHeight = max(0, min(height, bounds.height - margin * 2))
+        let originX = switch self {
+        case .topLeft, .bottomLeft: bounds.minX + margin
+        case .topCenter, .bottomCenter: bounds.midX - fittedWidth / 2
+        case .topRight, .bottomRight: bounds.maxX - fittedWidth - margin
+        }
+        let originY = switch self {
+        case .topLeft, .topCenter, .topRight: max(bounds.minY + margin, bounds.maxY - fittedHeight - topInset)
+        case .bottomLeft, .bottomCenter, .bottomRight: bounds.minY + margin
+        }
+        return CGRect(x: originX, y: originY, width: fittedWidth, height: fittedHeight)
+    }
+}
+
 struct ParentToProxyWindowSpec: Codable, Sendable, Equatable {
     let windowID: UInt32
     let title: String
@@ -88,6 +110,7 @@ struct ParentToProxyControl: Codable, Sendable {
         case focusWindows
         case cursorUpdate
         case setDebugHUD
+        case setVideoPreferences
         case setAudioMuted
         case setWanJitterMode
         case setLanguage
@@ -115,6 +138,9 @@ struct ParentToProxyControl: Codable, Sendable {
     var filePath: String? = nil
     var receivedBytes: UInt64? = nil
     var totalBytes: UInt64? = nil
+    var debugHUDPosition: VideoHUDPosition? = nil
+    var streamQuality: ClientStreamQuality? = nil
+    var prefersChroma444: Bool? = nil
 }
 
 struct ProxyToParentControl: Codable, Sendable {
@@ -128,6 +154,8 @@ struct ProxyToParentControl: Codable, Sendable {
         case fileDrop
         case beforePasteShortcut
         case toggleAudioMute
+        case setDebugHUD
+        case setVideoPreferences
         case windowClosedByUser
         case cancelIncomingBlob
         case reopenRequested
@@ -162,6 +190,10 @@ struct ProxyToParentControl: Codable, Sendable {
     var filePaths: [String]? = nil
     var blobID: String? = nil
     var videoFeedback: VideoReceiverFeedback? = nil
+    var debugHUDVisible: Bool? = nil
+    var debugHUDPosition: VideoHUDPosition? = nil
+    var streamQuality: ClientStreamQuality? = nil
+    var prefersChroma444: Bool? = nil
 }
 
 enum DockProxyWireCodec {

@@ -116,6 +116,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     private volatile bool _videoFeedbackEnabled;
     private volatile bool _disposed;
     private bool _hevcDecoderUnsupported;
+    private bool _vp9DecoderUnsupported;
     public string StatusMessage
     {
         get => _statusMessage;
@@ -144,9 +145,27 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         get => _streamQuality;
         set
         {
-            if (!SetField(ref _streamQuality, value) || !IsConnected) return;
+            if (!SetField(ref _streamQuality, value)) return;
+            foreach (var win in _proxyWindows.Values)
+                win.RefreshSessionToolbar();
+            if (!IsConnected) return;
             SendVideoPreferences();
         }
+    }
+
+    private bool _prefersChroma444;
+    public bool PrefersChroma444 => _prefersChroma444;
+    public bool SupportsVp9 => !_vp9DecoderUnsupported && VideoDisplayRenderer.ProbeVp9DecoderSupported();
+
+    public void SetPrefersChroma444(bool enabled)
+    {
+        if (_prefersChroma444 == enabled) return;
+        _prefersChroma444 = enabled;
+        OnPropertyChanged(nameof(PrefersChroma444));
+        foreach (var win in _proxyWindows.Values)
+            win.RefreshSessionToolbar();
+        if (IsConnected)
+            SendVideoPreferences();
     }
 
     private bool _remoteIsMacOs = true;
@@ -162,6 +181,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     }
 
     private bool _showDebugHud;
+    public event Action<bool>? DebugHudVisibilityChanged;
     public bool ShowDebugHud
     {
         get => _showDebugHud;
@@ -169,7 +189,28 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         {
             _showDebugHud = value;
             foreach (var win in _proxyWindows.Values)
+            {
                 win.SetDebugHudVisible(value);
+                win.RefreshSessionToolbar();
+            }
+            DebugHudVisibilityChanged?.Invoke(value);
+        }
+    }
+
+    private DebugHudPosition _debugHudPlacement = DebugHudPosition.BottomLeft;
+    public event Action<DebugHudPosition>? DebugHudPositionChanged;
+    public DebugHudPosition DebugHudPlacement
+    {
+        get => _debugHudPlacement;
+        set
+        {
+            _debugHudPlacement = value;
+            foreach (var win in _proxyWindows.Values)
+            {
+                win.SetDebugHudPlacement(value);
+                win.RefreshSessionToolbar();
+            }
+            DebugHudPositionChanged?.Invoke(value);
         }
     }
 
@@ -292,6 +333,23 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                     foreach (var win in _proxyWindows.Values)
                         win.ShowHevcUnsupportedNotice();
                 }
+            });
+        };
+
+        VideoRouter.OnVp9Unsupported = windowId =>
+        {
+            System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+            {
+                if (_disposed || !IsConnected || _vp9DecoderUnsupported) return;
+                _vp9DecoderUnsupported = true;
+                SendVideoPreferences();
+                if (windowId != 0)
+                    Bridge.RequestKeyframe(windowId);
+                OnStatusLog?.Invoke($"[{Alias}] {L10n.T("video.vp9_missing")}");
+                OnPropertyChanged(nameof(SupportsVp9));
+                OnStateMutated?.Invoke();
+                foreach (var win in _proxyWindows.Values)
+                    win.RefreshSessionToolbar();
             });
         };
 
@@ -587,7 +645,9 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
             maxFps: 0,
             maxBitrateKbps: 0,
             preferHevc: true,
-            hevcUnsupported: _hevcDecoderUnsupported
+            hevcUnsupported: _hevcDecoderUnsupported,
+            supportsVp9: SupportsVp9,
+            prefer444: _prefersChroma444
         );
     }
 
@@ -598,6 +658,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         Phase = RemoteSessionPhase.Connecting;
         StreamQuality = ClientStreamQualityMode.Auto;
         _hevcDecoderUnsupported = false;
+        _vp9DecoderUnsupported = false;
         ErrorMessage = "";
         StatusMessage = L10n.F("sess.connecting_to", DeviceCodeFormatter.FormatInput(Target));
         LinkBadge = L10n.T("sess.handshaking");
@@ -807,7 +868,9 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         if (renderer.IsHevcFallbackActive)
             pw.ShowHevcUnsupportedNotice();
 
+        pw.Session = this;
         pw.SetDebugHudVisible(_showDebugHud);
+        pw.SetDebugHudPlacement(_debugHudPlacement);
         pw.SetAudioMuted(_isAudioMuted);
         pw.OnToggleAudioMute = () => IsAudioMuted = !IsAudioMuted;
         if (_windowToBundleId.TryGetValue(windowId, out var badgeBid) &&

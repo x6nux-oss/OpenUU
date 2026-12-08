@@ -35,6 +35,8 @@ enum StreamQualityMode: UInt32, Sendable, Equatable {
 enum HostVideoQuality: String, CaseIterable, Sendable {
     case auto, standard, hd, superHD, bluRay, original
 
+    static let maxBitrateLimitMbps = 120
+
     var maxLongEdge: CGFloat? {
         switch self {
         case .auto, .original: nil
@@ -271,6 +273,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     private var currentConfig: SCStreamConfiguration?
     private var currentFPS: Int = 60
     private var lastTrackedSize: CGSize = .zero
+    private var isDesktopCapture = false
     private var isFloatingPopover: Bool = false
     private var isNativeMenuPopover: Bool = false
     private var hasDetectedAlphaTrim: Bool = false
@@ -318,11 +321,11 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     private var backingScale: CGFloat {
-        usesVirtualDisplayHiDPI ? 2 : max(1, captureScaleFactor)
+        max(1, captureScaleFactor)
     }
 
     private var usesHiDPISupersampling: Bool {
-        !isFloatingPopover && (usesVirtualDisplayHiDPI || (hiDPIDownsamplingEnabled && backingScale > 1))
+        !isFloatingPopover && backingScale > 1 && (usesVirtualDisplayHiDPI || hiDPIDownsamplingEnabled)
     }
 
     func effectiveCaptureDimensions(for logicalSize: CGSize, encoding: (w: Int, h: Int)) -> (w: Int, h: Int) {
@@ -425,7 +428,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             if usesHiDPISupersampling {
                 outputScale = min(outputScale, 1 / baseScale)
             }
-            if hiDPIDownsamplingEnabled {
+            if isDesktopCapture && hiDPIDownsamplingEnabled {
                 let isLandscape = nativeW >= nativeH
                 let maxWidth: CGFloat = isLandscape ? 1920 : 1080
                 let maxHeight: CGFloat = isLandscape ? 1080 : 1920
@@ -515,6 +518,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
 
         self.targetWindowID = window.windowID
         self.currentFPS = fps
+        self.isDesktopCapture = false
         self.isFloatingPopover = treatAsFloatingPopover ?? (window.windowLayer > 0)
         // Native macOS context/popup menus (`NSMenu`, `kCGPopUpMenuWindowLevel` == 101) use `NSVisualEffectView`
         // (`CABackdropLayer`) without custom outer transparent shadow margins. Capturing them with
@@ -644,6 +648,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
 
         self.targetWindowID = windowID
         self.currentFPS = fps
+        self.isDesktopCapture = true
         self.isFloatingPopover = false
         self.isNativeMenuPopover = false
         self.hasDetectedAlphaTrim = false
@@ -659,7 +664,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             reported: filterScale
         )
         self.captureScaleFactor = min(scaleFactor, pixelScale)
-        let logicalSize = CGSize(width: CGFloat(display.width), height: CGFloat(display.height))
+        let logicalSize = CGDisplayBounds(display.displayID).size
         self.lastTrackedSize = logicalSize
 
         let reportedW = max(2, Int(logicalSize.width * 2.0) & ~1)
@@ -707,12 +712,15 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         }
     }
 
-    func updateWindowLogicalSize(_ logicalSize: CGSize, usesVirtualDisplayHiDPI: Bool) {
+    func updateWindowGeometry(_ frame: CGRect, virtualDisplayScale: CGFloat?) {
         captureQueue.async { [weak self] in
             guard let self else { return }
-            let hiDPIChanged = self.usesVirtualDisplayHiDPI != usesVirtualDisplayHiDPI
+            let usesVirtualDisplayHiDPI = (virtualDisplayScale ?? 1) > 1
+            let scale = virtualDisplayScale ?? min(2, Self.effectivePixelScale(containing: frame, reported: 1))
+            let scaleChanged = self.captureScaleFactor != scale || self.usesVirtualDisplayHiDPI != usesVirtualDisplayHiDPI
+            self.captureScaleFactor = scale
             self.usesVirtualDisplayHiDPI = usesVirtualDisplayHiDPI
-            self.handleDetectedWindowLogicalSize(logicalSize, fps: self.currentFPS, forceReconfigure: hiDPIChanged)
+            self.handleDetectedWindowLogicalSize(frame.size, fps: self.currentFPS, forceReconfigure: scaleChanged)
         }
     }
 
@@ -781,6 +789,17 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             guard let self, self.dynamicResolutionEnabled != enabled else { return }
             self.dynamicResolutionEnabled = enabled
             self.handleDetectedWindowLogicalSize(self.lastTrackedSize, fps: self.currentFPS, forceReconfigure: true)
+        }
+    }
+
+    func setHiDPIDownsamplingEnabled(_ enabled: Bool) {
+        captureQueue.async { [weak self] in
+            guard let self, self.hiDPIDownsamplingEnabled != enabled else { return }
+            let wasSupersampling = self.usesHiDPISupersampling
+            self.hiDPIDownsamplingEnabled = enabled
+            if wasSupersampling != self.usesHiDPISupersampling || self.isDesktopCapture {
+                self.handleDetectedWindowLogicalSize(self.lastTrackedSize, fps: self.currentFPS, forceReconfigure: true)
+            }
         }
     }
 
@@ -908,11 +927,13 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     func computeTargetBitrate(width: Int32, height: Int32, fps: Int) -> Int {
         let pixels = Int(width) * Int(height)
         let fpsFactor = 0.25 + 0.75 * (Double(fps == 0 ? 120 : max(20, min(120, fps))) / 60.0)
+        let manualLimitMbps = min(HostVideoQuality.maxBitrateLimitMbps, hostBitrateLimitMbps)
+        let lanCap = manualLimitMbps > 0 ? manualLimitMbps * 1_000_000 : 16_000_000
         var bps: Int
         switch networkTier {
         case .lan:
-            let base60 = min(16_000_000, max(6_000_000, Int(Double(pixels) * 4.2)))
-            bps = min(16_000_000, max(4_000_000, Int(Double(base60) * fpsFactor)))
+            let base60 = min(lanCap, max(6_000_000, Int(Double(pixels) * 4.2)))
+            bps = min(lanCap, max(4_000_000, Int(Double(base60) * fpsFactor)))
         case .wanDirect:
             let base45 = min(6_500_000, max(2_400_000, Int(Double(pixels) * 2.1)))
             bps = max(1_800_000, Int(Double(base45) * fpsFactor))
@@ -953,7 +974,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         if clientQuality.maxBitrateKbps > 0 {
             bps = min(bps, max(350_000, clientQuality.maxBitrateKbps * 1_000))
         }
-        for limit in [hostVideoQuality.bitrateLimitMbps, hostBitrateLimitMbps] where limit > 0 {
+        for limit in [hostVideoQuality.bitrateLimitMbps, manualLimitMbps] where limit > 0 {
             bps = min(bps, limit * 1_000_000)
         }
         return max(350_000, bps)
