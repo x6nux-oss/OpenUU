@@ -8,6 +8,7 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### English
 
+- Add live quality switching and receiver feedback on Windows controllers, and show the measured scale in the video debug overlay.
 - Add macOS streaming quality and bitrate controls, up to 120 FPS or unlimited capture, and controller-side quality switching.
 - Adapt video quality to per-window send queues and receiver feedback; retry static-frame refresh and fall back to software VP9 when supported. Add an optional VP9 4:4:4 mode for macOS peers.
 - Add 1K HiDPI virtual-display supersampling: capture the 4K backing image and use Lanczos filtering before encoding at logical size. Correct the debug overlay's scale label.
@@ -17,6 +18,7 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### 简体中文
 
+- Windows 控制端新增会话内画质切换和接收端反馈，画面调试浮窗直接显示实际缩放比例。
 - 新增 macOS 画质、码率与最高 120 FPS 或无上限帧率设置，控制端可在会话中切换画质。
 - 根据每个窗口的发送队列和接收端反馈自适应调整画质；静帧补刷失败时重试，双方支持时可回退至软件 VP9。macOS 双端新增可选的 VP9 4:4:4 模式。
 - 新增 1K HiDPI 虚拟副屏超采样：采集 4K 像素画面，用 Lanczos 滤波缩至逻辑尺寸后编码；修正调试浮窗的缩放比例标注。

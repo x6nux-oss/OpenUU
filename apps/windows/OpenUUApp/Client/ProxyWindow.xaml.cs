@@ -492,13 +492,12 @@ public partial class ProxyWindow : Window
         string fpsText = isIdle ? L10n.T("proxy.hud_idle_fps") : L10n.F("proxy.hud_live_fps", s.Fps, s.HostFps);
         string brText = isIdle ? "0.00 Mbps" : $"{s.BitrateMbps:F2} Mbps";
         string gapText = isIdle ? L10n.T("proxy.hud_idle_gap") : L10n.F("proxy.hud_live_gap", s.MaxGapMs);
-        string scaleMode = s.ScaleRatio < 1.65 ? L10n.T("proxy.hud_scale_dyn") : L10n.T("proxy.hud_scale_hd");
         int kb = Math.Max(1, s.LastFrameBytes / 1024);
         string kind = s.IsLastKeyframe ? "IDR" : "P";
 
         DebugHudText.Text =
             $"● {fpsText} | {brText} | {gapText}\n" +
-            L10n.F("proxy.hud_line2", s.CodecName, s.EncodedWidth, s.EncodedHeight, s.ScaleRatio, scaleMode, s.AvgDecodeMs) + "\n" +
+            L10n.F("proxy.hud_line2", s.CodecName, s.EncodedWidth, s.EncodedHeight, s.ScaleRatio, s.AvgDecodeMs) + "\n" +
             L10n.F("proxy.hud_line3", s.LogicalWidth, s.LogicalHeight, kb, kind);
     }
 

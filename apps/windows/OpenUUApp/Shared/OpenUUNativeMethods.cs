@@ -173,6 +173,17 @@ internal static unsafe class OpenUUNativeMethods
     );
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_send_video_feedback(
+        IntPtr rt,
+        uint windowId,
+        uint receivedFps,
+        uint renderQueueMs,
+        uint displayQueueMs,
+        uint skippedFrames,
+        uint rendererStalls
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int openuu_send_mouse_event(
         IntPtr rt,
         uint windowId,

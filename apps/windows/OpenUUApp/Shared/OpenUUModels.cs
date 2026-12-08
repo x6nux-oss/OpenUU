@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization;
 
@@ -472,7 +473,16 @@ public sealed class EncodedVideoPacket
     public ushort Width { get; init; }
     public ushort Height { get; init; }
     public byte[] Data { get; init; } = Array.Empty<byte>();
+    public long ReceivedAtTicks { get; init; } = Stopwatch.GetTimestamp();
 }
+
+public sealed record VideoReceiverFeedback(
+    uint ReceivedFps,
+    uint RenderQueueMs,
+    uint DisplayQueueMs,
+    uint SkippedFrames,
+    uint RendererStalls
+);
 
 public sealed class EncodedAudioPacket
 {

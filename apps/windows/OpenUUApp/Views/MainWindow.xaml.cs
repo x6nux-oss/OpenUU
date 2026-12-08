@@ -768,6 +768,34 @@ public partial class MainWindow : Window
         topRow.Children.Add(leftStack);
 
         var rightStack = new StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal, HorizontalAlignment = System.Windows.HorizontalAlignment.Right };
+        string qualityLabel = L10n.T("session.video_quality");
+        var qualityCombo = new System.Windows.Controls.ComboBox
+        {
+            Width = 88,
+            FontSize = 11.5,
+            Margin = new Thickness(0, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = qualityLabel,
+            IsEnabled = sess.IsConnected
+        };
+        System.Windows.Automation.AutomationProperties.SetName(qualityCombo, qualityLabel);
+        ClientStreamQualityMode[] qualityModes =
+        {
+            ClientStreamQualityMode.Auto,
+            ClientStreamQualityMode.Standard,
+            ClientStreamQualityMode.Hd,
+            ClientStreamQualityMode.SuperHd,
+            ClientStreamQualityMode.BluRay,
+            ClientStreamQualityMode.Original
+        };
+        foreach (var quality in qualityModes)
+            qualityCombo.Items.Add(new System.Windows.Controls.ComboBoxItem { Content = quality.GetLabel(), Tag = quality });
+        qualityCombo.SelectedIndex = Array.IndexOf(qualityModes, sess.StreamQuality);
+        qualityCombo.SelectionChanged += (_, _) =>
+        {
+            if (qualityCombo.SelectedItem is System.Windows.Controls.ComboBoxItem { Tag: ClientStreamQualityMode quality })
+                sess.StreamQuality = quality;
+        };
         var btnAudio = new System.Windows.Controls.Button
         {
             Content = sess.IsAudioMuted ? L10n.T("home.audio_muted") : L10n.T("home.audio_on"),
@@ -825,6 +853,7 @@ public partial class MainWindow : Window
         string sid = sess.Id;
         btnDisc.Click += (_, _) => _state.DisconnectSession(sid);
 
+        rightStack.Children.Add(qualityCombo);
         rightStack.Children.Add(btnAudio);
         rightStack.Children.Add(chkMuteHost);
         rightStack.Children.Add(btnRefresh);

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -11,6 +12,7 @@ namespace OpenUU.Shared;
 /// </summary>
 public sealed unsafe class OpenUUBridge : IDisposable
 {
+    private readonly object _runtimeLock = new();
     private static readonly JsonSerializerOptions WireJsonOptions = new()
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
@@ -344,6 +346,18 @@ public sealed unsafe class OpenUUBridge : IDisposable
         );
     }
 
+    public void SendVideoFeedback(uint windowId, VideoReceiverFeedback feedback)
+    {
+        lock (_runtimeLock)
+        {
+            if (_runtime == IntPtr.Zero) return;
+            OpenUUNativeMethods.openuu_send_video_feedback(
+                _runtime, windowId, feedback.ReceivedFps, feedback.RenderQueueMs,
+                feedback.DisplayQueueMs, feedback.SkippedFrames, feedback.RendererStalls
+            );
+        }
+    }
+
     public void SendMouse(
         uint windowId,
         float x,
@@ -544,9 +558,13 @@ public sealed unsafe class OpenUUBridge : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        var rt = Interlocked.Exchange(ref _runtime, IntPtr.Zero);
+        IntPtr rt;
+        lock (_runtimeLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            rt = Interlocked.Exchange(ref _runtime, IntPtr.Zero);
+        }
         if (rt != IntPtr.Zero)
         {
             OpenUUNativeMethods.openuu_set_audio_callback(rt, null, IntPtr.Zero);
@@ -612,6 +630,7 @@ public sealed unsafe class OpenUUBridge : IDisposable
         nuint dataLen
     )
     {
+        long receivedAtTicks = Stopwatch.GetTimestamp();
         var bridge = ResolveBridge(userCtx);
         if (bridge is null || bridge._disposed || dataPtr == IntPtr.Zero || dataLen == 0) return;
         try
@@ -624,6 +643,7 @@ public sealed unsafe class OpenUUBridge : IDisposable
                 Flags = flags,
                 WindowId = windowId,
                 TimestampUs = timestampUs,
+                ReceivedAtTicks = receivedAtTicks,
                 Width = width,
                 Height = height,
                 Data = buf

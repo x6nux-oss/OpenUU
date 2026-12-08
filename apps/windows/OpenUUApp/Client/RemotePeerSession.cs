@@ -15,6 +15,30 @@ public enum RemoteSessionPhase
     Error
 }
 
+public enum ClientStreamQualityMode : uint
+{
+    Auto = 0,
+    Standard = 4,
+    Hd = 3,
+    SuperHd = 2,
+    BluRay = 1,
+    Original = 5
+}
+
+public static class ClientStreamQualityModeExtensions
+{
+    public static string GetLabel(this ClientStreamQualityMode quality) => quality switch
+    {
+        ClientStreamQualityMode.Auto => L10n.T("quality.auto"),
+        ClientStreamQualityMode.Standard => L10n.T("quality.standard"),
+        ClientStreamQualityMode.Hd => L10n.T("quality.hd"),
+        ClientStreamQualityMode.SuperHd => L10n.T("quality.super_hd"),
+        ClientStreamQualityMode.BluRay => L10n.T("quality.blu_ray"),
+        ClientStreamQualityMode.Original => L10n.T("quality.original"),
+        _ => quality.ToString()
+    };
+}
+
 /// <summary>
 /// Independent remote Host session allowing a single Windows OpenUU Client to simultaneously connect to
 /// and control MULTIPLE remote Macs and/or Windows PCs side-by-side without window ID or Taskbar collisions!
@@ -89,6 +113,9 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     private StreamNetworkTier? _lastLinkTier;
     private uint _lastLinkRttMs;
     private volatile bool _hevcWarnLoggedThisSession;
+    private volatile bool _videoFeedbackEnabled;
+    private volatile bool _disposed;
+    private bool _hevcDecoderUnsupported;
     public string StatusMessage
     {
         get => _statusMessage;
@@ -110,6 +137,17 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     }
 
     public bool AutoOpenFullDesktopOnConnect { get; set; }
+
+    private ClientStreamQualityMode _streamQuality = ClientStreamQualityMode.Auto;
+    public ClientStreamQualityMode StreamQuality
+    {
+        get => _streamQuality;
+        set
+        {
+            if (!SetField(ref _streamQuality, value) || !IsConnected) return;
+            SendVideoPreferences();
+        }
+    }
 
     private bool _remoteIsMacOs = true;
     private bool _mapCtrlToMacCommandPref = true;
@@ -231,21 +269,15 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
 
         VideoRouter.OnHevcUnsupported = windowId =>
         {
-            if (IsConnected)
-            {
-                Bridge.SendStreamQuality(
-                    qualityMode: 0,
-                    maxLongEdge: 0,
-                    maxFps: 0,
-                    maxBitrateKbps: 0,
-                    preferHevc: false,
-                    hevcUnsupported: true
-                );
-                if (windowId != 0)
-                    Bridge.RequestKeyframe(windowId);
-            }
             System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
             {
+                if (IsConnected)
+                {
+                    _hevcDecoderUnsupported = true;
+                    SendVideoPreferences();
+                    if (windowId != 0)
+                        Bridge.RequestKeyframe(windowId);
+                }
                 if (!_hevcWarnLoggedThisSession)
                 {
                     _hevcWarnLoggedThisSession = true;
@@ -261,6 +293,12 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                         win.ShowHevcUnsupportedNotice();
                 }
             });
+        };
+
+        VideoRouter.OnVideoFeedback = (windowId, feedback) =>
+        {
+            if (_videoFeedbackEnabled && !_disposed && IsConnected)
+                Bridge.SendVideoFeedback(windowId, feedback);
         };
 
         Bridge.OnStatus = msg =>
@@ -282,20 +320,15 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                     ConnectingStartedAtUtc = null;
                     ErrorMessage = "";
                     _hevcWarnLoggedThisSession = false;
+                    _videoFeedbackEnabled = true;
                     Phase = RemoteSessionPhase.Connected;
                     AudioPlayer.SetMuted(_isAudioMuted);
                     Bridge.SendAudioControl(enabled: !_isAudioMuted, muteHost: _muteHostSpeakers);
-                    // Send HEVC capability before RequestAppList / StartSession so updated Hosts emit H.264 from frame 1.
-                    if (!VideoDisplayRenderer.ProbeHevcDecoderSupported())
+                    // Always send a real Auto preference so a reused Host session cannot keep stale quality.
+                    _hevcDecoderUnsupported = !VideoDisplayRenderer.ProbeHevcDecoderSupported();
+                    SendVideoPreferences();
+                    if (_hevcDecoderUnsupported)
                     {
-                        Bridge.SendStreamQuality(
-                            qualityMode: 0,
-                            maxLongEdge: 0,
-                            maxFps: 0,
-                            maxBitrateKbps: 0,
-                            preferHevc: false,
-                            hevcUnsupported: true
-                        );
                         OpenUULogger.Shared.Info("VIDEO", $"[{Alias}] HEVC decoder unavailable; requested H.264 stream from host");
                     }
                     Bridge.RequestAppList();
@@ -325,6 +358,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                     _lastLinkTier = null;
                     _lastLinkRttMs = 0;
                     Phase = RemoteSessionPhase.Idle;
+                    StreamQuality = ClientStreamQualityMode.Auto;
                     OnStateMutated?.Invoke();
                 }
                 else if (IsConnecting)
@@ -545,11 +579,25 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
             pw.MapCtrlToMacCommand = effectiveMap;
     }
 
+    private void SendVideoPreferences()
+    {
+        Bridge.SendStreamQuality(
+            qualityMode: (uint)StreamQuality,
+            maxLongEdge: 0,
+            maxFps: 0,
+            maxBitrateKbps: 0,
+            preferHevc: true,
+            hevcUnsupported: _hevcDecoderUnsupported
+        );
+    }
+
     public void Connect(string password, bool autoOpenDesktop = false)
     {
         AutoOpenFullDesktopOnConnect = autoOpenDesktop;
         ConnectingStartedAtUtc = DateTime.UtcNow;
         Phase = RemoteSessionPhase.Connecting;
+        StreamQuality = ClientStreamQualityMode.Auto;
+        _hevcDecoderUnsupported = false;
         ErrorMessage = "";
         StatusMessage = L10n.F("sess.connecting_to", DeviceCodeFormatter.FormatInput(Target));
         LinkBadge = L10n.T("sess.handshaking");
@@ -565,6 +613,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         _lastLinkTier = null;
         _lastLinkRttMs = 0;
         Phase = RemoteSessionPhase.Idle;
+        StreamQuality = ClientStreamQualityMode.Auto;
         LinkBadge = "";
         OnStatusLog?.Invoke(L10n.F("sess.log_disconnected", Alias));
     }
@@ -610,6 +659,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
 
     public void CleanupSessionWindows()
     {
+        _videoFeedbackEnabled = false;
         AudioPlayer.Stop();
         RemoteApps.Clear();
         LinkBadge = "";
@@ -881,6 +931,10 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
+        _videoFeedbackEnabled = false;
+        VideoRouter.OnVideoFeedback = null;
+        VideoRouter.OnHevcUnsupported = null;
         CleanupSessionWindows();
         AudioPlayer.Dispose();
         VideoRouter.Dispose();

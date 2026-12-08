@@ -27,6 +27,7 @@ public sealed class FastVideoRouter : IDisposable
     private bool _isWanMode;
 
     public Action<uint>? OnHevcUnsupported { get; set; }
+    public Action<uint, VideoReceiverFeedback>? OnVideoFeedback { get; set; }
 
     public void SetWanJitterMode(bool enabled)
     {
@@ -51,6 +52,7 @@ public sealed class FastVideoRouter : IDisposable
             var created = new VideoDisplayRenderer();
             created.SetWanJitterMode(_isWanMode);
             created.OnHevcUnsupported = wid => OnHevcUnsupported?.Invoke(wid);
+            created.OnVideoFeedback = sample => OnVideoFeedback?.Invoke(windowId, sample);
             _entries[windowId] = new Entry { Renderer = created, Width = 0, Height = 0 };
             return created;
         }
@@ -78,9 +80,11 @@ public sealed class FastVideoRouter : IDisposable
             }
             else
             {
+                uint windowId = packet.WindowId;
                 var created = new VideoDisplayRenderer();
                 created.SetWanJitterMode(_isWanMode);
                 created.OnHevcUnsupported = wid => OnHevcUnsupported?.Invoke(wid);
+                created.OnVideoFeedback = sample => OnVideoFeedback?.Invoke(windowId, sample);
                 _entries[packet.WindowId] = new Entry
                 {
                     Renderer = created,
@@ -167,7 +171,7 @@ public sealed class VideoDisplayRenderer : IDisposable
     private int _bmpHeight;
     private volatile bool _isWanMode;
     private volatile bool _disposed;
-    private volatile int _uiPresentPending;
+    private long _uiPresentPendingSinceTicks;
 
     private byte[] _bgraStaging = Array.Empty<byte>();
     private int _stagingW;
@@ -221,6 +225,13 @@ public sealed class VideoDisplayRenderer : IDisposable
     public Action<VideoStreamTelemetry>? OnTelemetryUpdated { get; set; }
     public Action<uint>? OnRequestKeyframe { get; set; }
     public Action<uint>? OnHevcUnsupported { get; set; }
+    public Action<VideoReceiverFeedback>? OnVideoFeedback { get; set; }
+
+    private readonly object _feedbackLock = new();
+    private long _feedbackWindowStartTicks;
+    private int _feedbackReceivedPackets;
+    private int _feedbackDroppedPackets;
+    private int _feedbackCoalescedPresents;
 
     public WriteableBitmap? CurrentBitmap => _bitmap;
     public (ushort Width, ushort Height) PresentedFrameSize { get; private set; }
@@ -246,7 +257,15 @@ public sealed class VideoDisplayRenderer : IDisposable
     public void Enqueue(EncodedVideoPacket packet)
     {
         if (_disposed) return;
-        _channel.Writer.TryWrite(packet);
+        lock (_feedbackLock)
+        {
+            if (_feedbackWindowStartTicks == 0)
+                _feedbackWindowStartTicks = packet.ReceivedAtTicks;
+            if (_channel.Writer.TryWrite(packet))
+                _feedbackReceivedPackets++;
+            else
+                _feedbackDroppedPackets++;
+        }
     }
 
     public void Dispose()
@@ -277,6 +296,9 @@ public sealed class VideoDisplayRenderer : IDisposable
         int maxGapMsInWindow = 0;
         ulong firstHostPtsUs = 0;
         ulong lastHostPtsUs = 0;
+        double feedbackMaxRenderQueueMs = 0;
+        int feedbackSkipped = 0;
+        bool unsupportedCodecWarned = false;
 
         try
         {
@@ -297,6 +319,7 @@ public sealed class VideoDisplayRenderer : IDisposable
                         if ((batch[i].Flags & 0x01) != 0)
                         {
                             statsSkippedFrames += i;
+                            feedbackSkipped += i;
                             startIdx = i;
                             break;
                         }
@@ -309,7 +332,19 @@ public sealed class VideoDisplayRenderer : IDisposable
                     var packet = batch[i];
                     if (packet.Data.Length == 0) continue;
 
-                    byte pktCodec = packet.Codec == 2 ? (byte)2 : (byte)1;
+                    if (packet.Codec is not (1 or 2))
+                    {
+                        feedbackSkipped++;
+                        if (!unsupportedCodecWarned)
+                        {
+                            unsupportedCodecWarned = true;
+                            OpenUULogger.Shared.Warn("VIDEO", $"unsupported codec={packet.Codec} win={packet.WindowId}");
+                        }
+                        continue;
+                    }
+                    byte pktCodec = packet.Codec;
+                    double renderQueueMs = Math.Max(0, Stopwatch.GetElapsedTime(packet.ReceivedAtTicks).TotalMilliseconds);
+                    feedbackMaxRenderQueueMs = Math.Max(feedbackMaxRenderQueueMs, renderQueueMs);
 
                     // Deduplicate repeated HEVC packets after decoder creation/decode fallback has already fired
                     if (pktCodec == 2 && hevcCreateFailed)
@@ -376,6 +411,7 @@ public sealed class VideoDisplayRenderer : IDisposable
                             }
                         }
                         OnRequestKeyframe?.Invoke(packet.WindowId);
+                        feedbackSkipped++;
                         continue;
                     }
 
@@ -429,8 +465,9 @@ public sealed class VideoDisplayRenderer : IDisposable
                             int logH = Math.Max(1, packet.Height / 2);
                             double scale = (double)decW / logW;
 
+                            string codecName = packet.Codec == 2 ? "HEVC" : "H.264";
                             var snap = new VideoStreamTelemetry(
-                                CodecName: packet.Codec == 2 ? "HEVC" : "H.264",
+                                CodecName: codecName,
                                 Fps: fps,
                                 HostFps: hostFps,
                                 MaxGapMs: maxGapMsInWindow,
@@ -457,8 +494,11 @@ public sealed class VideoDisplayRenderer : IDisposable
 
                             OnTelemetryUpdated?.Invoke(snap);
                         }
+
                     }
                 }
+
+                MaybeSendFeedback(ref feedbackMaxRenderQueueMs, ref feedbackSkipped);
             }
         }
         catch (OperationCanceledException)
@@ -478,19 +518,31 @@ public sealed class VideoDisplayRenderer : IDisposable
     private void ScheduleUiPresent()
     {
         if (_disposed) return;
-        if (Interlocked.Exchange(ref _uiPresentPending, 1) != 0)
+        long pendingSince = Interlocked.CompareExchange(
+            ref _uiPresentPendingSinceTicks,
+            Stopwatch.GetTimestamp(),
+            0
+        );
+        if (pendingSince != 0)
+        {
+            if (Stopwatch.GetElapsedTime(pendingSince).TotalMilliseconds >= 80)
+            {
+                lock (_feedbackLock)
+                    _feedbackCoalescedPresents++;
+            }
             return;
+        }
 
         var app = System.Windows.Application.Current;
         if (app?.Dispatcher == null)
         {
-            Interlocked.Exchange(ref _uiPresentPending, 0);
+            Interlocked.Exchange(ref _uiPresentPendingSinceTicks, 0);
             return;
         }
 
         app.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Render, () =>
         {
-            Interlocked.Exchange(ref _uiPresentPending, 0);
+            Interlocked.Exchange(ref _uiPresentPendingSinceTicks, 0);
             if (_disposed) return;
 
             bool frameSizeChanged;
@@ -547,6 +599,47 @@ public sealed class VideoDisplayRenderer : IDisposable
             if (frameSizeChanged)
                 OnFrameSizePresented?.Invoke();
         });
+    }
+
+    private void MaybeSendFeedback(ref double maxRenderQueueMs, ref int skipped)
+    {
+        int received;
+        int dropped;
+        int coalesced;
+        double elapsed;
+        lock (_feedbackLock)
+        {
+            if (_feedbackWindowStartTicks == 0) return;
+            elapsed = Stopwatch.GetElapsedTime(_feedbackWindowStartTicks).TotalSeconds;
+            if (elapsed < 2) return;
+
+            received = _feedbackReceivedPackets;
+            dropped = _feedbackDroppedPackets;
+            coalesced = _feedbackCoalescedPresents;
+            _feedbackReceivedPackets = 0;
+            _feedbackDroppedPackets = 0;
+            _feedbackCoalescedPresents = 0;
+            _feedbackWindowStartTicks = 0;
+        }
+
+        int receivedTotal = received + dropped;
+        if (receivedTotal < 2)
+        {
+            maxRenderQueueMs = 0;
+            skipped = 0;
+            return;
+        }
+
+        OnVideoFeedback?.Invoke(new VideoReceiverFeedback(
+            ReceivedFps: (uint)Math.Clamp((int)Math.Round(receivedTotal / elapsed), 0, 1000),
+            RenderQueueMs: (uint)Math.Clamp((int)Math.Round(maxRenderQueueMs), 0, int.MaxValue),
+            DisplayQueueMs: 0,
+            SkippedFrames: (uint)Math.Min(uint.MaxValue, (long)skipped + dropped),
+            RendererStalls: (uint)Math.Min(uint.MaxValue, coalesced)
+        ));
+
+        maxRenderQueueMs = 0;
+        skipped = 0;
     }
 
     private unsafe int DecodeNativePacket(IntPtr decoder, EncodedVideoPacket packet, out int decW, out int decH)
