@@ -129,6 +129,49 @@ final class ProxyWindowSizingTests: XCTestCase {
 
         XCTAssertTrue(sink.resizeCalls.isEmpty)
     }
+
+    func testCustomZoomResizesRemoteFirstAndKeepsLocalContentFilled() async throws {
+        let sink = SizingTestSink()
+        let controller = ProxyWindowController(bridge: sink)
+        controller.syncRemoteFrameSize(windowID: 7, width: 800, height: 600)
+        let window = try XCTUnwrap(controller.window)
+        let view = try XCTUnwrap(window.contentView as? ProxyInteractiveView)
+        let originalSize = view.bounds.size
+
+        view.setCustomVideoScale(0.8)
+        XCTAssertEqual(view.bounds.size, originalSize)
+        XCTAssertEqual(try XCTUnwrap(sink.resizeCalls.last).width, 500, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(sink.resizeCalls.last).height, 375, accuracy: 0.5)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(controller.renderer.displayLayer.frame, view.bounds)
+
+        controller.syncRemoteFrameSize(windowID: 7, width: 1000, height: 750)
+        try await Task.sleep(for: .milliseconds(1_600))
+        XCTAssertEqual(view.bounds.size, originalSize)
+
+        controller.windowWillStartLiveResize(Notification(name: NSWindow.willStartLiveResizeNotification))
+        window.setContentSize(NSSize(width: 480, height: 320))
+        controller.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification))
+        XCTAssertEqual(try XCTUnwrap(sink.resizeCalls.last).width, 600, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(sink.resizeCalls.last).height, 400, accuracy: 0.5)
+        XCTAssertEqual(view.bounds.size, CGSize(width: 480, height: 320))
+    }
+
+    func testCustomZoomFallsBackToActualRemoteSize() async throws {
+        let sink = SizingTestSink()
+        let controller = ProxyWindowController(bridge: sink)
+        controller.syncRemoteFrameSize(windowID: 7, width: 800, height: 600)
+        let view = try XCTUnwrap(controller.window?.contentView as? ProxyInteractiveView)
+
+        view.setCustomVideoScale(0.8)
+        controller.syncRemoteFrameSize(windowID: 7, width: 900, height: 700)
+        try await Task.sleep(for: .milliseconds(1_600))
+        view.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(sink.resizeCalls.count, 1)
+        XCTAssertEqual(view.bounds.size, CGSize(width: 360, height: 280))
+        XCTAssertEqual(controller.renderer.displayLayer.frame, view.bounds)
+    }
 }
 
 private final class SizingTestSink: ProxyInputSink {

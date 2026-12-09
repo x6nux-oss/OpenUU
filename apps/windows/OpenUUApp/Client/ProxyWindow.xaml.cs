@@ -70,6 +70,7 @@ public partial class ProxyWindow : Window
     private LocalScaleMode _scaleMode = LocalScaleMode.Original;
     private bool _scaleModeExplicit;
     private double _customScale = 1.0;
+    private DispatcherTimer? _zoomResizeFallback;
     private bool _isToolbarPinned;
     private enum ToolbarEdge { Top, Bottom, Left, Right }
     private ToolbarEdge _toolbarEdge;
@@ -109,6 +110,8 @@ public partial class ProxyWindow : Window
     public System.Windows.Size RemoteLogicalSize { get; private set; } = new(960, 640);
     internal bool UsesRemoteWindowSize => !IsFloatingPopover && _currentWindowId != 0 &&
                                           !RemotePeerSession.IsDesktopWindowId(_currentWindowId);
+    private bool CanResizeRemoteWindow => UsesRemoteWindowSize && !_isViewOnly && !_isFullscreen &&
+                                          _scaleMode != LocalScaleMode.Fit;
 
     public Action<uint>? OnWindowClosedByUser { get; set; }
     public Action? OnWindowMovedByUser { get; set; }
@@ -180,8 +183,15 @@ public partial class ProxyWindow : Window
                 OnWindowMovedByUser?.Invoke();
         };
         SizeChanged += OnWindowSizeChanged;
+        InteractiveSurface.SizeChanged += (_, args) =>
+        {
+            if (_interactiveResizeStart != null && CanResizeRemoteWindow && !_suppressResizeSync &&
+                !_isApplyingProgrammaticSize && Environment.TickCount64 - _lastResizeSentMs >= 75)
+                SendRemoteWindowSize(args.NewSize);
+        };
         Closing += (_, _) =>
         {
+            CancelZoomResizeFallback();
             StopRecordingBlocking();
             _hudIdleTimer?.Stop();
             _settleAspectCts?.Cancel();
@@ -236,18 +246,19 @@ public partial class ProxyWindow : Window
 
     private IntPtr OnWindowMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (message == WmSizing && UsesRemoteWindowSize && _hasAutoSized && !_isApplyingProgrammaticSize &&
-            !_suppressResizeSync && !_isFullscreen && !_fitToWindow && !_isViewOnly)
+        if (message == WmSizing && _interactiveResizeStart == null && CanResizeRemoteWindow &&
+            _hasAutoSized && !_isApplyingProgrammaticSize && !_suppressResizeSync)
         {
-            _interactiveResizeStart ??= new System.Windows.Size(ActualWidth, ActualHeight);
+            CancelZoomResizeFallback();
+            _interactiveResizeStart = InteractiveSurface.RenderSize;
         }
         else if (message == WmExitSizeMove && _interactiveResizeStart is { } start)
         {
             _interactiveResizeStart = null;
             UpdateLayout();
-            if (UsesRemoteWindowSize && !_suppressResizeSync && !_isFullscreen && !_fitToWindow && !_isViewOnly &&
-                (ActualWidth != start.Width || ActualHeight != start.Height || _lastResizeSent != default))
-                SendRemoteWindowSize(((float)ActualWidth, (float)ActualHeight));
+            var size = InteractiveSurface.RenderSize;
+            if (CanResizeRemoteWindow && !_suppressResizeSync && (size != start || _lastResizeSent != default))
+                SendRemoteWindowSize(size);
             _lastResizeSent = default;
         }
         return IntPtr.Zero;
@@ -469,12 +480,7 @@ public partial class ProxyWindow : Window
 
         long now = Environment.TickCount64;
 
-        if (UsesRemoteWindowSize)
-        {
-            if (_interactiveResizeStart != null && now - _lastResizeSentMs >= 75)
-                SendRemoteWindowSize(((float)e.NewSize.Width, (float)e.NewSize.Height));
-            return;
-        }
+        if (UsesRemoteWindowSize) return;
 
         _lastUserResizeMs = now;
         // Aspect-ratio settle fallback if Host window hit max/min size or is non-resizable
@@ -522,8 +528,16 @@ public partial class ProxyWindow : Window
         }, ct);
     }
 
-    private void SendRemoteWindowSize((float Width, float Height) requestedSize)
+    private (float Width, float Height) RemoteWindowSizeFor(System.Windows.Size localSize)
     {
+        double scale = _scaleMode == LocalScaleMode.Custom ? _customScale : 1.0;
+        return ((float)Math.Round(localSize.Width / scale), (float)Math.Round(localSize.Height / scale));
+    }
+
+    private void SendRemoteWindowSize(System.Windows.Size localSize)
+    {
+        if (localSize.Width <= 0 || localSize.Height <= 0) return;
+        var requestedSize = RemoteWindowSizeFor(localSize);
         if (requestedSize == _lastResizeSent)
             return;
         _lastResizeSent = requestedSize;
@@ -538,6 +552,15 @@ public partial class ProxyWindow : Window
             VideoImage.Stretch = Stretch.Uniform;
             VideoImage.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
             VideoImage.VerticalAlignment = VerticalAlignment.Center;
+            VideoImage.Width = double.NaN;
+            VideoImage.Height = double.NaN;
+            return;
+        }
+        if (UsesRemoteWindowSize && (_scaleMode == LocalScaleMode.Custom || _zoomResizeFallback != null))
+        {
+            VideoImage.Stretch = Stretch.Fill;
+            VideoImage.HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch;
+            VideoImage.VerticalAlignment = VerticalAlignment.Stretch;
             VideoImage.Width = double.NaN;
             VideoImage.Height = double.NaN;
             return;
@@ -1396,10 +1419,58 @@ public partial class ProxyWindow : Window
     private void SetScaleMode(LocalScaleMode mode)
     {
         if (IsFloatingPopover || _isFullscreen) return;
+        bool resizeForScale = mode == LocalScaleMode.Custom ||
+                              (mode == LocalScaleMode.Original && _scaleMode == LocalScaleMode.Custom);
+        CancelZoomResizeFallback();
         _scaleModeExplicit = true;
         _scaleMode = mode;
         _fitToWindow = mode != LocalScaleMode.Original;
+        if (resizeForScale && UsesRemoteWindowSize) ApplySingleWindowScale();
         UpdateVideoImageSize();
+    }
+
+    private void ApplySingleWindowScale()
+    {
+        if (!CanResizeRemoteWindow)
+        {
+            SizeLocalWindowForCurrentScale();
+            return;
+        }
+        var localSize = InteractiveSurface.RenderSize;
+        if (localSize.Width <= 0 || localSize.Height <= 0) return;
+        var target = RemoteWindowSizeFor(localSize);
+        if (RemoteSizeMatches(target)) return;
+        uint windowId = _currentWindowId;
+        _bridge.SendResizeWindow(windowId, target.Width, target.Height);
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+        timer.Tick += (_, _) =>
+        {
+            CancelZoomResizeFallback();
+            if (_currentWindowId == windowId && UsesRemoteWindowSize && !RemoteSizeMatches(target))
+                SizeLocalWindowForCurrentScale();
+        };
+        _zoomResizeFallback = timer;
+        timer.Start();
+    }
+
+    private void CancelZoomResizeFallback()
+    {
+        if (_zoomResizeFallback == null) return;
+        _zoomResizeFallback.Stop();
+        _zoomResizeFallback = null;
+        UpdateVideoImageSize();
+    }
+
+    private bool RemoteSizeMatches((float Width, float Height) size) =>
+        Math.Abs(RemoteLogicalSize.Width - size.Width) <= 2 && Math.Abs(RemoteLogicalSize.Height - size.Height) <= 2;
+
+    private void SizeLocalWindowForCurrentScale()
+    {
+        if (_isFullscreen) return;
+        double scale = _scaleMode == LocalScaleMode.Custom ? _customScale : 1.0;
+        SetLocalWindowSize(RemoteLogicalSize.Width * scale + Math.Max(0, ActualWidth - InteractiveSurface.ActualWidth),
+                           RemoteLogicalSize.Height * scale + Math.Max(0, ActualHeight - InteractiveSurface.ActualHeight),
+                           fromZoomFallback: true);
     }
 
     private void PromptCustomScale()
@@ -1468,10 +1539,11 @@ public partial class ProxyWindow : Window
                height >= 80;
     }
 
-    private void SetLocalWindowSize(double width, double height)
+    private void SetLocalWindowSize(double width, double height, bool fromZoomFallback = false)
     {
         if (IsFloatingPopover) return;
         if (_isFullscreen) ExitFullscreen();
+        CancelZoomResizeFallback();
         var work = CurrentWorkAreaDip();
         width = Math.Clamp(width, MinWidth, Math.Max(MinWidth, work.Width - 24));
         height = Math.Clamp(height, MinHeight, Math.Max(MinHeight, work.Height - 24));
@@ -1483,8 +1555,10 @@ public partial class ProxyWindow : Window
                 WindowState = WindowState.Normal;
             Width = width;
             Height = height;
-            Left = work.Left + Math.Max(0, (work.Width - width) / 2);
-            Top = work.Top + Math.Max(0, (work.Height - height) / 2);
+            Left = fromZoomFallback ? Math.Clamp(Left, work.Left, Math.Max(work.Left, work.Right - width))
+                : work.Left + Math.Max(0, (work.Width - width) / 2);
+            Top = fromZoomFallback ? Math.Clamp(Top, work.Top, Math.Max(work.Top, work.Bottom - height))
+                : work.Top + Math.Max(0, (work.Height - height) / 2);
         }
         finally
         {
@@ -1495,6 +1569,8 @@ public partial class ProxyWindow : Window
         {
             _suppressResizeSync = false;
             UpdateVideoImageSize();
+            if (!fromZoomFallback && _scaleMode == LocalScaleMode.Custom && CanResizeRemoteWindow)
+                SendRemoteWindowSize(InteractiveSurface.RenderSize);
         });
     }
 

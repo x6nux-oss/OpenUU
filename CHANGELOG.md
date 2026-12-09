@@ -12,6 +12,7 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 - Add display and video settings to the macOS and Windows remote window toolbars, including full screen, fit to window, quality, and video stats.
 - Enlarge desktop remote toolbar controls and fix missing Windows toolbar icons and dropdown text.
 - Add desktop toolbar controls for view-only mode, session clipboard sync, explicit text and file sending, screenshots, recording, display scaling, local window sizing, shortcuts, toolbar placement, and mouse preferences.
+- For custom zoom in single-window mode, resize the remote window first and fall back to resizing the controller if the remote window cannot reach the requested size.
 - Add remote display and resolution selection, codec preferences, and session actions for chat, voice calls, screen locking, restart, local input blocking, privacy, and switching control direction. The toolbar shows actions supported by the connected host. macOS hosts can also create a session virtual display.
 - Allow synced images in Windows clipboard history. Skip duplicate clipboard writes and prevent synced images from echoing back to the sender.
 - Add macOS streaming quality controls, a numeric bitrate limit field supporting up to 120 Mbps, up to 120 FPS or unlimited capture, and controller-side quality switching.
@@ -29,6 +30,7 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 - macOS 和 Windows 远程窗口工具栏新增显示与画面设置，包括全屏、适应窗口、画质和画面监控。
 - 放大桌面远程工具栏的按钮，修复 Windows 顶栏图标和下拉菜单文字显示为方块的问题。
 - 桌面工具栏新增仅查看、会话剪贴板开关、手动发送文字和文件、截图、录像、显示缩放、本地窗口尺寸、快捷键、工具栏位置和鼠标偏好。
+- 单窗口自定义缩放优先调整远端窗口，远端无法达到目标尺寸时再调整控制端窗口。
 - 增加远端显示器和分辨率选择、编码偏好，以及聊天、语音通话、锁屏、重启、本地输入屏蔽、隐私模式和交换控制方向。工具栏按已连接被控端的能力显示操作，macOS 被控端还可创建会话虚拟显示器。
 - Windows 剪贴板历史可以保留同步图片。跳过重复写入，避免同步图片被回传给发送端。
 - 新增 macOS 画质设置、最高 120 Mbps 的码率上限输入框，以及最高 120 FPS 或无上限的帧率设置，控制端可在会话中切换画质。

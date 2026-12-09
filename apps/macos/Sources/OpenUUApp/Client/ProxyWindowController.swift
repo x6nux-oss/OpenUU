@@ -117,6 +117,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        interactiveView.cancelZoomResizeFallback()
         interactiveView.stopSessionRecording()
         if !isClosingProgrammatically, currentWindowID != 0 {
             onWindowClosedByUser?(currentWindowID)
@@ -138,7 +139,9 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillStartLiveResize(_ notification: Notification) {
-        guard !isFloatingPopover, !interactiveView.scalesVideoToFit else { return }
+        guard !isFloatingPopover, !isApplyingProgrammaticFrame,
+              !interactiveView.scalesVideoToFit || interactiveView.canResizeRemoteWindow else { return }
+        interactiveView.cancelZoomResizeFallback()
         isLiveResizing = true
         resizeStartContentSize = window?.contentView?.bounds.size
         lastSentRemoteResizeSize = nil
@@ -158,11 +161,9 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         }
         lastRemoteResizeSentAt = now
         guard let size = win.contentView?.bounds.size else { return }
-        if size == resizeStartContentSize || size == lastSentRemoteResizeSize {
-            return
+        if size != resizeStartContentSize || lastSentRemoteResizeSize != nil {
+            sendLiveRemoteResize(for: size)
         }
-        lastSentRemoteResizeSize = size
-        bridge.sendResizeWindow(windowID: currentWindowID, width: Float(size.width), height: Float(size.height))
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
@@ -172,14 +173,8 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         let isFullDesktop = MultiWindowCaptureManager.isDesktopWindowID(currentWindowID)
         if !isFullDesktop {
             let finalSize = win.contentView?.bounds.size ?? resizeStartContentSize
-            if let finalSize, finalSize != lastSentRemoteResizeSize,
-               finalSize != resizeStartContentSize || lastSentRemoteResizeSize != nil {
-                lastSentRemoteResizeSize = finalSize
-                bridge.sendResizeWindow(
-                    windowID: currentWindowID,
-                    width: Float(finalSize.width),
-                    height: Float(finalSize.height)
-                )
+            if let finalSize, finalSize != resizeStartContentSize || lastSentRemoteResizeSize != nil {
+                sendLiveRemoteResize(for: finalSize)
             }
             resizeStartContentSize = nil
             return
@@ -218,6 +213,14 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
             win.setFrame(newFrame, display: true, animate: true)
             self.isApplyingProgrammaticFrame = false
         }
+    }
+
+    private func sendLiveRemoteResize(for localSize: CGSize) {
+        guard interactiveView.canResizeRemoteWindow else { return }
+        let size = interactiveView.remoteWindowSize(for: localSize)
+        guard size != lastSentRemoteResizeSize else { return }
+        lastSentRemoteResizeSize = size
+        bridge.sendResizeWindow(windowID: currentWindowID, width: Float(size.width), height: Float(size.height))
     }
 
     func configureFloatingPopover(isFloating: Bool, isOverlayPreview: Bool) {
@@ -491,6 +494,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 
     private var videoScaleMode: VideoScaleMode = .original
     private var customVideoScale: CGFloat = 1.0
+    private var zoomResizeFallback: Task<Void, Never>?
     private var toolbarPlacement: ToolbarPlacement = .top
     private(set) var isViewOnly = false
     private var clipboardSyncEnabled = true
@@ -516,10 +520,21 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     var scalesVideoToFit: Bool {
         videoScaleMode != .original || window?.styleMask.contains(.fullScreen) == true
     }
+    var canResizeRemoteWindow: Bool {
+        usesRemoteWindowSize && !isViewOnly && videoScaleMode != .fit && window?.styleMask.contains(.fullScreen) != true
+    }
+    private var singleWindowScale: CGFloat { videoScaleMode == .custom ? customVideoScale : 1 }
+
+    func remoteWindowSize(for localSize: CGSize) -> CGSize {
+        CGSize(width: (localSize.width / singleWindowScale).rounded(),
+               height: (localSize.height / singleWindowScale).rounded())
+    }
+
     private var remoteVideoRect: CGRect {
         if window?.styleMask.contains(.fullScreen) == true {
             return AVMakeRect(aspectRatio: remoteLogicalSize, insideRect: bounds)
         }
+        if usesRemoteWindowSize && (videoScaleMode == .custom || zoomResizeFallback != nil) { return bounds }
         switch videoScaleMode {
         case .original:
             guard usesRemoteWindowSize else { return bounds }
@@ -944,6 +959,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         case .fullscreen:
             window?.toggleFullScreen(nil)
         case .fit:
+            cancelZoomResizeFallback()
             videoScaleMode = .fit
             needsLayout = true
         case .pin:
@@ -970,8 +986,11 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             guard !isViewOnly else { return }
             onDisplayControl?(ProxyToParentControl(kind: .openFullDesktop, windowID: remoteWindowID))
         case .scaleMode(let mode):
+            let restoreOriginalSize = videoScaleMode == .custom && mode == .original
+            cancelZoomResizeFallback()
             videoScaleMode = mode
             needsLayout = true
+            if restoreOriginalSize { applySingleWindowScale() }
         case .customScale:
             promptForCustomScale()
         case .adjustWindow:
@@ -1026,13 +1045,53 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         alert.addButton(withTitle: localized("应用", "Apply"))
         alert.addButton(withTitle: localized("取消", "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let percentage = Double(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 100
-        customVideoScale = CGFloat(min(max(percentage, 25), 400) / 100)
+        guard let percentage = Double(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+              percentage.isFinite else { return }
+        setCustomVideoScale(CGFloat(percentage / 100))
+    }
+
+    func setCustomVideoScale(_ scale: CGFloat) {
+        guard scale.isFinite else { return }
+        customVideoScale = min(max(scale, 0.25), 4)
         videoScaleMode = .custom
+        needsLayout = true
+        applySingleWindowScale()
+    }
+
+    func cancelZoomResizeFallback() {
+        guard let zoomResizeFallback else { return }
+        zoomResizeFallback.cancel()
+        self.zoomResizeFallback = nil
         needsLayout = true
     }
 
-    private func adjustLocalWindowToRemote() {
+    private func applySingleWindowScale() {
+        cancelZoomResizeFallback()
+        guard usesRemoteWindowSize, window?.styleMask.contains(.fullScreen) != true else { return }
+        guard !isViewOnly else {
+            adjustLocalWindowToRemote(animated: false)
+            return
+        }
+        let target = remoteWindowSize(for: bounds.size)
+        if remoteSizeMatches(target) { return }
+        let windowID = remoteWindowID
+        bridge.sendResizeWindow(windowID: windowID, width: Float(target.width), height: Float(target.height))
+        zoomResizeFallback = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1_500))
+            guard let self, !Task.isCancelled else { return }
+            self.zoomResizeFallback = nil
+            self.needsLayout = true
+            guard self.remoteWindowID == windowID, !self.remoteSizeMatches(target) else { return }
+            self.adjustLocalWindowToRemote(animated: false)
+        }
+    }
+
+    private func remoteSizeMatches(_ size: CGSize) -> Bool {
+        abs(remoteLogicalSize.width - size.width) < 4 && abs(remoteLogicalSize.height - size.height) < 4
+    }
+
+    private func adjustLocalWindowToRemote(animated: Bool = true) {
+        cancelZoomResizeFallback()
         guard let window, !window.styleMask.contains(.fullScreen),
               remoteLogicalSize.width > 1, remoteLogicalSize.height > 1 else { return }
         let scale = videoScaleMode == .custom ? customVideoScale : 1.0
@@ -1052,7 +1111,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             target.origin.x = min(max(target.minX, visible.minX + 8), max(visible.minX + 8, visible.maxX - target.width - 8))
             target.origin.y = min(max(target.minY, visible.minY + 8), max(visible.minY + 8, visible.maxY - target.height - 8))
         }
-        window.setFrame(target, display: true, animate: true)
+        window.setFrame(target, display: true, animate: animated)
     }
 
     private func copyScreenshotToPasteboard() {
