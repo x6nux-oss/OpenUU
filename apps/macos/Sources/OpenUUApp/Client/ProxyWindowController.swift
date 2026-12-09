@@ -820,6 +820,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private enum DisplayAction {
         case fullscreen, fit, pin, refresh, stats, color
         case quality(ClientStreamQuality)
+        case videoEnhancement
         case statsPosition(VideoHUDPosition)
         case scaleMode(VideoScaleMode)
         case customScale
@@ -839,6 +840,8 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         case codec(UInt32)
         case desktopAction(DesktopSessionAction, Bool)
     }
+
+    private var videoEnhancementEnabled = false
 
     private func showDisplayMenu(from button: NSView) {
         let menu = NSMenu()
@@ -946,6 +949,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         }
         let qualityItem = menu.addItem(withTitle: L10n.t("session.video_quality"), action: nil, keyEquivalent: "")
         qualityItem.submenu = qualityMenu
+        add(menu, title: L10n.t("session.video_enhancement"), action: .videoEnhancement, checked: videoEnhancementEnabled)
         let codecMenu = NSMenu()
         let codecs: [(UInt32, String)] = [(0, L10n.t(ClientStreamQuality.auto.labelKey)), (1, "H.264"), (2, "H.265 / HEVC"), (3, "VP8"), (4, "VP9"), (5, "AV1")]
         for (codec, title) in codecs {
@@ -1021,6 +1025,9 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
                                                    debugHUDPosition: position))
         case .quality(let quality):
             onDisplayControl?(ProxyToParentControl(kind: .setVideoPreferences, windowID: remoteWindowID, streamQuality: quality))
+        case .videoEnhancement:
+            videoEnhancementEnabled.toggle()
+            renderer.setVideoEnhancement(videoEnhancementEnabled)
         case .color:
             onDisplayControl?(ProxyToParentControl(kind: .setVideoPreferences, windowID: remoteWindowID,
                                                    prefersChroma444: !prefersChroma444))
@@ -1326,14 +1333,20 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
+    }
+
     override func layout() {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if let scale = window?.backingScaleFactor, scale > 0 {
-            renderer.displayLayer.contentsScale = scale
-        }
-        renderer.displayLayer.frame = remoteVideoRect
+        let scale = window?.backingScaleFactor ?? 1
+        renderer.displayLayer.contentsScale = scale
+        let videoRect = remoteVideoRect
+        renderer.displayLayer.frame = videoRect
+        renderer.setEnhancementViewport(CGSize(width: videoRect.width * scale, height: videoRect.height * scale))
         CATransaction.commit()
 
         let barWidth = max(0, min(bounds.width - 16, 360))
@@ -2179,6 +2192,7 @@ private final class DebugStatsHUDView: NSView {
         let fpsText = isIdle ? L10n.t("proxy.hud_fps_idle") : "\(s.fps)/\(s.hostFPS) FPS"
         let bitrateText = isIdle ? "0.00 Mbps" : String(format: "%.2f Mbps", s.bitrateMbps)
         let videoText = String(format: "%@ %d×%d %.2f×", s.codecName, s.encodedWidth, s.encodedHeight, s.scaleRatio)
+            + (s.aiEnhanced ? " AI 2×" : "")
         let decodeText = L10n.f("proxy.hud_decode_short", s.avgDecodeMs)
         let gapText = isIdle ? L10n.t("proxy.hud_gap_idle") : L10n.f("proxy.hud_gap_short", s.maxGapMs)
         let frameKB = max(1, s.lastFrameBytes / 1024)

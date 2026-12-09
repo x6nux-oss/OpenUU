@@ -19,6 +19,7 @@ struct VideoStreamTelemetry: Sendable {
     let lastFrameBytes: Int
     let isLastKeyframe: Bool
     let skippedBurstFrames: Int
+    let aiEnhanced: Bool
     let updatedAt: CFAbsoluteTime
 }
 
@@ -173,6 +174,7 @@ final class VideoDisplayRenderer: @unchecked Sendable {
     private var inputFrameIntervalSec = 1.0 / 60.0
     private var maxJitterLeadSec: Double = 0.038
     private let renderQueue = DispatchQueue(label: "ren.onekb.openuu.render", qos: .userInteractive)
+    private let enhancement = AppleVideoEnhancement()
 
     var onTelemetryUpdated: ((VideoStreamTelemetry) -> Void)?
     private var onVideoFeedback: (@Sendable (VideoReceiverFeedback) -> Void)?
@@ -270,6 +272,31 @@ final class VideoDisplayRenderer: @unchecked Sendable {
         }
     }
 
+    func setVideoEnhancement(_ enabled: Bool) {
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            self.enhancement.enabled = enabled
+            if !enabled || self.enhancement.gpu != nil { self.onVideoRecovery?() }
+        }
+        if enabled {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let gpu = AppleSuperResolutionGPU.shared
+                self?.renderQueue.async { [weak self] in
+                    guard let self, self.enhancement.enabled else { return }
+                    self.enhancement.gpu = gpu
+                    self.onVideoRecovery?()
+                }
+            }
+        }
+    }
+
+    func setEnhancementViewport(_ pixels: CGSize) {
+        renderQueue.async { [weak self] in
+            guard let self, self.enhancement.setViewport(pixels) else { return }
+            self.onVideoRecovery?()
+        }
+    }
+
     func enqueue(packet: EncodedVideoPacket) {
         renderQueue.async { [weak self] in
             guard let self else { return }
@@ -342,17 +369,19 @@ final class VideoDisplayRenderer: @unchecked Sendable {
         var sample: CMSampleBuffer?
         guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pixelBuffer, formatDescription: description,
               sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample else { return false }
+        guard let output = enhancement.process(sample, keyframe: keyframe) else { return false }
         if let renderer = sbRenderer {
             if renderer.status == .failed { renderer.flush() }
             if renderer.isReadyForMoreMediaData {
-                renderer.enqueue(sample)
+                renderer.enqueue(output.sample)
             } else {
                 feedbackRendererStalls += 1
                 feedbackSkipped += 1
             }
         }
         let finished = CFAbsoluteTimeGetCurrent()
-        recordFrameTelemetry(packet: packet, formatDesc: description, decodeMs: (finished - started) * 1_000, wasSuppressed: false, now: finished)
+        recordFrameTelemetry(packet: packet, formatDesc: description, decodeMs: (finished - started) * 1_000,
+                             wasSuppressed: false, aiEnhanced: output.enhanced, now: finished)
         return true
     }
 
@@ -560,8 +589,16 @@ final class VideoDisplayRenderer: @unchecked Sendable {
         )
         guard sbStatus == noErr, let sampleBuffer else { return }
 
-        if isFirstFrame,
-           let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
+        guard let output = enhancement.process(sampleBuffer, keyframe: isKeyframe) else {
+            let nowNS = DispatchTime.now().uptimeNanoseconds
+            if nowNS - lastRecoveryRequestNS >= 1_000_000_000 {
+                lastRecoveryRequestNS = nowNS
+                onVideoRecovery?()
+            }
+            return
+        }
+        if isFirstFrame || output.flush,
+           let attachments = CMSampleBufferGetSampleAttachmentsArray(output.sample, createIfNecessary: true) {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
             CFDictionarySetValue(
                 dict,
@@ -574,10 +611,10 @@ final class VideoDisplayRenderer: @unchecked Sendable {
             if !renderer.isReadyForMoreMediaData || renderer.status == .failed {
                 feedbackRendererStalls += 1
             }
-            if renderer.status == .failed || shouldFlushBeforeEnqueue {
+            if renderer.status == .failed || shouldFlushBeforeEnqueue || output.flush {
                 renderer.flush()
             }
-            renderer.enqueue(sampleBuffer)
+            renderer.enqueue(output.sample)
         }
 
         let endTime = CFAbsoluteTimeGetCurrent()
@@ -587,6 +624,7 @@ final class VideoDisplayRenderer: @unchecked Sendable {
             formatDesc: formatDesc,
             decodeMs: decodeMs,
             wasSuppressed: false,
+            aiEnhanced: output.enhanced,
             now: endTime
         )
     }
@@ -596,6 +634,7 @@ final class VideoDisplayRenderer: @unchecked Sendable {
         formatDesc: CMVideoFormatDescription,
         decodeMs: Double,
         wasSuppressed: Bool,
+        aiEnhanced: Bool,
         now: CFAbsoluteTime
     ) {
         if statsWindowStartAt == 0 {
@@ -657,6 +696,7 @@ final class VideoDisplayRenderer: @unchecked Sendable {
             lastFrameBytes: packet.data.count,
             isLastKeyframe: (packet.flags & 0x01) != 0,
             skippedBurstFrames: statsSkippedFrames,
+            aiEnhanced: aiEnhanced,
             updatedAt: now
         )
         lastTelemetrySnapshot = snapshot

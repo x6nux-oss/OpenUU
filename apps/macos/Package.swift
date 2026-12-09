@@ -21,6 +21,20 @@ let aomPrefix = ([ProcessInfo.processInfo.environment["OPENUU_LIBAOM_PREFIX"]].c
         && FileManager.default.fileExists(atPath: "\($0)/lib/libaom.a")
 }
 
+var codecCSettings: [CSetting] = []
+var codecLinkerSettings: [LinkerSetting] = []
+if let vpxPrefix {
+    codecCSettings.append(.define("OPENUU_HAS_VPX"))
+    codecCSettings.append(.unsafeFlags(["-I\(vpxPrefix)/include"]))
+    codecLinkerSettings.append(.unsafeFlags(["\(vpxPrefix)/lib/libvpx.a"]))
+}
+if let aomPrefix {
+    codecCSettings.append(.define("OPENUU_HAS_AOM"))
+    codecCSettings.append(.unsafeFlags(["-I\(aomPrefix)/include"]))
+    codecLinkerSettings.append(.unsafeFlags(["\(aomPrefix)/lib/libaom.a"]))
+    codecLinkerSettings.append(.linkedLibrary("c++"))
+}
+
 let package = Package(
     name: "OpenUUMacOS",
     platforms: [
@@ -36,10 +50,8 @@ let package = Package(
         ),
         .target(
             name: "COpenUUVPX",
-            cSettings: (vpxPrefix.map { [.define("OPENUU_HAS_VPX"), .unsafeFlags(["-I\($0)/include"])] } ?? [])
-                + (aomPrefix.map { [.define("OPENUU_HAS_AOM"), .unsafeFlags(["-I\($0)/include"])] } ?? []),
-            linkerSettings: (vpxPrefix.map { [.unsafeFlags(["\($0)/lib/libvpx.a"])] } ?? [])
-                + (aomPrefix.map { [.unsafeFlags(["\($0)/lib/libaom.a"]), .linkedLibrary("c++")] } ?? [])
+            cSettings: codecCSettings,
+            linkerSettings: codecLinkerSettings
         ),
         .executableTarget(
             name: "OpenUUApp",

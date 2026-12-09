@@ -8,6 +8,9 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### English
 
+- Fix macOS release builds with Swift 6.1 by declaring explicitly typed codec settings in the SwiftPM manifest.
+- Add experimental GPU AI upscaling to the browser workbench for eligible low-resolution frames on HiDPI displays. It is opt-in and falls back to the original frame when the GPU is busy or unavailable.
+- Add opt-in local 2× AI upscaling to macOS, Windows, iOS and Android remote sessions. It works on eligible low-resolution video and falls back to original frames when the processing budget is exceeded.
 - Retain native backing pixels for single windows on the 4K HiDPI virtual display and at Original quality, while keeping window zoom and input mapping in logical coordinates. Lower quality and network limits still apply.
 - Add VP8 and AV1 and complete Windows VP9 streaming, with per-codec capability negotiation, live switching and compatible fallback. VP9 and AV1 support 4:4:4. Package pinned software codec libraries and their license notices.
 - Capture native BGRA pixels before filtered resizing and chroma conversion. Preserve native 4K HiDPI pixels for Original desktop quality, while retaining single-window supersampling. This avoids early 4:2:0 conversion and forced logical-size desktop output that lose colored text and edge detail.
@@ -31,6 +34,9 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### 简体中文
 
+- 为 SwiftPM 清单中的编解码设置单独声明类型，修复 Swift 6.1 下的 macOS 发布构建。
+- 网页工作台新增实验性 GPU AI 超分，用于 HiDPI 屏上的低分辨率画面。默认关闭，GPU 忙或不可用时回退原始画面。
+- macOS、Windows、iOS 和 Android 远控会话新增本地 2 倍 AI 超分，默认关闭。符合条件的低分辨率画面可增强，超出处理预算时显示原帧。
 - 4K HiDPI 虚拟副屏上的单窗口以及原画档保留原生像素分辨率，窗口缩放与输入映射仍使用逻辑坐标，并继续遵守更低画质和网络限制。
 - 新增 VP8、AV1，补齐 Windows VP9 推流，并接通逐编码能力协商、会话内切换和失败回退。VP9、AV1 支持 4:4:4，构建包包含固定版本的软件编码库及许可声明。
 - 改为先采集原生 BGRA 像素，再进行滤波缩放和色度转换。全桌面「原画」保留原生 4K HiDPI 像素，单窗口继续支持超采样；避免提前转换 4:2:0、强制按逻辑尺寸输出桌面造成彩色文字和边缘细节丢失。

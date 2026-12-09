@@ -564,7 +564,8 @@ data class VideoTelemetry(
     val height: Int = 0,
     val actualWidth: Int = 0,
     val actualHeight: Int = 0,
-    val decodedFrames: Long = 0L
+    val decodedFrames: Long = 0L,
+    val enhanced: Boolean = false
 )
 
 data class RemoteNotificationBanner(

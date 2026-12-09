@@ -195,8 +195,10 @@ public partial class ProxyWindow : Window
         {
             UpdateDebugHudBounds();
             RefreshSessionToolbar();
+            UpdateEnhancementViewport();
             ImeInputBox.Focus();
         };
+        DpiChanged += (_, _) => UpdateEnhancementViewport();
         LocationChanged += (_, _) =>
         {
             if (!IsFloatingPopover)
@@ -233,7 +235,11 @@ public partial class ProxyWindow : Window
         TextCompositionManager.AddPreviewTextInputStartHandler(ImeInputBox, (_, _) => _isImeComposing = true);
         TextCompositionManager.AddPreviewTextInputUpdateHandler(ImeInputBox, (_, _) => _isImeComposing = true);
         TextCompositionManager.AddPreviewTextInputHandler(ImeInputBox, OnSurfaceTextInput);
-        VideoImage.SizeChanged += (_, _) => PositionInputMethod();
+        VideoImage.SizeChanged += (_, _) =>
+        {
+            PositionInputMethod();
+            UpdateEnhancementViewport();
+        };
 
         DragEnter += OnWindowDragEnter;
         DragOver += OnWindowDragOver;
@@ -771,6 +777,14 @@ public partial class ProxyWindow : Window
             var origin = InteractiveSurface.TranslatePoint(new System.Windows.Point(), this);
             return new Rect(Left + origin.X + content.Left, Top + origin.Y + content.Top, content.Width, content.Height);
         }
+    }
+
+    private void UpdateEnhancementViewport(bool? enabled = null)
+    {
+        if (enabled == null && !Renderer.EnhancementEnabled) return;
+        var area = RemoteVideoRect();
+        var dpi = VisualTreeHelper.GetDpi(VideoImage);
+        Renderer.SetEnhancement(enabled ?? Renderer.EnhancementEnabled, area.Width * dpi.DpiScaleX, area.Height * dpi.DpiScaleY);
     }
 
     private Rect RemoteVideoRect()
@@ -1387,6 +1401,16 @@ public partial class ProxyWindow : Window
                 enabled: session.IsConnected));
         }
         menu.Items.Add(qualityMenu);
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("AI 画质增强", "AI 畫質增強", "AI Upscaling"),
+            () =>
+            {
+                UpdateEnhancementViewport(!Renderer.EnhancementEnabled);
+                _bridge.RequestKeyframe(_currentWindowId);
+            },
+            checkable: true,
+            isChecked: Renderer.EnhancementEnabled,
+            enabled: session.IsConnected));
 
         var codecMenu = DisplayMenuItem(LocalText("编码器", "編碼器", "Codec"));
         foreach (var (codec, label) in new (uint, string)[] { (0, L10n.T("quality.auto")), (1, "H.264"), (2, "H.265 / HEVC"), (3, "VP8"), (4, "VP9"), (5, "AV1") })

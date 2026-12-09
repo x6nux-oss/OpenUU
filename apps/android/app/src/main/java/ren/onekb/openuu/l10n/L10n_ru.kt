@@ -372,6 +372,8 @@ internal val l10nStrings_ru: Map<String, String> = buildMap(520) {
     put("ws.a11y_session_menu", "Меню сеанса")
     put("ws.a11y_collapse_bar", "Скрыть панель вкладок")
     put("ws.quality_header", "Качество потока")
+    put("ws.enhancement_title", "Локальное AI-улучшение")
+    put("ws.enhancement_detail", "Увеличивает заметно растянутое видео низкого разрешения; при сбое автоматически отключается")
     put("ws.zoom_label", "Зум")
     put("ws.a11y_zoom_out", "Уменьшить")
     put("ws.a11y_zoom_in", "Увеличить")

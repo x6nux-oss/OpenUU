@@ -171,6 +171,9 @@ final class MobileSessionViewModel: ObservableObject {
     @Published var touchMode: TouchControlMode = .directTouch
     @Published var manualFullscreen: Bool = false
     @Published var videoFitMode: VideoFitMode = .fit
+    @Published var videoEnhancementEnabled = false {
+        didSet { videoRenderer.setVideoEnhancement(videoEnhancementEnabled) }
+    }
     @Published var streamQualityPreset: StreamQualityPreset = StreamQualityPreset(
         rawValue: UserDefaults.standard.string(forKey: "openuu.ios.streamQuality") ?? "auto"
     ) ?? .auto {

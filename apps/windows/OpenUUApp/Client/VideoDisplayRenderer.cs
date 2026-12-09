@@ -181,6 +181,22 @@ public sealed class VideoDisplayRenderer : IDisposable
     private int _stagingH;
     private (ushort Width, ushort Height) _stagingFrameSize;
     private readonly object _stagingLock = new();
+    private static readonly SemaphoreSlim EnhancementSlot = new(1);
+    private readonly DesktopSuperResolution _superResolution = new();
+    private byte[][] _enhancementBuffers = [Array.Empty<byte>(), Array.Empty<byte>()];
+    private byte[] _enhancementInput = Array.Empty<byte>();
+    private volatile bool _enhancementEnabled;
+    private double _enhancementTargetWidth;
+    private double _enhancementTargetHeight;
+    private long _enhancementCooldownUntilTicks;
+    private int _enhancementCooldownMs = 2000;
+    private int _enhancementWarmupFrames = 3;
+    private int _enhancementSlowStreak;
+    private int _enhancementBufferIndex;
+    private byte[]? _enhancementReady;
+    private int _enhancementOutputWidth;
+    private int _enhancementOutputHeight;
+    private long _lastEnhancementLogTicks;
 
     private static int _hevcProbeState = -1; // -1 = unknown, 0 = unsupported, 1 = supported
 
@@ -244,6 +260,115 @@ public sealed class VideoDisplayRenderer : IDisposable
 
     public WriteableBitmap? CurrentBitmap => _bitmap;
     public (ushort Width, ushort Height) PresentedFrameSize { get; private set; }
+    public bool EnhancementEnabled => _enhancementEnabled;
+
+    public void SetEnhancement(bool enabled, double targetWidth, double targetHeight)
+    {
+        lock (_stagingLock)
+        {
+            bool wasEnabled = _enhancementEnabled;
+            _enhancementEnabled = enabled;
+            _enhancementTargetWidth = Math.Max(0, targetWidth);
+            _enhancementTargetHeight = Math.Max(0, targetHeight);
+            if (!enabled)
+            {
+                _enhancementReady = null;
+                _enhancementOutputWidth = 0;
+                _enhancementOutputHeight = 0;
+                return;
+            }
+            if (!wasEnabled)
+            {
+                _enhancementWarmupFrames = 3;
+                _enhancementSlowStreak = 0;
+                _enhancementCooldownMs = 2000;
+                _enhancementCooldownUntilTicks = 0;
+            }
+        }
+    }
+
+    private bool MaybeEnhanceFrame(int width, int height)
+    {
+        if (!_enhancementEnabled || (_channel.Reader.CanCount && _channel.Reader.Count != 0) || !EnhancementSlot.Wait(0))
+            return false;
+        try
+        {
+            int sourceLength;
+            lock (_stagingLock)
+            {
+                if (!_enhancementEnabled || Stopwatch.GetTimestamp() < _enhancementCooldownUntilTicks ||
+                    !DesktopSuperResolution.IsEligible(width, height, _enhancementTargetWidth, _enhancementTargetHeight))
+                    return false;
+                sourceLength = width * height * 4;
+                if (_bgraStaging.Length < sourceLength)
+                    return false;
+                if (_enhancementInput.Length < sourceLength)
+                    _enhancementInput = new byte[sourceLength];
+                Buffer.BlockCopy(_bgraStaging, 0, _enhancementInput, 0, sourceLength);
+            }
+
+            int bufferIndex = _enhancementBufferIndex;
+            _enhancementBufferIndex = 1 - bufferIndex;
+            int required = sourceLength * 4;
+            byte[] target = _enhancementBuffers[bufferIndex];
+            if (target.Length < required)
+            {
+                target = new byte[required];
+                _enhancementBuffers[bufferIndex] = target;
+            }
+
+            long started = Stopwatch.GetTimestamp();
+            _superResolution.Enhance(_enhancementInput.AsSpan(0, sourceLength), width, height, target);
+            double elapsedMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            lock (_stagingLock)
+            {
+                if (!_enhancementEnabled ||
+                    !DesktopSuperResolution.IsEligible(width, height, _enhancementTargetWidth, _enhancementTargetHeight))
+                    return false;
+                if (_enhancementWarmupFrames > 0)
+                    _enhancementWarmupFrames--;
+                else
+                    _enhancementSlowStreak = elapsedMs > 12 ? _enhancementSlowStreak + 1 : 0;
+
+                if (_enhancementSlowStreak < 2)
+                {
+                    _enhancementReady = target;
+                    _enhancementOutputWidth = width * 2;
+                    _enhancementOutputHeight = height * 2;
+                    return true;
+                }
+                _enhancementSlowStreak = 0;
+            }
+            DegradeEnhancement($"frame {width}x{height} took {elapsedMs:F1} ms");
+        }
+        catch (Exception ex)
+        {
+            DegradeEnhancement(ex.Message);
+        }
+        finally
+        {
+            EnhancementSlot.Release();
+        }
+        return false;
+    }
+
+    private void DegradeEnhancement(string reason)
+    {
+        lock (_stagingLock)
+        {
+            _enhancementReady = null;
+            _enhancementOutputWidth = 0;
+            _enhancementOutputHeight = 0;
+            _enhancementCooldownUntilTicks =
+                Stopwatch.GetTimestamp() + _enhancementCooldownMs * Stopwatch.Frequency / 1000;
+            _enhancementCooldownMs = Math.Min(30000, _enhancementCooldownMs * 2);
+        }
+        long now = Stopwatch.GetTimestamp();
+        if (now - _lastEnhancementLogTicks < Stopwatch.Frequency * 5)
+            return;
+        _lastEnhancementLogTicks = now;
+        OpenUULogger.Shared.Warn("VIDEO", $"AI enhancement paused; showing source frames: {reason}");
+    }
 
     public VideoDisplayRenderer()
     {
@@ -521,6 +646,7 @@ public sealed class VideoDisplayRenderer : IDisposable
                             OpenUULogger.Shared.Debug("VIDEO", $"win={packet.WindowId} decoded_frames={total} res={decW}x{decH} decodeMs={decodeMs:F2}");
                         }
 
+                        bool enhanced = MaybeEnhanceFrame(decW, decH);
                         ScheduleUiPresent();
 
                         long nowMs = sw.ElapsedMilliseconds;
@@ -568,7 +694,7 @@ public sealed class VideoDisplayRenderer : IDisposable
                                 _ => "H.264"
                             };
                             var snap = new VideoStreamTelemetry(
-                                CodecName: codecName,
+                                CodecName: enhanced ? $"{codecName} AI 2×" : codecName,
                                 Fps: fps,
                                 HostFps: hostFps,
                                 MaxGapMs: maxGapMsInWindow,
@@ -651,10 +777,14 @@ public sealed class VideoDisplayRenderer : IDisposable
                 if (_stagingW <= 0 || _stagingH <= 0 || _bgraStaging.Length < _stagingW * _stagingH * 4)
                     return;
 
-                if (_bitmap == null || _bmpWidth != _stagingW || _bmpHeight != _stagingH)
+                byte[]? enhancedFrame = _enhancementEnabled ? _enhancementReady : null;
+                var pixels = enhancedFrame ?? _bgraStaging;
+                int width = enhancedFrame == null ? _stagingW : _enhancementOutputWidth;
+                int height = enhancedFrame == null ? _stagingH : _enhancementOutputHeight;
+                if (_bitmap == null || _bmpWidth != width || _bmpHeight != height)
                 {
-                    _bmpWidth = _stagingW;
-                    _bmpHeight = _stagingH;
+                    _bmpWidth = width;
+                    _bmpHeight = height;
                     _bitmap = new WriteableBitmap(_bmpWidth, _bmpHeight, 96, 96, PixelFormats.Bgra32, null);
                     OnBitmapReplaced?.Invoke(_bitmap);
                 }
@@ -667,7 +797,7 @@ public sealed class VideoDisplayRenderer : IDisposable
                         int srcStride = _bmpWidth * 4;
                         int dstStride = _bitmap.BackBufferStride;
                         byte* pDst = (byte*)_bitmap.BackBuffer;
-                        fixed (byte* pSrc = _bgraStaging)
+                        fixed (byte* pSrc = pixels)
                         {
                             if (srcStride == dstStride)
                             {
@@ -804,6 +934,7 @@ public sealed class VideoDisplayRenderer : IDisposable
                 _stagingW = width;
                 _stagingH = height;
             }
+            _enhancementReady = null;
             _stagingFrameSize = (
                 packet.Width > 0 ? packet.Width : (ushort)width,
                 packet.Height > 0 ? packet.Height : (ushort)height
@@ -852,7 +983,10 @@ public sealed class VideoDisplayRenderer : IDisposable
                 }
             }
             if (rc == 1 && decW > 0 && decH > 0)
+            {
+                _enhancementReady = null;
                 _stagingFrameSize = (packet.Width, packet.Height);
+            }
         }
         return rc;
     }

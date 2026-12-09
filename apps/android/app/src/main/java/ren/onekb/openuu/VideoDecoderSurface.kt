@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class VideoDecoderSurface(
     private val isPopover: Boolean = false,
+    private var enhancementEnabled: Boolean = false,
     private val onTelemetry: (VideoTelemetry) -> Unit,
     private val onRequestKeyframe: () -> Unit,
     private val onFirstFrameRendered: (() -> Unit)? = null
@@ -61,7 +62,17 @@ class VideoDecoderSurface(
     private var pendingResync = false
     private var lastResyncRequestMs = 0L
 
+    private var displaySurface: Surface? = null
+    private var displayWidth: Int = 0
+    private var displayHeight: Int = 0
     private var surface: Surface? = null
+    private var enhancementActive: Boolean = false
+    private var enhancementFailed: Boolean = false
+    private var enhancementSourceWidth: Int = 0
+    private var enhancementSourceHeight: Int = 0
+    private var enhancementRoutePending: Boolean = false
+    private var hdrOutput: Boolean = false
+    private var enhancer: GlesVideoEnhancer? = null
     private var codec: MediaCodec? = null
     private var configuredCodecType: Int = 0
     private var configuredWidth: Int = 0
@@ -182,33 +193,121 @@ class VideoDecoderSurface(
         handler.postDelayed(firstFrameFlushRunnable, 8L)
     }
 
-    fun attachSurface(newSurface: Surface?) {
+    private fun actualEnhancementSize(): Pair<Int, Int> {
+        return if (actualDecodedWidth > 0 && actualDecodedHeight > 0) {
+            actualDecodedWidth to actualDecodedHeight
+        } else {
+            0 to 0
+        }
+    }
+
+    fun attachSurface(newSurface: Surface?, targetWidth: Int = 0, targetHeight: Int = 0) {
         if (released.get()) return
         handler.post {
             if (released.get()) return@post
             if (newSurface == null) {
+                displaySurface = null
+                displayWidth = 0
+                displayHeight = 0
+                releaseEnhancerLocked()
                 surface = null
                 cancelFirstFrameFlush()
                 cancelTailDrain()
                 stopAndReleaseCodec()
                 return@post
             }
-            if (surface === newSurface && codec != null) {
-                return@post
+            if (displaySurface === newSurface && codec != null) {
+                val (enhancementWidth, enhancementHeight) = actualEnhancementSize()
+                val wantsEnhancement = !enhancementFailed && !hdrOutput &&
+                    shouldEnhanceVideo(
+                        enhancementEnabled,
+                        isPopover,
+                        enhancementWidth,
+                        enhancementHeight,
+                        targetWidth,
+                        targetHeight
+                    )
+                val sameTarget = displayWidth == targetWidth && displayHeight == targetHeight
+                if (!wantsEnhancement && !enhancementActive) {
+                    displayWidth = targetWidth
+                    displayHeight = targetHeight
+                    return@post
+                }
+                val sourceChanged = enhancementActive &&
+                    (enhancementWidth != enhancementSourceWidth || enhancementHeight != enhancementSourceHeight)
+                if (enhancementActive && wantsEnhancement && sameTarget && !sourceChanged) {
+                    return@post
+                }
             }
-            surface = newSurface
+            val (enhancementWidth, enhancementHeight) = actualEnhancementSize()
+            displaySurface = newSurface
+            displayWidth = targetWidth
+            displayHeight = targetHeight
+            enhancementFailed = false
             firstFrameNotified = false
             totalDecodedFrames = 0L
             lastRenderedPtsUs = 0L
             cancelFirstFrameFlush()
             cancelTailDrain()
             stopAndReleaseCodec()
+            releaseEnhancerLocked()
             waitingForKeyframe = true
 
             if (configuredCodecType != 0 && configuredWidth > 0 && configuredHeight > 0 && hasCachedCsd(configuredCodecType)) {
-                if (configureCodecLocked(configuredCodecType, configuredWidth, configuredHeight)) {
+                if (configureCodecLocked(
+                        configuredCodecType,
+                        configuredWidth,
+                        configuredHeight,
+                        enhancementWidth,
+                        enhancementHeight
+                    )
+                ) {
                     replayCachedGopLocked()
                 }
+            }
+            onRequestKeyframe()
+        }
+    }
+
+    fun setEnhancementEnabled(enabled: Boolean) {
+        if (enhancementEnabled == enabled) return
+        enhancementEnabled = enabled
+        handler.post {
+            if (released.get()) return@post
+            enhancementFailed = false
+            if (displaySurface == null || configuredCodecType == 0 || configuredWidth <= 0 || configuredHeight <= 0) {
+                return@post
+            }
+            val (enhancementWidth, enhancementHeight) = actualEnhancementSize()
+            val wantsEnhancement = !hdrOutput &&
+                shouldEnhanceVideo(
+                    enhancementEnabled,
+                    isPopover,
+                    enhancementWidth,
+                    enhancementHeight,
+                    displayWidth,
+                    displayHeight
+                )
+            val sourceChanged = enhancementActive &&
+                (enhancementWidth != enhancementSourceWidth || enhancementHeight != enhancementSourceHeight)
+            if (wantsEnhancement == enhancementActive && !sourceChanged) return@post
+            firstFrameNotified = false
+            totalDecodedFrames = 0L
+            lastRenderedPtsUs = 0L
+            cancelFirstFrameFlush()
+            cancelTailDrain()
+            stopAndReleaseCodec()
+            releaseEnhancerLocked()
+            waitingForKeyframe = true
+            if (configureCodecLocked(
+                    configuredCodecType,
+                    configuredWidth,
+                    configuredHeight,
+                    if (wantsEnhancement) enhancementWidth else 0,
+                    if (wantsEnhancement) enhancementHeight else 0
+                )
+            ) {
+                replayCachedGopLocked()
             }
             onRequestKeyframe()
         }
@@ -250,6 +349,8 @@ class VideoDecoderSurface(
             cancelFirstFrameFlush()
             cancelTailDrain()
             stopAndReleaseCodec()
+            enhancementRoutePending = false
+            releaseEnhancerLocked()
             cachedVps = null
             cachedSps = null
             cachedPps = null
@@ -259,6 +360,7 @@ class VideoDecoderSurface(
             configuredHeight = 0
             actualDecodedWidth = 0
             actualDecodedHeight = 0
+            hdrOutput = false
             waitingForKeyframe = true
             firstFrameNotified = false
             totalDecodedFrames = 0L
@@ -314,6 +416,9 @@ class VideoDecoderSurface(
             cancelFirstFrameFlush()
             cancelTailDrain()
             surface = null
+            displaySurface = null
+            enhancementRoutePending = false
+            releaseEnhancerLocked()
             cachedGop.clear()
             stopAndReleaseCodec()
             handlerThread.quitSafely()
@@ -462,13 +567,18 @@ class VideoDecoderSurface(
             }
         }
 
-        val needsReconfigure = codec == null ||
-            codecType != configuredCodecType ||
+        val geometryChanged = codecType != configuredCodecType ||
             safeW != configuredWidth ||
-            safeH != configuredHeight ||
-            csdChanged
+            safeH != configuredHeight
+        val needsReconfigure = codec == null || geometryChanged || csdChanged
 
         if (needsReconfigure) {
+            if (geometryChanged || csdChanged) {
+                actualDecodedWidth = 0
+                actualDecodedHeight = 0
+                enhancementSourceWidth = 0
+                enhancementSourceHeight = 0
+            }
             if (!hasCachedCsd(codecType) || surface == null || surface?.isValid != true) {
                 configuredCodecType = codecType
                 configuredWidth = safeW
@@ -565,6 +675,32 @@ class VideoDecoderSurface(
                         actualDecodedHeight = if (cropH > 0) cropH else outFmt.getInteger(MediaFormat.KEY_HEIGHT)
                     }
                     Log.i(TAG, "Output format changed: $outFmt (actual=${actualDecodedWidth}x${actualDecodedHeight})")
+                    val hdr = isHdrOutput(outFmt)
+                    if (hdr != hdrOutput) {
+                        hdrOutput = hdr
+                    }
+                    if (hdr) {
+                        if (enhancementActive) {
+                            handler.post { fallbackFromEnhancementLocked() }
+                        }
+                    } else {
+                        val sourceWidth = actualDecodedWidth
+                        val sourceHeight = actualDecodedHeight
+                        val wantsEnhancement = !enhancementFailed &&
+                            shouldEnhanceVideo(
+                                enhancementEnabled,
+                                isPopover,
+                                sourceWidth,
+                                sourceHeight,
+                                displayWidth,
+                                displayHeight
+                            )
+                        val sourceChanged = enhancementActive &&
+                            (sourceWidth != enhancementSourceWidth || sourceHeight != enhancementSourceHeight)
+                        if (wantsEnhancement != enhancementActive || sourceChanged) {
+                            scheduleEnhancementRouteLocked()
+                        }
+                    }
                     // Keep non-zero timeout right after format change when awaiting the very first frame!
                     timeoutUs = if (totalDecodedFrames == 0L) 8_000L else 0L
                 }
@@ -596,7 +732,8 @@ class VideoDecoderSurface(
                     height = height,
                     actualWidth = actualDecodedWidth,
                     actualHeight = actualDecodedHeight,
-                    decodedFrames = totalDecodedFrames
+                    decodedFrames = totalDecodedFrames,
+                    enhanced = enhancementActive
                 )
             )
         }
@@ -659,11 +796,24 @@ class VideoDecoderSurface(
         }.getOrNull()
     }
 
-    private fun configureCodecLocked(codecType: Int, width: Int, height: Int): Boolean {
-        val targetSurface = surface
-        if (targetSurface == null || !targetSurface.isValid) return false
+    private fun configureCodecLocked(
+        codecType: Int,
+        width: Int,
+        height: Int,
+        streamWidth: Int = 0,
+        streamHeight: Int = 0
+    ): Boolean {
+        val hasStreamSize = streamWidth > 0 && streamHeight > 0
+        val decodeWidth = if (hasStreamSize) streamWidth else width
+        val decodeHeight = if (hasStreamSize) streamHeight else height
         cancelFirstFrameFlush()
         stopAndReleaseCodec()
+        prepareOutputLocked(
+            if (hasStreamSize) streamWidth else 0,
+            if (hasStreamSize) streamHeight else 0
+        )
+        val targetSurface = surface
+        if (targetSurface == null || !targetSurface.isValid) return false
 
         val mime = if (codecType == CODEC_HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         fun buildFormat(fmtW: Int, fmtH: Int, withLowLatency: Boolean): MediaFormat {
@@ -702,15 +852,15 @@ class VideoDecoderSurface(
             return fmt
         }
 
-        val preferredName = findPreferredDecoderName(mime, width, height)
+        val preferredName = findPreferredDecoderName(mime, decodeWidth, decodeHeight)
         // Prefer <=1920 initial MediaFormat hint for non-popover streams so hardware decoders don't
         // pre-allocate giant 5K (16MB+/frame) buffer pools when nominal 2x Retina dimensions are 5120x2880;
         // the decoder dynamically sizes buffers to the actual SPS resolution on INFO_OUTPUT_FORMAT_CHANGED.
         val sizeTries = buildList {
-            if (!isPopover && maxOf(width, height) > 1920) {
-                add(clampDimensionsToLongEdge(width, height, 1920))
+            if (!isPopover && maxOf(decodeWidth, decodeHeight) > 1920) {
+                add(clampDimensionsToLongEdge(decodeWidth, decodeHeight, 1920))
             }
-            add(width to height)
+            add(decodeWidth to decodeHeight)
         }.distinct()
 
         fun instantiateDecoder(byName: String?): MediaCodec {
@@ -744,8 +894,10 @@ class VideoDecoderSurface(
         val started = (if (preferredName != null) tryConfigureAndStart(preferredName) else null)
             ?: tryConfigureAndStart(null)
         if (started == null) {
-            Log.e(TAG, "Failed to configure any MediaCodec for $mime ${width}x${height}")
+            Log.e(TAG, "Failed to configure any MediaCodec for $mime ${decodeWidth}x$decodeHeight")
             stopAndReleaseCodec()
+            releaseEnhancerLocked()
+            surface = displaySurface
             return false
         }
 
@@ -756,8 +908,150 @@ class VideoDecoderSurface(
         waitingForKeyframe = true
         lastQueuedPtsUs = 0L
         lastRenderedPtsUs = 0L
-        Log.i(TAG, "Configured $mime decoder ${width}x${height} (${started.name}) popover=$isPopover")
+        Log.i(
+            TAG,
+            "Configured $mime decoder ${decodeWidth}x$decodeHeight (nominal=${width}x$height) " +
+                "(${started.name}) popover=$isPopover"
+        )
         return true
+    }
+
+    private fun prepareOutputLocked(width: Int, height: Int) {
+        releaseEnhancerLocked()
+        enhancementActive = false
+        val target = displaySurface
+        if (target != null && !enhancementFailed && !hdrOutput &&
+            shouldEnhanceVideo(enhancementEnabled, isPopover, width, height, displayWidth, displayHeight)
+        ) {
+            val created = GlesVideoEnhancer.create(
+                target,
+                width,
+                height,
+                displayWidth,
+                displayHeight,
+                onFailure = ::onEnhancementFailure
+            )
+            val input = created?.getInputSurface()
+            if (created != null && input != null && input.isValid) {
+                enhancer = created
+                surface = input
+                enhancementActive = true
+                enhancementSourceWidth = width
+                enhancementSourceHeight = height
+                return
+            }
+            created?.release()
+            enhancementFailed = true
+        }
+        surface = target
+    }
+
+    private fun releaseEnhancerLocked() {
+        val current = enhancer
+        val input = current?.getInputSurface()
+        if (input != null && surface === input) surface = displaySurface
+        enhancer = null
+        enhancementActive = false
+        enhancementSourceWidth = 0
+        enhancementSourceHeight = 0
+        current?.release()
+    }
+
+    private fun scheduleEnhancementRouteLocked() {
+        if (enhancementRoutePending) return
+        enhancementRoutePending = true
+        handler.post {
+            enhancementRoutePending = false
+            applyEnhancementRouteLocked()
+        }
+    }
+
+    private fun applyEnhancementRouteLocked() {
+        if (released.get() || codec == null || displaySurface == null) return
+        val sourceWidth = actualDecodedWidth
+        val sourceHeight = actualDecodedHeight
+        if (sourceWidth <= 0 || sourceHeight <= 0) return
+        val wantsEnhancement = !enhancementFailed && !hdrOutput &&
+            shouldEnhanceVideo(
+                enhancementEnabled,
+                isPopover,
+                sourceWidth,
+                sourceHeight,
+                displayWidth,
+                displayHeight
+            )
+        val sourceChanged = enhancementActive &&
+            (sourceWidth != enhancementSourceWidth || sourceHeight != enhancementSourceHeight)
+        if (wantsEnhancement == enhancementActive && !sourceChanged) return
+        if (!wantsEnhancement && !enhancementActive) return
+
+        firstFrameNotified = false
+        totalDecodedFrames = 0L
+        lastRenderedPtsUs = 0L
+        cancelFirstFrameFlush()
+        cancelTailDrain()
+        stopAndReleaseCodec()
+        releaseEnhancerLocked()
+        waitingForKeyframe = true
+        val configured = configureCodecLocked(
+            configuredCodecType,
+            configuredWidth,
+            configuredHeight,
+            if (wantsEnhancement) sourceWidth else 0,
+            if (wantsEnhancement) sourceHeight else 0
+        )
+        if (wantsEnhancement && !enhancementActive) enhancementFailed = true
+        if (configured) {
+            replayCachedGopLocked()
+        }
+        onRequestKeyframe()
+    }
+
+    private fun onEnhancementFailure() {
+        handler.post {
+            if (released.get() || enhancer == null) return@post
+            enhancementFailed = true
+            fallbackFromEnhancementLocked()
+        }
+    }
+
+    private fun fallbackFromEnhancementLocked() {
+        if (enhancer == null) return
+        releaseEnhancerLocked()
+        surface = displaySurface
+        if (codec != null && configuredCodecType != 0 && configuredWidth > 0 && configuredHeight > 0) {
+            firstFrameNotified = false
+            totalDecodedFrames = 0L
+            lastRenderedPtsUs = 0L
+            cancelFirstFrameFlush()
+            cancelTailDrain()
+            stopAndReleaseCodec()
+            waitingForKeyframe = true
+            if (configureCodecLocked(configuredCodecType, configuredWidth, configuredHeight, 0, 0)) {
+                replayCachedGopLocked()
+            }
+            onRequestKeyframe()
+        }
+    }
+
+    private fun isHdrOutput(format: MediaFormat): Boolean {
+        val transfer = runCatching {
+            if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                format.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+            } else {
+                0
+            }
+        }.getOrDefault(0)
+        val standard = runCatching {
+            if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                format.getInteger(MediaFormat.KEY_COLOR_STANDARD)
+            } else {
+                0
+            }
+        }.getOrDefault(0)
+        return transfer == MediaFormat.COLOR_TRANSFER_ST2084 ||
+            transfer == MediaFormat.COLOR_TRANSFER_HLG ||
+            standard == MediaFormat.COLOR_STANDARD_BT2020
     }
 
     private fun stopAndReleaseCodec() {

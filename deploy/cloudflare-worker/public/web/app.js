@@ -6,8 +6,9 @@
 // - Always-on-top Document Picture-in-Picture (Chrome/Edge 116+)
 // - Native CJK IME input, cross-OS shortcut translation, clipboard sync, drag-drop file transfer
 
-import { detectLang, setLang, t } from "./i18n.js?v=0.9.0";
+import { detectLang, setLang, t } from "./i18n.js?v=20261209-1";
 import { buildModifierMask, mapKeyCode, isModifierOnlyCode } from "./keymap.js?v=0.9.0";
+import { createSuperResolution, enhancementScale } from "./super-resolution.js?v=20261209-1";
 import {
   probeHevcWebCodecsSupport,
   WindowVideoDecoder,
@@ -113,6 +114,7 @@ const el = {
   stageDropOverlay: document.getElementById("stage-drop-overlay"),
   stageIme: document.getElementById("stage-ime"),
   selQuality: document.getElementById("sel-quality"),
+  selEnhancement: document.getElementById("sel-enhancement"),
   btnAudioToggle: document.getElementById("btn-audio-toggle"),
   audioToggleLabel: document.getElementById("audio-toggle-label"),
   btnMuteHost: document.getElementById("btn-mute-host"),
@@ -125,6 +127,11 @@ const el = {
 };
 
 const stageCtx = el.stageCanvas.getContext("2d", { alpha: false });
+let stageSourceWidth = 0;
+let stageSourceHeight = 0;
+let stageDisplayWidth = 0;
+let stageDisplayHeight = 0;
+let stageEnhancement = null;
 
 // ============================================================================
 // Localization & UI Helpers
@@ -415,11 +422,12 @@ function renderTelemetryBadge() {
   }
 }
 
-function renderHud() {
+function renderHud(enhancementApplied = false) {
   const h = state.lastHud;
   const mbps = h.bitrateMbps > 0 ? ` · ${h.bitrateMbps.toFixed(1)} Mbps` : "";
   const dims = h.width > 0 ? `${h.width}×${h.height}` : "--";
-  el.videoHudPill.textContent = `${h.fps} FPS · ${dims} · ${h.codecName}${mbps}`;
+  const enhancement = enhancementApplied ? ` · AI ${h.width * 2}×${h.height * 2}` : "";
+  el.videoHudPill.textContent = `${h.fps} FPS · ${dims} · ${h.codecName}${mbps}${enhancement}`;
 }
 
 function renderAudioButtons() {
@@ -842,15 +850,32 @@ function handleDecodedVideoFrame(windowId, frame, meta) {
     if (!isOverlay && windowId === state.activeWindowId && !isWindowDetached(windowId)) {
       el.emptyStage.hidden = true;
       el.canvasHost.hidden = false;
-      if (el.stageCanvas.width !== frame.displayWidth || el.stageCanvas.height !== frame.displayHeight) {
-        el.stageCanvas.width = frame.displayWidth;
-        el.stageCanvas.height = frame.displayHeight;
+      if (stageSourceWidth !== frame.displayWidth || stageSourceHeight !== frame.displayHeight) {
+        stageSourceWidth = frame.displayWidth;
+        stageSourceHeight = frame.displayHeight;
         fitStageCanvas();
       }
-      stageCtx.drawImage(frame, 0, 0);
+      const dpr = window.devicePixelRatio || 1;
+      const scale = stageEnhancement && !stageEnhancement.unavailable
+        ? enhancementScale(stageSourceWidth, stageSourceHeight, stageDisplayWidth * dpr, stageDisplayHeight * dpr)
+        : 1;
+      const width = stageSourceWidth * scale;
+      const height = stageSourceHeight * scale;
+      const enhanced = scale === 2 ? stageEnhancement.draw(frame, width, height) : null;
+      if (stageEnhancement?.unavailable) {
+        stageEnhancement.close();
+        stageEnhancement = null;
+        el.selEnhancement.value = "off";
+        showToast(t("enhancementUnavailable", state.lang));
+      }
+      const outputWidth = stageEnhancement ? width : stageSourceWidth;
+      const outputHeight = stageEnhancement ? height : stageSourceHeight;
+      if (el.stageCanvas.width !== outputWidth) el.stageCanvas.width = outputWidth;
+      if (el.stageCanvas.height !== outputHeight) el.stageCanvas.height = outputHeight;
+      stageCtx.drawImage(enhanced || frame, 0, 0, outputWidth, outputHeight);
       state.lastPaintByWindow.set(windowId, performance.now());
       state.lastHud = meta;
-      renderHud();
+      renderHud(Boolean(enhanced));
     }
   } finally {
     if (!keepFrameOpen) {
@@ -860,14 +885,16 @@ function handleDecodedVideoFrame(windowId, frame, meta) {
 }
 
 function fitStageCanvas() {
-  const cw = el.stageCanvas.width;
-  const ch = el.stageCanvas.height;
+  const cw = stageSourceWidth;
+  const ch = stageSourceHeight;
   if (!cw || !ch) return;
   const vw = Math.max(200, el.viewportWrap.clientWidth - 20);
   const vh = Math.max(150, el.viewportWrap.clientHeight - 20);
   const scale = Math.min(vw / cw, vh / ch, 1);
-  el.stageCanvas.style.width = `${Math.round(cw * scale)}px`;
-  el.stageCanvas.style.height = `${Math.round(ch * scale)}px`;
+  stageDisplayWidth = Math.round(cw * scale);
+  stageDisplayHeight = Math.round(ch * scale);
+  el.stageCanvas.style.width = `${stageDisplayWidth}px`;
+  el.stageCanvas.style.height = `${stageDisplayHeight}px`;
   layoutStageSubwindows();
 }
 
@@ -875,8 +902,8 @@ function layoutStageSubwindows() {
   const activeId = state.activeWindowId;
   const mainWin = state.windows.get(activeId);
   const rect = el.stageCanvas.getBoundingClientRect();
-  const logicalW = mainWin?.width || el.stageCanvas.width || 1280;
-  const logicalH = mainWin?.height || el.stageCanvas.height || 800;
+  const logicalW = mainWin?.width || stageSourceWidth || 1280;
+  const logicalH = mainWin?.height || stageSourceHeight || 800;
   const scaleX = logicalW > 0 ? rect.width / logicalW : 1;
   const scaleY = logicalH > 0 ? rect.height / logicalH : 1;
 
@@ -2045,8 +2072,8 @@ bindStagePointerInput(
   () => {
     const info = state.windows.get(state.activeWindowId);
     return {
-      w: info?.width || el.stageCanvas.width || 1280,
-      h: info?.height || el.stageCanvas.height || 800,
+      w: info?.width || stageSourceWidth || 1280,
+      h: info?.height || stageSourceHeight || 800,
     };
   }
 );
@@ -2137,8 +2164,8 @@ el.viewportWrap.addEventListener("drop", async (e) => {
   const pt = getCanvasPoint(
     e,
     el.stageCanvas,
-    info?.width || el.stageCanvas.width || 1280,
-    info?.height || el.stageCanvas.height || 800
+    info?.width || stageSourceWidth || 1280,
+    info?.height || stageSourceHeight || 800
   );
   const files = Array.from(e.dataTransfer?.files || []);
   for (const f of files) {
@@ -2350,6 +2377,15 @@ el.btnPipActive.addEventListener("click", () => openDocumentPip(state.activeWind
 
 el.selQuality.addEventListener("change", () => {
   sendStreamQuality(Number(el.selQuality.value) || 0);
+});
+el.selEnhancement.addEventListener("change", () => {
+  stageEnhancement?.close();
+  stageEnhancement = el.selEnhancement.value === "ai" ? createSuperResolution() : null;
+  if (el.selEnhancement.value === "ai" && !stageEnhancement) {
+    el.selEnhancement.value = "off";
+    showToast(t("enhancementUnavailable", state.lang));
+  }
+  triggerWindowKeyframeRecovery(state.activeWindowId, 0);
 });
 
 el.btnAudioToggle.addEventListener("click", () => {

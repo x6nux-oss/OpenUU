@@ -372,6 +372,8 @@ internal val l10nStrings_ko: Map<String, String> = buildMap(520) {
     put("ws.a11y_session_menu", "세션 메뉴")
     put("ws.a11y_collapse_bar", "탭 바 숨기기")
     put("ws.quality_header", "스트림 화질")
+    put("ws.enhancement_title", "로컬 AI 화질 향상")
+    put("ws.enhancement_detail", "저해상도 영상이 크게 확대될 때 사용하며 실패하면 자동으로 원본으로 돌아갑니다")
     put("ws.zoom_label", "확대/축소")
     put("ws.a11y_zoom_out", "축소")
     put("ws.a11y_zoom_in", "확대")

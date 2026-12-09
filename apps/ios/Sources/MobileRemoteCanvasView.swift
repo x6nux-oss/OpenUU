@@ -611,6 +611,8 @@ final class RemoteCanvasContainerView: UIView, UIGestureRecognizerDelegate {
     private func applyVideoTransform() {
         videoHostView.transform = CGAffineTransform(translationX: panOffset.x, y: panOffset.y)
             .scaledBy(x: zoomScale, y: zoomScale)
+        let scale = (window?.screen.scale ?? 1) * zoomScale
+        renderer.setEnhancementViewport(CGSize(width: mainVideoClipView.bounds.width * scale, height: mainVideoClipView.bounds.height * scale))
     }
 
     private func updateCursorGlyph() {

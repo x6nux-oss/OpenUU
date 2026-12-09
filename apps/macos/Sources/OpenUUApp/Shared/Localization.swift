@@ -886,6 +886,7 @@ enum L10n {
         // Settings & Quality Tab
         "settings.video_group": Entry(zhHans: "画面流畅度与被控窗口隔离", zhHant: "畫面流暢度與被控視窗隔離", en: "Frame Rate & Host Window Isolation"),
         "session.chroma444": Entry(zhHans: "保留彩色文字细节，需要两端支持 VP9 4:4:4", zhHant: "保留彩色文字細節，需要兩端支援 VP9 4:4:4", en: "Preserve color detail in text when both Macs support VP9 4:4:4"),
+        "session.video_enhancement": Entry(zhHans: "AI 画质增强", zhHant: "AI 畫質增強", en: "AI Upscaling"),
         "settings.video_quality": Entry(zhHans: "被控端最高画质", zhHant: "被控端最高畫質", en: "Maximum Host Video Quality"),
         "settings.video_quality.auto": Entry(zhHans: "自动", zhHant: "自動", en: "Auto"),
         "settings.video_quality.standard": Entry(zhHans: "标清", zhHant: "標清", en: "SD"),

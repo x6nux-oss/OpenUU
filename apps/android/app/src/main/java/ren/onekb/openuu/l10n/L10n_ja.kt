@@ -372,6 +372,8 @@ internal val l10nStrings_ja: Map<String, String> = buildMap(520) {
     put("ws.a11y_session_menu", "セッションメニュー")
     put("ws.a11y_collapse_bar", "タブバーを隠す")
     put("ws.quality_header", "画質と配信")
+    put("ws.enhancement_title", "ローカル AI 画質補正")
+    put("ws.enhancement_detail", "低解像度映像が大きく拡大される場合に有効化。失敗時は自動で元に戻します")
     put("ws.zoom_label", "拡大率")
     put("ws.a11y_zoom_out", "縮小")
     put("ws.a11y_zoom_in", "拡大")

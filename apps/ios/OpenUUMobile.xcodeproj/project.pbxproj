@@ -26,6 +26,7 @@
 		91B633ABEDA61838126D4633 /* OpenUUBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B7BCEC52946C13F95837879 /* OpenUUBridge.swift */; };
 		302F454C239F5B53D15F1CA3 /* OpenUUMobileApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7242DC233F15C1F99FCCD36 /* OpenUUMobileApp.swift */; };
 		7CBEB91EF2B5DB3AE36B66D5 /* RemoteWorkspaceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B8A48CA86D293EFCB2858AC /* RemoteWorkspaceViews.swift */; };
+		D2DB36927388028D5B0210EC /* AppleVideoEnhancement.swift in Sources */ = {isa = PBXBuildFile; fileRef = B25293CDD3969E5C4E6487C5 /* AppleVideoEnhancement.swift */; };
 		7FD8A490824D6C5B1C23F3AB /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 034EB524EA946A4000C74EBD /* Assets.xcassets */; };
 		D8C0D0166AEDEEDC8CA9F6C9 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 9A2E05E0B25A1F43C7BE4911 /* InfoPlist.strings */; };
 		93FFAFE6BD46DA8C2AC3313D /* OpenUUCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 87255DAF551D5502C9B88220 /* OpenUUCore.xcframework */; };
@@ -33,6 +34,8 @@
 		C592762E398BE2210232A9DB /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A4C42A845DA60611B762F944 /* AudioToolbox.framework */; };
 		6A4BC17E305FA2C487B0B3B1 /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2764245D9BE180B6C4638433 /* CoreMedia.framework */; };
 		F5388E14546F775C8DDBC417 /* VideoToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = ADDC51C5CE415E3A93EFD09C /* VideoToolbox.framework */; };
+		C598AA996176DFB79A71DBDA /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 93C722704AEA95B06F106BF3 /* Metal.framework */; };
+		A86FFAF3930B60EFAD244669 /* CoreImage.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AF130A949CE73114F34515E6 /* CoreImage.framework */; };
 		93858CF0F053C86BCF4F7023 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E15AB25BC8F1374D38CCF85F /* Security.framework */; };
 		A383CE73A2D10F5852666A13 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 69F4B1A4D23EBE5690C49BC5 /* SystemConfiguration.framework */; };
 /* End PBXBuildFile section */
@@ -56,6 +59,8 @@
 		A4C42A845DA60611B762F944 /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
 		2764245D9BE180B6C4638433 /* CoreMedia.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreMedia.framework; path = System/Library/Frameworks/CoreMedia.framework; sourceTree = SDKROOT; };
 		ADDC51C5CE415E3A93EFD09C /* VideoToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VideoToolbox.framework; path = System/Library/Frameworks/VideoToolbox.framework; sourceTree = SDKROOT; };
+		93C722704AEA95B06F106BF3 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		AF130A949CE73114F34515E6 /* CoreImage.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreImage.framework; path = System/Library/Frameworks/CoreImage.framework; sourceTree = SDKROOT; };
 		E15AB25BC8F1374D38CCF85F /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		69F4B1A4D23EBE5690C49BC5 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
 		AA08FFFE75F150F1128BB68A /* DeviceBookStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = DeviceBookStore.swift; path = Sources/DeviceBookStore.swift; sourceTree = "<group>"; };
@@ -77,6 +82,7 @@
 		4B7BCEC52946C13F95837879 /* OpenUUBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = OpenUUBridge.swift; path = Sources/OpenUUBridge.swift; sourceTree = "<group>"; };
 		B7242DC233F15C1F99FCCD36 /* OpenUUMobileApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = OpenUUMobileApp.swift; path = Sources/OpenUUMobileApp.swift; sourceTree = "<group>"; };
 		8B8A48CA86D293EFCB2858AC /* RemoteWorkspaceViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RemoteWorkspaceViews.swift; path = Sources/RemoteWorkspaceViews.swift; sourceTree = "<group>"; };
+		B25293CDD3969E5C4E6487C5 /* AppleVideoEnhancement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppleVideoEnhancement.swift; path = ../macos/Sources/OpenUUApp/Client/AppleVideoEnhancement.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -89,6 +95,8 @@
 				C592762E398BE2210232A9DB /* AudioToolbox.framework in Frameworks */,
 				6A4BC17E305FA2C487B0B3B1 /* CoreMedia.framework in Frameworks */,
 				F5388E14546F775C8DDBC417 /* VideoToolbox.framework in Frameworks */,
+				C598AA996176DFB79A71DBDA /* Metal.framework in Frameworks */,
+				A86FFAF3930B60EFAD244669 /* CoreImage.framework in Frameworks */,
 				93858CF0F053C86BCF4F7023 /* Security.framework in Frameworks */,
 				A383CE73A2D10F5852666A13 /* SystemConfiguration.framework in Frameworks */,
 			);
@@ -130,6 +138,7 @@
 				4B7BCEC52946C13F95837879 /* OpenUUBridge.swift */,
 				B7242DC233F15C1F99FCCD36 /* OpenUUMobileApp.swift */,
 				8B8A48CA86D293EFCB2858AC /* RemoteWorkspaceViews.swift */,
+				B25293CDD3969E5C4E6487C5 /* AppleVideoEnhancement.swift */,
 			);
 			name = Sources;
 			sourceTree = "<group>";
@@ -151,6 +160,8 @@
 				A4C42A845DA60611B762F944 /* AudioToolbox.framework */,
 				2764245D9BE180B6C4638433 /* CoreMedia.framework */,
 				ADDC51C5CE415E3A93EFD09C /* VideoToolbox.framework */,
+				93C722704AEA95B06F106BF3 /* Metal.framework */,
+				AF130A949CE73114F34515E6 /* CoreImage.framework */,
 				E15AB25BC8F1374D38CCF85F /* Security.framework */,
 				69F4B1A4D23EBE5690C49BC5 /* SystemConfiguration.framework */,
 			);
@@ -278,6 +289,7 @@
 				91B633ABEDA61838126D4633 /* OpenUUBridge.swift in Sources */,
 				302F454C239F5B53D15F1CA3 /* OpenUUMobileApp.swift in Sources */,
 				7CBEB91EF2B5DB3AE36B66D5 /* RemoteWorkspaceViews.swift in Sources */,
+				D2DB36927388028D5B0210EC /* AppleVideoEnhancement.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -215,6 +215,11 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     val streamQualityPreset: StateFlow<StreamQualityPreset> = _streamQualityPreset.asStateFlow()
     private var lastSentStreamQuality: ResolvedStreamQuality? = null
 
+    private val _videoEnhancementEnabled = MutableStateFlow(
+        audioPrefs.getBoolean("video_enhancement_enabled", false)
+    )
+    val videoEnhancementEnabled: StateFlow<Boolean> = _videoEnhancementEnabled.asStateFlow()
+
     private val _cursorPos = MutableStateFlow(Offset(0.5f, 0.5f))
     val cursorPos: StateFlow<Offset> = _cursorPos.asStateFlow()
 
@@ -274,6 +279,7 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
     )
 
     val videoDecoder = VideoDecoderSurface(
+        enhancementEnabled = _videoEnhancementEnabled.value,
         onTelemetry = { telemetry ->
             _videoTelemetry.value = telemetry
             checkAndRunE2EAutoTest(telemetry.decodedFrames)
@@ -1197,6 +1203,12 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         syncStreamQualityToHost(force = true)
     }
 
+    fun setVideoEnhancementEnabled(enabled: Boolean) {
+        _videoEnhancementEnabled.value = enabled
+        audioPrefs.edit().putBoolean("video_enhancement_enabled", enabled).apply()
+        videoDecoder.setEnhancementEnabled(enabled)
+    }
+
     fun syncStreamQualityToHost(force: Boolean = false) {
         val handle = runtimeHandle
         if (handle == 0L || !_connectionPhase.value.isConnected) return
@@ -1240,8 +1252,8 @@ class OpenUUViewModel(application: Application) : AndroidViewModel(application),
         _notificationBanner.value = null
     }
 
-    fun attachVideoSurface(surface: Surface?) {
-        videoDecoder.attachSurface(surface)
+    fun attachVideoSurface(surface: Surface?, width: Int = 0, height: Int = 0) {
+        videoDecoder.attachSurface(surface, width, height)
     }
 
     fun currentLogicalSize(): Pair<Float, Float> {

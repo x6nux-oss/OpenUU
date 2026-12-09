@@ -528,6 +528,8 @@ object L10n {
         "quality.smooth.detail" to Entry("降画质省流（720P · 30帧）", "降畫質省流（720P · 30fps）", "Data saver (720p · 30fps)"),
         "quality.low" to Entry("极速", "極速", "Fast"),
         "quality.low.detail" to Entry("弱网超低码率（540P · 24帧）", "弱網超低碼率（540P · 24fps）", "Ultra-low bitrate (540p · 24fps)"),
+        "ws.enhancement_title" to Entry("本地 AI 画质增强", "本機 AI 畫質增強", "Local AI Enhancement"),
+        "ws.enhancement_detail" to Entry("低分辨率画面明显放大时启用，失败自动回退原画", "低解析度畫面明顯放大時啟用，失敗自動回復原畫", "Upscales clearly enlarged low-resolution video; falls back automatically"),
         "device.full_desktop" to Entry("整屏桌面", "全螢幕桌面", "Full Desktop"),
         "device.mac_full_desktop" to Entry("Mac 整屏桌面", "Mac 全螢幕桌面", "Full Desktop"),
         "device.window_num" to Entry("窗口 #%s", "視窗 #%s", "Window #%s"),

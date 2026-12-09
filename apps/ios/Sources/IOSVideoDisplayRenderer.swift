@@ -15,6 +15,7 @@ struct VideoStreamTelemetry: Sendable, Equatable {
     let decodedFrames: UInt64
     let avgDecodeMs: Double
     let isLastKeyframe: Bool
+    let aiEnhanced: Bool
 
     static let empty = VideoStreamTelemetry(
         codecName: "—",
@@ -26,7 +27,8 @@ struct VideoStreamTelemetry: Sendable, Equatable {
         nominalHeight: 0,
         decodedFrames: 0,
         avgDecodeMs: 0,
-        isLastKeyframe: false
+        isLastKeyframe: false,
+        aiEnhanced: false
     )
 }
 
@@ -38,6 +40,7 @@ final class IOSVideoDisplayRenderer: @unchecked Sendable {
     private nonisolated(unsafe) var sbRenderer: AVSampleBufferVideoRenderer?
     private nonisolated(unsafe) var controlTimebase: CMTimebase?
     private let renderQueue = DispatchQueue(label: "ren.onekb.openuu.render", qos: .userInteractive)
+    private let enhancement = AppleVideoEnhancement()
     private let pendingLock = NSLock()
     private var pendingPackets: [EncodedVideoPacket] = []
     private var drainScheduled: Bool = false
@@ -137,6 +140,31 @@ final class IOSVideoDisplayRenderer: @unchecked Sendable {
         }
     }
 
+    func setVideoEnhancement(_ enabled: Bool) {
+        renderQueue.async { [weak self] in
+            guard let self else { return }
+            self.enhancement.enabled = enabled
+            if !enabled || self.enhancement.gpu != nil { self.onRequestKeyframe?() }
+        }
+        if enabled {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let gpu = AppleSuperResolutionGPU.shared
+                self?.renderQueue.async { [weak self] in
+                    guard let self, self.enhancement.enabled else { return }
+                    self.enhancement.gpu = gpu
+                    self.onRequestKeyframe?()
+                }
+            }
+        }
+    }
+
+    func setEnhancementViewport(_ pixels: CGSize) {
+        renderQueue.async { [weak self] in
+            guard let self, self.enhancement.setViewport(pixels) else { return }
+            self.maybeRequestKeyframe(now: CFAbsoluteTimeGetCurrent())
+        }
+    }
+
     func enqueue(packet: EncodedVideoPacket) {
         var shouldSchedule = false
         pendingLock.lock()
@@ -178,6 +206,7 @@ final class IOSVideoDisplayRenderer: @unchecked Sendable {
 
             if needResync {
                 waitingForKeyframeAfterDrop = true
+                enhancement.reset()
                 lastScheduledPTS = 0
                 sbRenderer?.flush()
                 maybeRequestKeyframe(now: CFAbsoluteTimeGetCurrent())
@@ -210,6 +239,7 @@ final class IOSVideoDisplayRenderer: @unchecked Sendable {
             guard let self else { return }
             self.waitingForKeyframeAfterDrop = false
             self.formatDescription = nil
+            self.enhancement.reset()
             self.lastVPS = nil
             self.lastSPS = nil
             self.lastPPS = nil
@@ -398,8 +428,12 @@ final class IOSVideoDisplayRenderer: @unchecked Sendable {
         )
         guard sbStatus == noErr, let sampleBuffer else { return }
 
-        if isFirstFrame,
-           let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) {
+        guard let output = enhancement.process(sampleBuffer, keyframe: isKeyframe) else {
+            maybeRequestKeyframe(now: startTime)
+            return
+        }
+        if isFirstFrame || output.flush,
+           let attachments = CMSampleBufferGetSampleAttachmentsArray(output.sample, createIfNecessary: true) {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
             CFDictionarySetValue(
                 dict,
@@ -412,10 +446,10 @@ final class IOSVideoDisplayRenderer: @unchecked Sendable {
         if renderer.status == .failed {
             renderer.flush()
             maybeRequestKeyframe(now: startTime)
-        } else if shouldFlushBeforeEnqueue {
+        } else if shouldFlushBeforeEnqueue || output.flush {
             renderer.flush()
         }
-        renderer.enqueue(sampleBuffer)
+        renderer.enqueue(output.sample)
 
         let wasZero = (decodedFramesTotal == 0)
         decodedFramesTotal += 1
@@ -428,6 +462,7 @@ final class IOSVideoDisplayRenderer: @unchecked Sendable {
             packet: packet,
             formatDesc: formatDesc,
             decodeMs: decodeMs,
+            aiEnhanced: output.enhanced,
             now: endTime
         )
     }
@@ -443,6 +478,7 @@ final class IOSVideoDisplayRenderer: @unchecked Sendable {
         packet: EncodedVideoPacket,
         formatDesc: CMVideoFormatDescription,
         decodeMs: Double,
+        aiEnhanced: Bool,
         now: CFAbsoluteTime
     ) {
         if statsWindowStartAt == 0 {
@@ -486,7 +522,8 @@ final class IOSVideoDisplayRenderer: @unchecked Sendable {
             nominalHeight: Int(packet.height),
             decodedFrames: decodedFramesTotal,
             avgDecodeMs: avgDecodeMs,
-            isLastKeyframe: (packet.flags & 0x01) != 0
+            isLastKeyframe: (packet.flags & 0x01) != 0,
+            aiEnhanced: aiEnhanced
         )
 
         if elapsed >= 0.45 {

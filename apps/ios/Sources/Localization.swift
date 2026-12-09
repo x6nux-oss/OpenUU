@@ -609,6 +609,7 @@ enum L10n {
         "settings.save_wan": Entry(zhHans: "保存 WAN 配置", zhHant: "儲存 WAN 設定", en: "Save WAN Config"),
         "settings.saved": Entry(zhHans: "已保存", zhHant: "已儲存", en: "Saved"),
         "settings.section_prefs": Entry(zhHans: "远控偏好", zhHant: "遠控偏好", en: "Remote Preferences"),
+        "ws.video_enhancement": Entry(zhHans: "AI 画质增强", zhHant: "AI 畫質增強", en: "AI Upscaling"),
         "settings.default_quality": Entry(zhHans: "默认画质档位", zhHant: "預設畫質檔位", en: "Default Quality"),
         "settings.default_touch": Entry(zhHans: "默认操控模式", zhHant: "預設操控模式", en: "Default Control Mode"),
         "settings.fit_mode": Entry(zhHans: "画面缩放模式", zhHant: "畫面縮放模式", en: "Display Scaling"),

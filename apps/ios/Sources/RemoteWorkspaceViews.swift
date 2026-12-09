@@ -985,7 +985,7 @@ private struct SessionControlSheet: View {
                             Text(
                                 String(
                                     format: "%@ · %dx%d · %dfps · %.1fMbps",
-                                    tel.codecName,
+                                    tel.codecName + (tel.aiEnhanced ? " AI 2×" : ""),
                                     tel.encodedWidth,
                                     tel.encodedHeight,
                                     tel.fps,
@@ -1003,6 +1003,8 @@ private struct SessionControlSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
+
+                    Toggle(L10n.t("ws.video_enhancement"), isOn: $viewModel.videoEnhancementEnabled)
 
                     Text(viewModel.streamQualityPreset.detailLabel)
                         .font(.system(size: 11))

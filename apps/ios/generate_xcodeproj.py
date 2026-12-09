@@ -29,6 +29,7 @@ def generate() -> None:
     swift_files = discover_swift_sources()
     if not swift_files:
         raise RuntimeError(f"No Swift source files found under {SOURCES_DIR}")
+    swift_files.append("../macos/Sources/OpenUUApp/Client/AppleVideoEnhancement.swift")
 
     proj_uuid = uid("PBXProject")
     main_group_uuid = uid("Group::Main")
@@ -61,6 +62,8 @@ def generate() -> None:
         "AudioToolbox.framework",
         "CoreMedia.framework",
         "VideoToolbox.framework",
+        "Metal.framework",
+        "CoreImage.framework",
         "Security.framework",
         "SystemConfiguration.framework",
     ]

@@ -225,6 +225,7 @@ fun RemoteWorkspaceView(
     val touchMode by viewModel.touchMode.collectAsState()
     val videoFitMode by viewModel.videoFitMode.collectAsState()
     val streamQualityPreset by viewModel.streamQualityPreset.collectAsState()
+    val videoEnhancementEnabled by viewModel.videoEnhancementEnabled.collectAsState()
     val manualFullscreen by viewModel.manualFullscreen.collectAsState()
     val cursorPos by viewModel.cursorPos.collectAsState()
     val cursorKind by viewModel.cursorKind.collectAsState()
@@ -658,6 +659,7 @@ fun RemoteWorkspaceView(
             hostName = hostName,
             linkBadge = linkBadge,
             streamQualityPreset = streamQualityPreset,
+            videoEnhancementEnabled = videoEnhancementEnabled,
             videoTelemetry = videoTelemetry,
             videoFitMode = videoFitMode,
             zoom = zoom,
@@ -672,6 +674,9 @@ fun RemoteWorkspaceView(
             onSelectQuality = { preset ->
                 viewModel.setStreamQualityPreset(preset)
                 showGestureToast(L10n.t("ws.toast_quality", preset.shortLabel))
+            },
+            onToggleVideoEnhancement = {
+                viewModel.setVideoEnhancementEnabled(!videoEnhancementEnabled)
             },
             onToggleFitMode = {
                 viewModel.toggleVideoFitMode()
@@ -957,6 +962,7 @@ private fun SessionControlSheet(
     hostName: String,
     linkBadge: String,
     streamQualityPreset: StreamQualityPreset,
+    videoEnhancementEnabled: Boolean,
     videoTelemetry: VideoTelemetry,
     videoFitMode: VideoFitMode,
     zoom: Float,
@@ -969,6 +975,7 @@ private fun SessionControlSheet(
     hasActiveWindow: Boolean,
     onDismiss: () -> Unit,
     onSelectQuality: (StreamQualityPreset) -> Unit,
+    onToggleVideoEnhancement: () -> Unit,
     onToggleFitMode: () -> Unit,
     onZoomOut: () -> Unit,
     onZoomReset: () -> Unit,
@@ -1089,6 +1096,37 @@ private fun SessionControlSheet(
                         text = streamQualityPreset.detailLabel,
                         fontSize = 11.sp,
                         color = WsTextMuted
+                    )
+                }
+            }
+
+            Surface(
+                color = WsElevatedBg,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(0.5.dp, WsBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            tr("ws.enhancement_title"),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = WsTextPrimary
+                        )
+                        Text(
+                            tr("ws.enhancement_detail"),
+                            fontSize = 11.sp,
+                            color = WsTextMuted
+                        )
+                    }
+                    Switch(
+                        checked = videoEnhancementEnabled,
+                        onCheckedChange = { onToggleVideoEnhancement() }
                     )
                 }
             }
@@ -1710,9 +1748,12 @@ private fun RemoteVideoCanvas(
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
                         holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(holder: SurfaceHolder) = viewModel.attachVideoSurface(holder.surface)
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                val frame = holder.surfaceFrame
+                                viewModel.attachVideoSurface(holder.surface, frame.width(), frame.height())
+                            }
                             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
-                                viewModel.attachVideoSurface(holder.surface)
+                                viewModel.attachVideoSurface(holder.surface, width, height)
                             override fun surfaceDestroyed(holder: SurfaceHolder) = viewModel.attachVideoSurface(null)
                         })
                     }
@@ -2347,7 +2388,7 @@ private fun DebugTelemetryHud(
             val dispW = if (telemetry.actualWidth > 0) telemetry.actualWidth else telemetry.width
             val dispH = if (telemetry.actualHeight > 0) telemetry.actualHeight else telemetry.height
             Text(
-                text = "${telemetry.codec}  ${dispW}×${dispH}  ${telemetry.fps} FPS",
+                text = "${telemetry.codec}  ${dispW}×${dispH}  ${telemetry.fps} FPS${if (telemetry.enhanced) "  AI" else ""}",
                 color = WsOnline,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,

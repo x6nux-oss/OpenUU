@@ -50,6 +50,10 @@
           <option value="3" data-i18n="qualitySmooth">画质：流畅</option>
           <option value="4" data-i18n="qualityLow">画质：省流</option>
         </select>
+        <select id="sel-enhancement" class="select-pill" data-i18n-title="enhancementLabel">
+          <option value="off" data-i18n="enhancementOff">画质增强：关</option>
+          <option value="ai" data-i18n="enhancementAI">画质增强：AI 超分</option>
+        </select>
         <button type="button" id="btn-audio-toggle" class="btn btn-ghost tb-btn state-btn">
           <svg class="ico ico-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 15.5V12a8 8 0 0 1 16 0v3.5"/><rect x="3.5" y="14" width="4" height="6" rx="1.5"/><rect x="16.5" y="14" width="4" height="6" rx="1.5"/></svg>
           <svg class="ico ico-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 15.5V12a8 8 0 0 1 13.4-5.9M20 12v3.5"/><rect x="3.5" y="14" width="4" height="6" rx="1.5"/><rect x="16.5" y="14" width="4" height="6" rx="1.5"/><path d="M3.5 3.5l17 17"/></svg>
@@ -294,6 +298,6 @@
   <textarea id="stage-ime" class="ime-proxy" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="./app.js?v=0.9.0"></script>
+  <script type="module" src="./app.js?v=20261209-1"></script>
 </body>
 </html>
