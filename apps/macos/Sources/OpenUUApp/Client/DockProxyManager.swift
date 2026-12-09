@@ -863,6 +863,10 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
                     ctrl.applyCursor(kind: kind)
                 }
             }
+        case .textCaret:
+            if let windowID = msg.windowID {
+                proxyWindows[windowID]?.updateTextCaret(msg.caretRect)
+            }
 
         case .setDebugHUD:
             if let visible = msg.boolValue {
@@ -1093,19 +1097,21 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
             isFloating: isFloatingPopover,
             isOverlayPreview: spec.isOverlayPreview
         )
+        if let key = spec.scalePreferenceKey {
+            controller.restoreScalePreference(key: key)
+        }
         if isFloatingPopover, spec.parentWindowID != 0,
-           let parentCtrl = proxyWindows[spec.parentWindowID],
-           let parentWin = parentCtrl.window {
+           let parentCtrl = proxyWindows[spec.parentWindowID], parentCtrl.window != nil {
             let parentRemote = parentCtrl.remoteLogicalSize
-            let scaleX = !parentCtrl.usesRemoteWindowSize && parentRemote.width > 10
-                ? parentWin.frame.width / parentRemote.width : 1.0
-            let scaleY = !parentCtrl.usesRemoteWindowSize && parentRemote.height > 10
-                ? parentWin.frame.height / parentRemote.height : 1.0
+            let parentContent = parentCtrl.remoteContentFrame
+            let scaleX = parentRemote.width > 10 ? parentContent.width / parentRemote.width : 1.0
+            let scaleY = parentRemote.height > 10 ? parentContent.height / parentRemote.height : 1.0
             controller.updatePopoverPlacement(
-                parentFrame: parentWin.frame,
+                parentFrame: parentContent,
                 relX: CGFloat(spec.relX) * scaleX,
                 relY: CGFloat(spec.relY) * scaleY,
-                fallbackSize: CGSize(width: CGFloat(spec.width), height: CGFloat(spec.height))
+                fallbackSize: CGSize(width: CGFloat(spec.width), height: CGFloat(spec.height)),
+                scale: CGSize(width: scaleX, height: scaleY)
             )
         }
     }

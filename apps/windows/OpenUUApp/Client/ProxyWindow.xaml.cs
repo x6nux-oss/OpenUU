@@ -26,6 +26,8 @@ using OpenUU.Shared;
 /// or a full remote desktop. Provides ungrouped per-app Taskbar icon + unread badge overlay, live resize sync,
 /// local Windows Chinese IME composition, cursor shape sync, and bidirectional file drag-and-drop.
 /// </summary>
+public sealed record WindowScalePreference(string Mode, double Scale);
+
 public partial class ProxyWindow : Window
 {
     private const int WmSizing = 0x0214;
@@ -89,10 +91,13 @@ public partial class ProxyWindow : Window
     private readonly HashSet<MouseButton> _forwardedMouseButtons = new();
     private readonly HashSet<uint> _pressedRemoteKeys = new();
     private System.Windows.Point _lastMouseLocalPt;
+    private System.Windows.Point? _lastImeClick;
+    private Rect? _remoteTextCaret;
+    private bool _isImeComposing;
     private readonly List<DragOutItemDescriptor> _pendingDragOutItems = new();
     private System.Windows.Input.Cursor _remoteCursor = System.Windows.Input.Cursors.Arrow;
 
-    private (Rect ParentBounds, double RelX, double RelY, System.Windows.Size FallbackSize)? _popoverPlacement;
+    private (Rect ParentBounds, double RelX, double RelY, System.Windows.Size FallbackSize, double ScaleX, double ScaleY)? _popoverPlacement;
 
     public bool IsFloatingPopover { get; private set; }
     public bool IsOverlayPreview { get; private set; }
@@ -117,6 +122,21 @@ public partial class ProxyWindow : Window
     public Action? OnWindowMovedByUser { get; set; }
     public Action? OnBeforePasteShortcut { get; set; }
     public Action? OnToggleAudioMute { get; set; }
+    public Action<WindowScalePreference>? OnScaleChanged { get; set; }
+    public string? ScalePreferenceKey { get; set; }
+
+    public void RestoreWindowScale(WindowScalePreference? preference)
+    {
+        if (preference == null || !Enum.TryParse<LocalScaleMode>(preference.Mode, out var mode) ||
+            !Enum.IsDefined(mode) || !double.IsFinite(preference.Scale) || preference.Scale is < 0.1 or > 8)
+            return;
+        _scaleMode = mode;
+        _customScale = preference.Scale;
+        _scaleModeExplicit = true;
+        _fitToWindow = mode != LocalScaleMode.Original;
+        if (_hasAutoSized && UsesRemoteWindowSize && mode == LocalScaleMode.Custom)
+            SizeLocalWindowForCurrentScale();
+    }
 
     public ProxyWindow(
         OpenUUBridge bridge,
@@ -175,7 +195,7 @@ public partial class ProxyWindow : Window
         {
             UpdateDebugHudBounds();
             RefreshSessionToolbar();
-            InteractiveSurface.Focus();
+            ImeInputBox.Focus();
         };
         LocationChanged += (_, _) =>
         {
@@ -183,14 +203,17 @@ public partial class ProxyWindow : Window
                 OnWindowMovedByUser?.Invoke();
         };
         SizeChanged += OnWindowSizeChanged;
+        SizeChanged += (_, _) => { if (!IsFloatingPopover) OnWindowMovedByUser?.Invoke(); };
         InteractiveSurface.SizeChanged += (_, args) =>
         {
+            PositionInputMethod();
             if (_interactiveResizeStart != null && CanResizeRemoteWindow && !_suppressResizeSync &&
                 !_isApplyingProgrammaticSize && Environment.TickCount64 - _lastResizeSentMs >= 75)
                 SendRemoteWindowSize(args.NewSize);
         };
         Closing += (_, _) =>
         {
+            ReleaseForwardedRemoteInput();
             CancelZoomResizeFallback();
             StopRecordingBlocking();
             _hudIdleTimer?.Stop();
@@ -198,6 +221,7 @@ public partial class ProxyWindow : Window
             if (!_isClosingProgrammatically && _currentWindowId != 0)
                 OnWindowClosedByUser?.Invoke(_currentWindowId);
         };
+        Deactivated += (_, _) => ReleaseForwardedRemoteInput();
 
         InteractiveSurface.MouseMove += OnSurfaceMouseMove;
         InteractiveSurface.MouseLeave += OnSurfaceMouseLeave;
@@ -206,7 +230,10 @@ public partial class ProxyWindow : Window
         InteractiveSurface.MouseWheel += OnSurfaceMouseWheel;
         InteractiveSurface.PreviewKeyDown += OnSurfacePreviewKeyDown;
         InteractiveSurface.PreviewKeyUp += OnSurfacePreviewKeyUp;
-        TextCompositionManager.AddTextInputHandler(InteractiveSurface, OnSurfaceTextInput);
+        TextCompositionManager.AddPreviewTextInputStartHandler(ImeInputBox, (_, _) => _isImeComposing = true);
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(ImeInputBox, (_, _) => _isImeComposing = true);
+        TextCompositionManager.AddPreviewTextInputHandler(ImeInputBox, OnSurfaceTextInput);
+        VideoImage.SizeChanged += (_, _) => PositionInputMethod();
 
         DragEnter += OnWindowDragEnter;
         DragOver += OnWindowDragOver;
@@ -334,6 +361,8 @@ public partial class ProxyWindow : Window
 
         if (isFloating)
         {
+            MinWidth = 1;
+            MinHeight = 1;
             ShowInTaskbar = false;
             ShowActivated = false;
             Topmost = true;
@@ -350,6 +379,8 @@ public partial class ProxyWindow : Window
         }
         else
         {
+            MinWidth = 120;
+            MinHeight = 80;
             ShowInTaskbar = true;
             Topmost = false;
             ResizeMode = ResizeMode.CanResize;
@@ -379,13 +410,14 @@ public partial class ProxyWindow : Window
         Win32Interop.SetWindowLong(_hwnd, Win32Interop.GWL_EXSTYLE, ex);
     }
 
-    public void UpdatePopoverPlacement(Rect parentBounds, double relX, double relY, System.Windows.Size fallbackSize)
+    public void UpdatePopoverPlacement(Rect parentBounds, double relX, double relY, System.Windows.Size fallbackSize,
+                                       double scaleX = 1, double scaleY = 1)
     {
-        _popoverPlacement = (parentBounds, relX, relY, fallbackSize);
+        _popoverPlacement = (parentBounds, relX, relY, fallbackSize, scaleX, scaleY);
         if (!IsFloatingPopover) return;
 
-        double targetW = _hasAutoSized ? RemoteLogicalSize.Width : Math.Max(50, fallbackSize.Width);
-        double targetH = _hasAutoSized ? RemoteLogicalSize.Height : Math.Max(36, fallbackSize.Height);
+        double targetW = (_hasAutoSized ? RemoteLogicalSize.Width : Math.Max(1, fallbackSize.Width)) * scaleX;
+        double targetH = (_hasAutoSized ? RemoteLogicalSize.Height : Math.Max(1, fallbackSize.Height)) * scaleY;
         double newX = parentBounds.Left + relX;
         double newY = parentBounds.Top + relY;
 
@@ -404,8 +436,8 @@ public partial class ProxyWindow : Window
         CloseRemoteBtn.Visibility = isDesktop ? Visibility.Collapsed : Visibility.Visible;
         CloseStreamBtn.ToolTip = L10n.T(isDesktop ? "proxy.exit_desktop" : "proxy.close_stream_tip");
 
-        double logW = Math.Max(50.0, reportedWidth / 2.0);
-        double logH = Math.Max(36.0, reportedHeight / 2.0);
+        double logW = Math.Max(IsFloatingPopover ? 1.0 : 50.0, reportedWidth / 2.0);
+        double logH = Math.Max(IsFloatingPopover ? 1.0 : 36.0, reportedHeight / 2.0);
         bool sizeChanged = Math.Abs(RemoteLogicalSize.Width - logW) > 2.0 ||
                            Math.Abs(RemoteLogicalSize.Height - logH) > 2.0;
         RemoteLogicalSize = new System.Windows.Size(logW, logH);
@@ -426,18 +458,16 @@ public partial class ProxyWindow : Window
             {
                 if (IsFloatingPopover && _popoverPlacement is { } pl)
                 {
-                    Left = pl.ParentBounds.Left + pl.RelX;
-                    Top = pl.ParentBounds.Top + pl.RelY;
-                    Width = logW;
-                    Height = logH;
+                    UpdatePopoverPlacement(pl.ParentBounds, pl.RelX, pl.RelY, pl.FallbackSize, pl.ScaleX, pl.ScaleY);
                 }
                 else
                 {
                     var work = SystemParameters.WorkArea;
                     double maxW = Math.Max(MinWidth, work.Width - 40);
                     double maxH = Math.Max(MinHeight, work.Height - 40);
-                    double targetW = logW;
-                    double targetH = logH;
+                    double initialScale = _scaleMode == LocalScaleMode.Custom ? _customScale : 1.0;
+                    double targetW = logW * initialScale;
+                    double targetH = logH * initialScale;
                     if (UsesRemoteWindowSize)
                     {
                         targetW = Math.Clamp(targetW, MinWidth, maxW);
@@ -730,6 +760,16 @@ public partial class ProxyWindow : Window
 
     private bool IsOverRemoteContent(System.Windows.Point point) => RemoteVideoRect().Contains(point);
 
+    internal Rect RemoteContentBounds
+    {
+        get
+        {
+            Rect content = RemoteVideoRect();
+            var origin = InteractiveSurface.TranslatePoint(new System.Windows.Point(), this);
+            return new Rect(Left + origin.X + content.Left, Top + origin.Y + content.Top, content.Width, content.Height);
+        }
+    }
+
     private Rect RemoteVideoRect()
     {
         double w = Math.Max(1.0, InteractiveSurface.ActualWidth);
@@ -742,22 +782,70 @@ public partial class ProxyWindow : Window
 
     private void UpdateImeCandidatePosition(System.Windows.Point localPt)
     {
+        _lastImeClick = localPt;
+        _remoteTextCaret = null;
+        PositionInputMethod();
+    }
+
+    public void UpdateTextCaret(Rect? rect)
+    {
+        _remoteTextCaret = rect;
+        PositionInputMethod();
+    }
+
+    private void PositionInputMethod()
+    {
+        Rect video = RemoteVideoRect();
+        double lineHeight = 20;
+        var position = _lastImeClick ?? new System.Windows.Point(video.Left + 20, Math.Max(video.Top, video.Bottom - 30));
+        if (_remoteTextCaret is { } caret && RemoteLogicalSize.Width > 0 && RemoteLogicalSize.Height > 0 &&
+            double.IsFinite(caret.X) && double.IsFinite(caret.Y) && double.IsFinite(caret.Height) &&
+            caret.Height > 0 && caret.Height <= RemoteLogicalSize.Height + 2 &&
+            caret.X >= -2 && caret.Y >= -2 && caret.X <= RemoteLogicalSize.Width + 2 && caret.Y <= RemoteLogicalSize.Height + 2)
+        {
+            double scaleX = video.Width / RemoteLogicalSize.Width;
+            double scaleY = video.Height / RemoteLogicalSize.Height;
+            var mapped = new System.Windows.Point(video.Left + caret.X * scaleX, video.Top + caret.Y * scaleY);
+            if (mapped.X >= 0 && mapped.Y >= 0 && mapped.X <= InteractiveSurface.ActualWidth && mapped.Y <= InteractiveSurface.ActualHeight)
+            {
+                position = mapped;
+                lineHeight = Math.Clamp(caret.Height * scaleY, 1, Math.Max(1, InteractiveSurface.ActualHeight));
+            }
+        }
+        double left = Math.Clamp(position.X, 0, Math.Max(0, InteractiveSurface.ActualWidth - 1));
+        double top = Math.Clamp(position.Y, 0, Math.Max(0, InteractiveSurface.ActualHeight - lineHeight));
+        Canvas.SetLeft(ImeInputBox, left);
+        Canvas.SetTop(ImeInputBox, top);
+        ImeInputBox.Height = Math.Max(1, lineHeight);
+        ImeInputBox.FontSize = Math.Clamp(lineHeight * 0.8, 8, 40);
         if (_hwnd == IntPtr.Zero) return;
         IntPtr hImc = Win32Interop.ImmGetContext(_hwnd);
         if (hImc == IntPtr.Zero) return;
         try
         {
             double dpi = Win32Interop.GetDpiScale(_hwnd);
+            var clientPoint = InteractiveSurface.TranslatePoint(new System.Windows.Point(left, top), this);
             var cf = new Win32Interop.COMPOSITIONFORM
             {
                 dwStyle = Win32Interop.CFS_POINT,
                 ptCurrentPos = new Win32Interop.POINT
                 {
-                    X = (int)Math.Round(localPt.X * dpi),
-                    Y = (int)Math.Round((localPt.Y + 16) * dpi)
+                    X = (int)Math.Round(clientPoint.X * dpi),
+                    Y = (int)Math.Round(clientPoint.Y * dpi)
                 }
             };
             Win32Interop.ImmSetCompositionWindow(hImc, ref cf);
+            var candidate = new Win32Interop.CANDIDATEFORM
+            {
+                dwStyle = 0x0080,
+                ptCurrentPos = new Win32Interop.POINT { X = cf.ptCurrentPos.X, Y = (int)Math.Round((clientPoint.Y + lineHeight) * dpi) },
+                rcArea = new Win32Interop.RECT
+                {
+                    Left = cf.ptCurrentPos.X, Top = cf.ptCurrentPos.Y,
+                    Right = cf.ptCurrentPos.X + 1, Bottom = (int)Math.Round((clientPoint.Y + lineHeight) * dpi)
+                }
+            };
+            Win32Interop.ImmSetCandidateWindow(hImc, ref candidate);
         }
         finally
         {
@@ -837,7 +925,7 @@ public partial class ProxyWindow : Window
     {
         if (HoverTitlebarPill.IsMouseOver) return;
 
-        InteractiveSurface.Focus();
+        if (!_isViewOnly) ImeInputBox.Focus();
         var local = e.GetPosition(InteractiveSurface);
         _lastMouseLocalPt = local;
         UpdateImeCandidatePosition(local);
@@ -978,6 +1066,7 @@ public partial class ProxyWindow : Window
         uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
         bool hasShortcutMod = (mods & (KeyCodeMapper.ModCmd | KeyCodeMapper.ModCtrl | KeyCodeMapper.ModAlt)) != 0;
         bool isControlKey = KeyCodeMapper.IsNonTextControlVk(vk);
+        if (_isImeComposing && !hasShortcutMod) return;
 
         if (hasShortcutMod || isControlKey)
         {
@@ -1012,7 +1101,7 @@ public partial class ProxyWindow : Window
         uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
         bool hasShortcutMod = (mods & (KeyCodeMapper.ModCmd | KeyCodeMapper.ModCtrl | KeyCodeMapper.ModAlt)) != 0;
         bool wasPressed = _pressedRemoteKeys.Remove(cgKey);
-        if (wasPressed || hasShortcutMod || KeyCodeMapper.IsNonTextControlVk(vk))
+        if (wasPressed)
         {
             _bridge.SendKey(_currentWindowId, cgKey, isDown: false, isRepeat: false, modifiers: mods);
             e.Handled = true;
@@ -1021,6 +1110,8 @@ public partial class ProxyWindow : Window
 
     private void OnSurfaceTextInput(object sender, TextCompositionEventArgs e)
     {
+        _isImeComposing = false;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => ImeInputBox.Clear()));
         if (_isViewOnly || _currentWindowId == 0 || string.IsNullOrEmpty(e.Text))
         {
             if (_isViewOnly)
@@ -1424,6 +1515,7 @@ public partial class ProxyWindow : Window
         CancelZoomResizeFallback();
         _scaleModeExplicit = true;
         _scaleMode = mode;
+        OnScaleChanged?.Invoke(new WindowScalePreference(mode.ToString(), _customScale));
         _fitToWindow = mode != LocalScaleMode.Original;
         if (resizeForScale && UsesRemoteWindowSize) ApplySingleWindowScale();
         UpdateVideoImageSize();
@@ -1862,6 +1954,8 @@ public partial class ProxyWindow : Window
         if (enabled)
             ReleaseForwardedRemoteInput();
         _isViewOnly = enabled;
+        ImeInputBox.IsReadOnly = enabled;
+        InputMethod.SetIsInputMethodEnabled(ImeInputBox, !enabled);
         ViewOnlyBorder.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
         if (enabled)
             FileDropOverlay.Visibility = Visibility.Collapsed;

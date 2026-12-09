@@ -415,6 +415,9 @@ public sealed class ControlEventMessage
     [JsonPropertyName("height")]
     public float? Height { get; set; }
 
+    [JsonPropertyName("visible")]
+    public bool? Visible { get; set; }
+
     [JsonPropertyName("event_type")]
     public int? EventType { get; set; }
 

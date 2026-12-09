@@ -39,6 +39,7 @@ public sealed class UserPrefsModel
     public string SkippedUpdateVersion { get; set; } = "";
     public string AppLanguage { get; set; } = "system";
     public bool? AutoStartHostOnLaunch { get; set; } = null;
+    public Dictionary<string, WindowScalePreference> WindowScales { get; set; } = new();
 }
 
 /// <summary>
@@ -1194,6 +1195,7 @@ public sealed class AppState : ObservableBase, IDisposable
             System.Windows.Application.Current?.Dispatcher.BeginInvoke(() => StatusLog = L10n.F("input.log_prefix", msg));
         };
         InputInjector.OnCursorKindChanged = kind => HostBridge.SendCursorUpdate(kind);
+        InputInjector.OnTextCaretChanged = (windowId, rect) => HostBridge.SendTextCaret(windowId, rect);
         InputInjector.OnNormalWindowInteracted = wid => CaptureManager.NotifyWindowInteracted(wid);
 
         ClipboardSync.IsEnabled = _clipboardSyncEnabled;
@@ -1424,6 +1426,13 @@ public sealed class AppState : ObservableBase, IDisposable
             MapCtrlToMacCommandPref = _mapCtrlToMacCommand
         };
         sess.DebugHudVisibilityChanged += SyncDebugHudFromSession;
+        _prefs.WindowScales ??= new();
+        sess.LoadWindowScale = key => _prefs.WindowScales.GetValueOrDefault(key);
+        sess.SaveWindowScale = (key, preference) =>
+        {
+            _prefs.WindowScales[key] = preference;
+            SavePrefs();
+        };
         sess.DebugHudPositionChanged += SyncDebugHudPlacementFromSession;
 
         sess.OnStateMutated = () =>
@@ -1729,6 +1738,7 @@ public sealed class AppState : ObservableBase, IDisposable
             return;
         }
 
+        InputInjector.ResetRemoteInput();
         CaptureManager.StopAll();
         ActiveStreamCount = 0;
         HostLinkBadge = "";
@@ -1744,6 +1754,7 @@ public sealed class AppState : ObservableBase, IDisposable
 
     public void StopAllHostStreams()
     {
+        InputInjector.ResetRemoteInput();
         CaptureManager.StopAll();
         ActiveStreamCount = 0;
         HostBridge.SendWindowTopology(Array.Empty<WindowTopologyItem>());

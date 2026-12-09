@@ -722,6 +722,14 @@ enum ControlEventJson {
         hotspot_x: f32,
         hotspot_y: f32,
     },
+    TextCaret {
+        window_id: u32,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        visible: bool,
+    },
     WindowTopology {
         windows: Vec<WindowSummaryJson>,
     },
@@ -976,6 +984,14 @@ fn envelope_to_json(env: &pb::ControlEnvelope) -> String {
             kind: c.kind.clone(),
             hotspot_x: c.hotspot_x,
             hotspot_y: c.hotspot_y,
+        },
+        Some(pb::control_envelope::Payload::TextCaret(c)) => ControlEventJson::TextCaret {
+            window_id: c.window_id,
+            x: c.x,
+            y: c.y,
+            width: c.width,
+            height: c.height,
+            visible: c.visible,
         },
         Some(pb::control_envelope::Payload::WindowTopology(wt)) => {
             ControlEventJson::WindowTopology {
@@ -3958,6 +3974,37 @@ pub unsafe extern "C" fn openuu_send_window_topology_json(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn openuu_send_text_caret(
+    rt: *mut OpenUURuntime,
+    window_id: u32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    visible: bool,
+) -> i32 {
+    if rt.is_null() {
+        return -1;
+    }
+    if ![x, y, width, height].iter().all(|value| value.is_finite())
+        || (visible && (width < 0.0 || height <= 0.0))
+    {
+        return -2;
+    }
+    send_control_async(
+        &*rt,
+        pb::control_envelope::Payload::TextCaret(pb::TextCaretUpdate {
+            window_id,
+            x,
+            y,
+            width,
+            height,
+            visible,
+        }),
+    )
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn openuu_request_display_list(rt: *mut OpenUURuntime) -> i32 {
     if rt.is_null() {
         return -1;
@@ -4582,6 +4629,33 @@ mod tests {
     use std::time::Duration;
 
     static FFI_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn text_caret_roundtrip_preserves_window_coordinates_and_visibility() {
+        for visible in [true, false] {
+            let envelope = pb::ControlEnvelope {
+                seq: 1,
+                payload: Some(pb::control_envelope::Payload::TextCaret(pb::TextCaretUpdate {
+                    window_id: 7,
+                    x: 240.5,
+                    y: 360.0,
+                    width: 0.0,
+                    height: 18.0,
+                    visible,
+                })),
+            };
+            let encoded = prost::Message::encode_to_vec(&envelope);
+            let decoded = <pb::ControlEnvelope as prost::Message>::decode(encoded.as_slice()).unwrap();
+            let event: serde_json::Value = serde_json::from_str(&envelope_to_json(&decoded)).unwrap();
+            assert_eq!(event["type"], "text_caret");
+            assert_eq!(event["window_id"], 7);
+            assert_eq!(event["x"], 240.5);
+            assert_eq!(event["y"], 360.0);
+            assert_eq!(event["width"], 0.0);
+            assert_eq!(event["height"], 18.0);
+            assert_eq!(event["visible"], visible);
+        }
+    }
 
     #[test]
     fn desktop_switch_requires_ticket_bound_to_session_peer() {

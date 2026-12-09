@@ -23,11 +23,18 @@ final class InputInjector: @unchecked Sendable {
     private var dragOutEmittedForCurrentDrag: Bool = false
     private var suppressedCmdWKeyUpWindowID: CGWindowID = 0
     private var lastHoverTime: CFAbsoluteTime = 0
+    private var hoveredWindowID: CGWindowID = 0
+    private var caretWindowID: CGWindowID = 0
+    private var caretTimer: DispatchSourceTimer?
+    private let caretQueryQueue = DispatchQueue(label: "ren.onekb.openuu.caret", qos: .userInitiated)
+    private var caretQueryInFlight = false
+    private var lastCaretRect: CGRect?
     private var lastCursorKind: String = ""
     var silentMode: Bool = true
     var hoverCursorSync: Bool = true
     var onDebugLog: ((String) -> Void)?
     var onCursorKindChanged: ((String) -> Void)?
+    var onTextCaretChanged: ((_ windowID: UInt32, _ rect: CGRect?) -> Void)?
     var onWindowResized: ((UInt32) -> Void)?
     var onNormalWindowInteracted: ((UInt32) -> Void)?
     var onWindowLeftClickReleased: ((_ windowID: UInt32, _ relX: CGFloat, _ relY: CGFloat, _ winSize: CGSize) -> Void)?
@@ -49,6 +56,87 @@ final class InputInjector: @unchecked Sendable {
 
     func setDesktopDisplayID(_ displayID: CGDirectDisplayID) {
         injectQueue.async { [weak self] in self?.desktopDisplayID = displayID }
+    }
+
+    func resetRemoteInput() {
+        injectQueue.async { [weak self] in
+            guard let self else { return }
+            self.hoveredWindowID = 0
+            self.isRemoteMouseButtonDown = false
+            if self.caretWindowID != 0 { self.onTextCaretChanged?(self.caretWindowID, nil) }
+            self.caretWindowID = 0
+            self.lastCaretRect = nil
+            self.caretTimer?.cancel()
+            self.caretTimer = nil
+            self.scheduleHostCursorRestore(delayMs: 0, forceEvenIfPopoverOpen: true)
+        }
+    }
+
+    deinit { caretTimer?.cancel() }
+
+    private func trackTextCaret(windowID: CGWindowID) {
+        if caretWindowID != windowID {
+            if caretWindowID != 0 { onTextCaretChanged?(caretWindowID, nil) }
+            caretWindowID = windowID
+            lastCaretRect = nil
+            onTextCaretChanged?(windowID, nil)
+        }
+        guard caretTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: injectQueue)
+        timer.schedule(deadline: .now() + .milliseconds(60), repeating: .milliseconds(120), leeway: .milliseconds(15))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.caretWindowID != 0, !self.caretQueryInFlight else { return }
+            let windowID = self.caretWindowID
+            guard let target = self.resolveWindowTarget(for: windowID) else { return }
+            let inset = self.windowContentInsets[windowID] ?? .zero
+            self.caretQueryInFlight = true
+            self.caretQueryQueue.async { [weak self] in
+                let rect = Self.readTextCaret(windowID: windowID, pid: target.pid, frame: target.frame, inset: inset)
+                self?.injectQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.caretQueryInFlight = false
+                    guard self.caretWindowID == windowID else { return }
+                    if rect != self.lastCaretRect {
+                        self.lastCaretRect = rect
+                        self.onTextCaretChanged?(windowID, rect)
+                    }
+                }
+            }
+        }
+        caretTimer = timer
+        timer.resume()
+    }
+
+    private static func readTextCaret(windowID: CGWindowID, pid: pid_t, frame: CGRect, inset: CGPoint) -> CGRect? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.04)
+        var focusedWindowRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
+              let focusedWindowRef, CFGetTypeID(focusedWindowRef) == AXUIElementGetTypeID(),
+              AXWindowLookup.windowID(of: focusedWindowRef as! AXUIElement) == windowID else { return nil }
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return nil }
+        let focused = focusedRef as! AXUIElement
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range), range.location >= 0 else { return nil }
+        range.location += range.length
+        range.length = 0
+        guard let insertionRange = AXValueCreate(.cfRange, &range) else { return nil }
+        var boundsRef: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(focused, kAXBoundsForRangeParameterizedAttribute as CFString,
+                                                         insertionRange, &boundsRef) == .success,
+              let boundsRef, CFGetTypeID(boundsRef) == AXValueGetTypeID() else { return nil }
+        var rect = CGRect.zero
+        guard AXValueGetValue(boundsRef as! AXValue, .cgRect, &rect),
+              rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite, rect.height > 0,
+              frame.insetBy(dx: -2, dy: -2).intersects(rect.insetBy(dx: -1, dy: 0)) else { return nil }
+        return CGRect(x: rect.minX - frame.minX - inset.x,
+                      y: rect.minY - frame.minY - inset.y,
+                      width: max(1, rect.width), height: rect.height)
     }
 
     func setContentInset(for windowID: CGWindowID, inset: CGPoint) {
@@ -153,7 +241,8 @@ final class InputInjector: @unchecked Sendable {
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingCursorRestore = nil
-            guard !self.isRemoteMouseButtonDown, let target = self.savedHostCursorPosition else { return }
+            guard !self.isRemoteMouseButtonDown, self.hoveredWindowID == 0,
+                  let target = self.savedHostCursorPosition else { return }
             // If a floating popover (e.g. WeChat emoji picker / sticker hover preview) is currently open,
             // do NOT warp the cursor away yet — warping off the virtual display sends `mouseExited` to the
             // popover and prevents or dismisses the sticker hover preview! Re-check until the popover closes.
@@ -224,6 +313,12 @@ final class InputInjector: @unchecked Sendable {
         }
 
         let effectiveWinID = CGWindowID(msg.window_id ?? targetWindowID)
+        if msg.type == "mouse", msg.event_type == 4, !MultiWindowCaptureManager.isDesktopWindowID(effectiveWinID) {
+            guard hoveredWindowID == effectiveWinID else { return }
+            hoveredWindowID = 0
+            scheduleHostCursorRestore(delayMs: 15, forceEvenIfPopoverOpen: true)
+            return
+        }
         if MultiWindowCaptureManager.isDesktopWindowID(effectiveWinID) {
             let displayID = HostDesktopDisplayMap.shared.displayID(for: effectiveWinID) ?? desktopDisplayID
             processFullDesktopControlEvent(msg, displayID: displayID)
@@ -236,6 +331,10 @@ final class InputInjector: @unchecked Sendable {
         self.targetWindowID = effectiveWinID
         self.targetPID = resolved.pid
         self.fallbackFrame = resolved.frame
+        if msg.type == "key" || msg.type == "text_commit" || msg.type == "scroll" ||
+            (msg.type == "mouse" && msg.event_type == 1) {
+            trackTextCaret(windowID: effectiveWinID)
+        }
         if msg.type == "mouse" && (msg.event_type == 1 || msg.event_type == 2 || msg.event_type == 3) ||
             msg.type == "scroll" || msg.type == "key" || msg.type == "text_commit" {
             let isInteractiveWindow = resolved.layer == 0 ||
@@ -376,17 +475,12 @@ final class InputInjector: @unchecked Sendable {
                     (flags.contains(.maskCommand) && (keyCode == 49 /* Space */ || keyCode == 48 /* Tab */)) ||
                     (flags.contains(.maskControl) && (keyCode == 123 || keyCode == 124 || keyCode == 125 || keyCode == 126)) ||
                     (flags.contains(.maskCommand) && flags.contains(.maskShift) && (keyCode == 20 || keyCode == 21 || keyCode == 23))
-                let requiresHIDTap =
-                    isSystemGlobalShortcut ||
+                let requiresHIDTap = isSystemGlobalShortcut ||
                     (keyCode == 53 && (isRemoteMouseButtonDown || targetAppHasOpenFloatingPopover()))
                 if silentMode && !requiresHIDTap {
                     if isDown && !isRepeat {
-                        ensureWindowFocusedInsideApp(
-                            windowID: effectiveWinID,
-                            pid: resolved.pid,
-                            rawFrame: resolved.frame,
-                            windowLayer: resolved.layer
-                        )
+                        ensureWindowFocusedInsideApp(windowID: effectiveWinID, pid: resolved.pid,
+                                                     rawFrame: resolved.frame, windowLayer: resolved.layer)
                     }
                     ev.postToPid(targetPID)
                 } else {
@@ -955,35 +1049,23 @@ final class InputInjector: @unchecked Sendable {
     ) {
         // Remote cursor exited the Client proxy window (type == 4).
         if type == 4 {
-            if !targetAppHasOpenFloatingPopover() {
-                scheduleHostCursorRestore(delayMs: 15, forceEvenIfPopoverOpen: true)
-            }
             return
         }
 
         // Handle hover moves (type == 0) for live cursor-shape sync AND floating popover hover tracking
         // (e.g., hovering a sticker inside WeChat's emoji picker to pop up the animated sticker preview).
         if type == 0 {
+            hoveredWindowID = windowID
             let now = CFAbsoluteTimeGetCurrent()
             if now - lastHoverTime < 0.03 { return } // throttle to ~33Hz
             lastHoverTime = now
 
             let hasOpenPopover = (windowLayer > 0) || targetAppHasOpenFloatingPopover()
-            // When no floating popover is open, respect silentMode / Virtual Display cursor isolation so normal
-            // mouse movements over the main window never pull the host user's physical cursor away.
-            // As soon as a floating popover (like WeChat's emoji panel) IS open, we MUST warp & post `.mouseMoved`
-            // so AppKit's `NSTrackingArea` delivers `mouseEntered`/`mouseMoved` to each sticker cell!
-            guard hasOpenPopover || (hoverCursorSync && !silentMode && activeVirtualDisplayBounds() == nil) else {
-                return
-            }
-
             let isTargetActive = NSRunningApplication(processIdentifier: targetPID)?.isActive ?? false
             if !isTargetActive && hasOpenPopover {
                 let appAX = AXUIElementCreateApplication(targetPID)
                 AXUIElementSetAttributeValue(appAX, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
                 NSRunningApplication(processIdentifier: targetPID)?.activate()
-            } else if !isTargetActive {
-                return
             }
 
             let prepared = prepareWindowAndClickPoint(
@@ -995,18 +1077,14 @@ final class InputInjector: @unchecked Sendable {
                 relY: relY,
                 allowRelocate: false
             )
-            if hasOpenPopover {
-                captureHostCursorBeforeWarp()
-            }
+            captureHostCursorBeforeWarp()
             CGWarpMouseCursorPosition(prepared.point)
             CGAssociateMouseAndMouseCursorPosition(1)
             if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: prepared.point, mouseButton: .left) {
+                move.flags = flags
                 move.post(tap: .cghidEventTap)
             }
-            inspectAndEmitCursorShape()
-            if hasOpenPopover {
-                scheduleHostCursorRestore(delayMs: 350, forceEvenIfPopoverOpen: false)
-            }
+            if hoverCursorSync { inspectAndEmitCursorShape() }
             return
         }
 

@@ -232,6 +232,7 @@ public sealed class ServiceHostWorker : IDisposable
             _dispatcher.BeginInvoke(() => _lastStatusLog = L10n.F("input.log_prefix", msg));
         };
         _inputInjector.OnCursorKindChanged = kind => _hostBridge.SendCursorUpdate(kind);
+        _inputInjector.OnTextCaretChanged = (windowId, rect) => _hostBridge.SendTextCaret(windowId, rect);
         _inputInjector.OnNormalWindowInteracted = wid => _captureManager.NotifyWindowInteracted(wid);
         _inputInjector.OnRequestSas = TriggerSoftwareSas;
 
@@ -490,6 +491,7 @@ public sealed class ServiceHostWorker : IDisposable
     {
         if (!_isHostRunning) return;
         ResetHostDesktopActions();
+        _inputInjector.ResetRemoteInput();
         _captureManager.StopAll();
         _notificationMonitor.Stop();
         _clipboardSync.Stop();
@@ -637,6 +639,7 @@ public sealed class ServiceHostWorker : IDisposable
 
     private void StopAllStreams()
     {
+        _inputInjector.ResetRemoteInput();
         _captureManager.StopAll();
         _activeStreamCount = 0;
         _hostBridge.SendWindowTopology(Array.Empty<WindowTopologyItem>());

@@ -51,6 +51,8 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     public int SessionIndex { get; }
     public OpenUUBridge Bridge { get; }
     public FastVideoRouter VideoRouter { get; } = new();
+    public Func<string, WindowScalePreference?>? LoadWindowScale { get; set; }
+    public Action<string, WindowScalePreference>? SaveWindowScale { get; set; }
     public AudioStreamPlayer AudioPlayer { get; } = new();
 
     private string _alias;
@@ -530,6 +532,20 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                         {
                             foreach (var win in _proxyWindows.Values)
                                 win.ApplyRemoteCursor(evt.Kind);
+                        }
+                        break;
+                    }
+                    case "text_caret":
+                    {
+                        if (evt.WindowId is { } windowId && _proxyWindows.TryGetValue(windowId, out var proxy))
+                        {
+                            System.Windows.Rect? caret = null;
+                            if (evt.Visible == true && evt.X is { } x && evt.Y is { } y &&
+                                evt.Width is { } width && evt.Height is { } height &&
+                                float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(width) && float.IsFinite(height) &&
+                                width >= 0 && height > 0)
+                                caret = new System.Windows.Rect(x, y, width, height);
+                            proxy.UpdateTextCaret(caret);
                         }
                         break;
                     }
@@ -1024,6 +1040,17 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
 
     private void ApplyTopologyToProxyWindow(WindowTopologyItem item, ProxyWindow pw)
     {
+        if (item.Kind != 2 && !IsDesktopWindowId(item.WindowId) &&
+            _windowToBundleId.TryGetValue(item.WindowId, out var scaleAppId))
+        {
+            string scaleKey = $"{Id}|{scaleAppId}";
+            if (pw.ScalePreferenceKey != scaleKey)
+            {
+                pw.ScalePreferenceKey = scaleKey;
+                pw.RestoreWindowScale(LoadWindowScale?.Invoke(scaleKey));
+                pw.OnScaleChanged = preference => SaveWindowScale?.Invoke(scaleKey, preference);
+            }
+        }
         pw.UpdateWindowTitle(item.Title);
         if (item.Kind != 2)
         {
@@ -1042,16 +1069,14 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         if (isPopover && item.ParentWindowId != 0 && _proxyWindows.TryGetValue(item.ParentWindowId, out var parentPw))
         {
             var parentRemote = parentPw.RemoteLogicalSize;
-            double scaleX = !parentPw.UsesRemoteWindowSize && parentRemote.Width > 10
-                ? parentPw.ActualWidth / parentRemote.Width : 1.0;
-            double scaleY = !parentPw.UsesRemoteWindowSize && parentRemote.Height > 10
-                ? parentPw.ActualHeight / parentRemote.Height : 1.0;
-            var parentBounds = new Rect(parentPw.Left, parentPw.Top, parentPw.ActualWidth, parentPw.ActualHeight);
+            var parentBounds = parentPw.RemoteContentBounds;
+            double scaleX = parentRemote.Width > 10 ? parentBounds.Width / parentRemote.Width : 1.0;
+            double scaleY = parentRemote.Height > 10 ? parentBounds.Height / parentRemote.Height : 1.0;
             pw.UpdatePopoverPlacement(
                 parentBounds,
                 item.RelX * scaleX,
                 item.RelY * scaleY,
-                new System.Windows.Size(item.Width, item.Height)
+                new System.Windows.Size(item.Width, item.Height), scaleX, scaleY
             );
         }
     }

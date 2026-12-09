@@ -8,6 +8,7 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### English
 
+- Keep the controller's input method and position its candidate window using remote text-caret coordinates, falling back to the last click for unsupported apps. Restore mouse hover and remember zoom per remote device and app.
 - Add live quality switching and receiver feedback on Windows controllers. On macOS and Windows, show video stats and measured scale in a compact, single-line overlay with six selectable positions.
 - Add display and video settings to the macOS and Windows remote window toolbars, including full screen, fit to window, quality, and video stats.
 - Enlarge desktop remote toolbar controls and fix missing Windows toolbar icons and dropdown text.
@@ -26,6 +27,7 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### 简体中文
 
+- 保留控制端输入法，使用远端文字插入点坐标定位本地候选框；不提供坐标的应用回退到最近点击位置。恢复鼠标悬停，并按远端设备和应用记住缩放设置。
 - Windows 控制端新增会话内画质切换和接收端反馈。macOS 和 Windows 的画面监控浮窗改单行，显示实际缩放比例并提供六个停靠位置。
 - macOS 和 Windows 远程窗口工具栏新增显示与画面设置，包括全屏、适应窗口、画质和画面监控。
 - 放大桌面远程工具栏的按钮，修复 Windows 顶栏图标和下拉菜单文字显示为方块的问题。

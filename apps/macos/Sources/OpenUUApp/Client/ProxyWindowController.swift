@@ -30,8 +30,16 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     private(set) var isFloatingPopover = false
     private(set) var isOverlayPreview = false
     var remoteLogicalSize: CGSize { interactiveView.remoteLogicalSize }
+    var remoteContentFrame: CGRect {
+        guard let window else { return .zero }
+        return window.convertToScreen(interactiveView.convert(interactiveView.remoteVideoRect, to: nil))
+    }
     var usesRemoteWindowSize: Bool { interactiveView.usesRemoteWindowSize }
-    private var popoverPlacement: (parentFrame: NSRect, relX: CGFloat, relY: CGFloat, fallbackSize: CGSize)?
+    func restoreScalePreference(key: String, defaults: UserDefaults? = nil) {
+        interactiveView.restoreScalePreference(key: key, defaults: defaults)
+    }
+    func updateTextCaret(_ rect: CGRect?) { interactiveView.updateTextCaret(rect) }
+    private var popoverPlacement: (parentFrame: NSRect, relX: CGFloat, relY: CGFloat, fallbackSize: CGSize, scale: CGSize)?
     var onWindowClosedByUser: ((UInt32) -> Void)?
     var onWindowMovedByUser: (() -> Void)?
     var onFirstNormalWindowShown: ((UInt32) -> Void)?
@@ -117,6 +125,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        interactiveView.releaseRemoteInput()
         interactiveView.cancelZoomResizeFallback()
         interactiveView.stopSessionRecording()
         if !isClosingProgrammatically, currentWindowID != 0 {
@@ -125,6 +134,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidMove(_ notification: Notification) {
+        interactiveView.inputContext?.invalidateCharacterCoordinates()
         if !isFloatingPopover {
             onWindowMovedByUser?()
         }
@@ -150,6 +160,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResize(_ notification: Notification) {
+        if !isFloatingPopover { onWindowMovedByUser?() }
         guard !isFloatingPopover, isLiveResizing, !isApplyingProgrammaticFrame,
               let win = window, currentWindowID != 0,
               !MultiWindowCaptureManager.isDesktopWindowID(currentWindowID) else {
@@ -263,11 +274,12 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         return NSRect(x: cx, y: cy, width: w, height: h)
     }
 
-    func updatePopoverPlacement(parentFrame: NSRect, relX: CGFloat, relY: CGFloat, fallbackSize: CGSize) {
-        popoverPlacement = (parentFrame, relX, relY, fallbackSize)
+    func updatePopoverPlacement(parentFrame: NSRect, relX: CGFloat, relY: CGFloat, fallbackSize: CGSize,
+                                scale: CGSize = CGSize(width: 1, height: 1)) {
+        popoverPlacement = (parentFrame, relX, relY, fallbackSize, scale)
         guard isFloatingPopover, let win = window else { return }
-        let targetW = hasAutoSized ? interactiveView.remoteLogicalSize.width : max(50, fallbackSize.width)
-        let targetH = hasAutoSized ? interactiveView.remoteLogicalSize.height : max(50, fallbackSize.height)
+        let targetW = (hasAutoSized ? interactiveView.remoteLogicalSize.width : max(1, fallbackSize.width)) * scale.width
+        let targetH = (hasAutoSized ? interactiveView.remoteLogicalSize.height : max(1, fallbackSize.height)) * scale.height
         let x = parentFrame.minX + relX
         let y = parentFrame.maxY - relY - targetH
         let newFrame = Self.clampedPopoverFrame(
@@ -296,8 +308,9 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
     func syncRemoteFrameSize(windowID: UInt32, width: UInt16, height: UInt16) {
         currentWindowID = windowID
         interactiveView.remoteWindowID = windowID
-        let logicalW = max(50, CGFloat(width) / 2.0)
-        let logicalH = max(50, CGFloat(height) / 2.0)
+        let minimum: CGFloat = isFloatingPopover ? 1 : 50
+        let logicalW = max(minimum, CGFloat(width) / 2.0)
+        let logicalH = max(minimum, CGFloat(height) / 2.0)
         let sizeChanged = abs(interactiveView.remoteLogicalSize.width - logicalW) > 2 ||
                           abs(interactiveView.remoteLogicalSize.height - logicalH) > 2
         interactiveView.remoteLogicalSize = CGSize(width: logicalW, height: logicalH)
@@ -309,21 +322,15 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         if (!hasAutoSized || (followsHostSize && sizeChanged && !recentlyResizedByUser)), let win = window {
             let wasFirstAutoSize = !hasAutoSized
             hasAutoSized = true
-            var targetW = logicalW
-            var targetH = logicalH
+            var targetW = logicalW * (isFloatingPopover ? 1 : interactiveView.initialWindowScale)
+            var targetH = logicalH * (isFloatingPopover ? 1 : interactiveView.initialWindowScale)
             isApplyingProgrammaticFrame = true
             if isFloatingPopover, let placement = popoverPlacement {
-                let x = placement.parentFrame.minX + placement.relX
-                let y = placement.parentFrame.maxY - placement.relY - targetH
-                let clamped = Self.clampedPopoverFrame(
-                    x: x,
-                    y: y,
-                    width: targetW,
-                    height: targetH,
+                updatePopoverPlacement(
                     parentFrame: placement.parentFrame,
-                    fallbackScreen: win.screen
+                    relX: placement.relX, relY: placement.relY, fallbackSize: placement.fallbackSize,
+                    scale: placement.scale
                 )
-                win.setFrame(clamped, display: true)
             } else if let visible = (win.screen ?? NSScreen.main)?.visibleFrame {
                 let maxW = max(320, visible.width - 40)
                 let maxH = max(240, visible.height - 40)
@@ -431,7 +438,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     var preferredCodec: UInt32 = 0
     var desktopCapabilities: UInt32 = 0
     var desktopActionState: UInt32 = 0
-    private enum VideoScaleMode {
+    private enum VideoScaleMode: String {
         case original
         case fit
         case custom
@@ -494,6 +501,27 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 
     private var videoScaleMode: VideoScaleMode = .original
     private var customVideoScale: CGFloat = 1.0
+    private var scalePreferenceKey: String?
+    private var scaleDefaults: UserDefaults?
+    var initialWindowScale: CGFloat { videoScaleMode == .custom ? customVideoScale : 1 }
+
+    func restoreScalePreference(key: String, defaults: UserDefaults? = nil) {
+        guard scalePreferenceKey != key else { return }
+        scalePreferenceKey = key
+        scaleDefaults = defaults ?? UserDefaults(suiteName: "ren.onekb.openuu.window-preferences")
+        guard let saved = scaleDefaults?.dictionary(forKey: key),
+              let rawMode = saved["mode"] as? String, let mode = VideoScaleMode(rawValue: rawMode),
+              let scale = saved["scale"] as? Double, scale.isFinite, (0.25...4).contains(scale) else { return }
+        videoScaleMode = mode
+        customVideoScale = CGFloat(scale)
+        needsLayout = true
+        if mode == .custom, usesRemoteWindowSize { adjustLocalWindowToRemote(animated: false) }
+    }
+
+    private func saveScalePreference() {
+        guard let scalePreferenceKey else { return }
+        scaleDefaults?.set(["mode": videoScaleMode.rawValue, "scale": Double(customVideoScale)], forKey: scalePreferenceKey)
+    }
     private var zoomResizeFallback: Task<Void, Never>?
     private var toolbarPlacement: ToolbarPlacement = .top
     private(set) var isViewOnly = false
@@ -530,7 +558,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
                height: (localSize.height / singleWindowScale).rounded())
     }
 
-    private var remoteVideoRect: CGRect {
+    fileprivate var remoteVideoRect: CGRect {
         if window?.styleMask.contains(.fullScreen) == true {
             return AVMakeRect(aspectRatio: remoteLogicalSize, insideRect: bounds)
         }
@@ -561,6 +589,18 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         }
     }
     private var markedTextStorage = NSAttributedString()
+    private var remoteTextCaret: CGRect?
+
+    func updateTextCaret(_ rect: CGRect?) {
+        if let rect, rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite,
+           rect.width >= 0, rect.height > 0,
+           rect.width <= remoteLogicalSize.width + 2, rect.height <= remoteLogicalSize.height + 2,
+           rect.minX >= -2, rect.minY >= -2,
+           rect.minX <= remoteLogicalSize.width + 2, rect.minY <= remoteLogicalSize.height + 2 {
+            remoteTextCaret = rect
+        } else { remoteTextCaret = nil }
+        inputContext?.invalidateCharacterCoordinates()
+    }
     private var currentRemoteCursor: NSCursor = .arrow
     private var isMouseInside = false
     private var trackingArea: NSTrackingArea?
@@ -652,8 +692,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         guard enabled != isViewOnly else { return }
         isViewOnly = enabled
         if enabled {
-            releaseActiveRemoteButtons()
-            releaseActiveRemoteKeys()
+            releaseRemoteInput()
             markedTextStorage = NSAttributedString()
             pendingDragOutItems.removeAll()
             dropOverlay.isHidden = true
@@ -989,6 +1028,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             let restoreOriginalSize = videoScaleMode == .custom && mode == .original
             cancelZoomResizeFallback()
             videoScaleMode = mode
+            saveScalePreference()
             needsLayout = true
             if restoreOriginalSize { applySingleWindowScale() }
         case .customScale:
@@ -1054,6 +1094,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         guard scale.isFinite else { return }
         customVideoScale = min(max(scale, 0.25), 4)
         videoScaleMode = .custom
+        saveScalePreference()
         needsLayout = true
         applySingleWindowScale()
     }
@@ -1315,6 +1356,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             topInset: isHoverBarVisible && toolbarPlacement == .top ? HoverTitlebarView.barHeight + 10 : 10
         )
         dropOverlay.frame = bounds
+        if remoteTextCaret != nil { inputContext?.invalidateCharacterCoordinates() }
     }
 
     // MARK: - NSDraggingDestination (Drag-and-Drop Files/Images into Remote Window)
@@ -1429,6 +1471,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             window?.makeFirstResponder(self)
         }
         lastClickWindowPoint = event.locationInWindow
+        updateTextCaret(nil)
         isLocalLeftMouseDown = true
         didStartLocalDragOut = false
         pendingDragOutItems.removeAll()
@@ -1635,8 +1678,15 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     @objc private func handleRemoteDragCancellation() {
+        releaseRemoteInput()
+    }
+
+    func releaseRemoteInput() {
         releaseActiveRemoteButtons()
         releaseActiveRemoteKeys()
+        if remoteWindowID != 0 {
+            bridge.sendMouse(windowID: remoteWindowID, x: 0, y: 0, type: 4, modifiers: 0)
+        }
     }
 
     private func releaseActiveRemoteButtons() {
@@ -1786,7 +1836,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         let isControlKey = Self.nonTextControlKeyCodes.contains(event.keyCode)
         if isShortcut || isControlKey {
             let remoteKey = Self.normalizedRemoteKeyCode(for: event.keyCode, isShortcut: isShortcut)
-            let upModifiers = activeRemoteKeys.removeValue(forKey: remoteKey) ?? modifierMask(mods)
+            guard let upModifiers = activeRemoteKeys.removeValue(forKey: remoteKey) else { return }
             bridge.sendKey(
                 windowID: remoteWindowID,
                 keyCode: remoteKey,
@@ -1835,6 +1885,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         } else if let str = string as? String {
             markedTextStorage = NSAttributedString(string: str)
         }
+        inputContext?.invalidateCharacterCoordinates()
     }
 
     func unmarkText() {
@@ -1853,6 +1904,17 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     func preferredTextAccessoryPlacement() -> NSTextCursorAccessoryPlacement { .invisible }
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
         guard let win = window else { return .zero }
+        actualRange?.pointee = range
+        if let caret = remoteTextCaret, remoteLogicalSize.width > 0, remoteLogicalSize.height > 0 {
+            let video = remoteVideoRect
+            let scaleX = video.width / remoteLogicalSize.width
+            let scaleY = video.height / remoteLogicalSize.height
+            let local = CGRect(x: video.minX + caret.minX * scaleX, y: video.maxY - caret.maxY * scaleY,
+                               width: max(1, caret.width * scaleX), height: max(1, caret.height * scaleY))
+            if bounds.intersects(local) {
+                return win.convertToScreen(convert(local, to: nil))
+            }
+        }
         if let clickPt = lastClickWindowPoint {
             let screenPt = win.convertPoint(toScreen: clickPt)
             let rect = NSRect(x: screenPt.x, y: max(win.frame.minY + 8, screenPt.y - 18), width: 1, height: 18)

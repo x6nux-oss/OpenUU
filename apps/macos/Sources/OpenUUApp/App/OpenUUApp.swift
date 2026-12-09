@@ -754,6 +754,9 @@ final class AppState: ObservableObject {
         inputInjector.onCursorKindChanged = { [weak self] kind in
             self?.hostBridge.sendCursorUpdate(kind: kind)
         }
+        inputInjector.onTextCaretChanged = { [weak self] windowID, rect in
+            self?.hostBridge.sendTextCaret(windowID: windowID, rect: rect)
+        }
         inputInjector.onWindowResized = { [weak self] winID in
             Task { @MainActor in
                 self?.captureManager.notifyWindowResized(windowID: winID)
@@ -1433,6 +1436,7 @@ final class AppState: ObservableObject {
         hostLinkBadge = ""
         captureManager.networkTier = .lan
         hostBridge.stopHost()
+        inputInjector.resetRemoteInput()
         inputInjector.setVirtualDisplayID(0)
         virtualDisplayManager.destroyVirtualDisplay()
         isHostRunning = false
@@ -1448,6 +1452,7 @@ final class AppState: ObservableObject {
         await captureManager.stopAll()
         activeStreamCount = 0
         hostBridge.sendWindowTopology([])
+        inputInjector.resetRemoteInput()
         inputInjector.setVirtualDisplayID(0)
         virtualDisplayManager.destroyVirtualDisplay()
         statusLog = L10n.t("log.host_streams_stopped")

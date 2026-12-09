@@ -182,6 +182,38 @@ public static class Win32Interop
         public RECT rcArea;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct CANDIDATEFORM
+    {
+        public uint dwIndex;
+        public uint dwStyle;
+        public POINT ptCurrentPos;
+        public RECT rcArea;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GUITHREADINFO
+    {
+        public uint cbSize;
+        public uint flags;
+        public IntPtr hwndActive;
+        public IntPtr hwndFocus;
+        public IntPtr hwndCapture;
+        public IntPtr hwndMenuOwner;
+        public IntPtr hwndMoveSize;
+        public IntPtr hwndCaret;
+        public RECT rcCaret;
+    }
+
+    [DllImport("user32.dll")]
+    internal static extern bool GetGUIThreadInfo(uint threadId, ref GUITHREADINFO info);
+
+    [DllImport("user32.dll")]
+    internal static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
+
+    [DllImport("user32.dll")]
+    internal static extern bool IsChild(IntPtr parent, IntPtr child);
+
     [DllImport("user32.dll")]
     internal static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
@@ -459,6 +491,9 @@ public static class Win32Interop
 
     [DllImport("imm32.dll")]
     internal static extern bool ImmSetCompositionWindow(IntPtr hIMC, ref COMPOSITIONFORM lpCompForm);
+
+    [DllImport("imm32.dll")]
+    internal static extern bool ImmSetCandidateWindow(IntPtr hIMC, ref CANDIDATEFORM candidateForm);
 
     // ========================================================================
     // Per-HWND Taskbar AppUserModelID (gives each ProxyWindow its own ungrouped Taskbar icon!)

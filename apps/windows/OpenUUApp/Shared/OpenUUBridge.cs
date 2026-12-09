@@ -515,6 +515,14 @@ public sealed unsafe class OpenUUBridge : IDisposable
         }
     }
 
+    public void SendTextCaret(uint windowId, System.Windows.Rect? rect)
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return;
+        var value = rect ?? new System.Windows.Rect(0, 0, 0, 0);
+        OpenUUNativeMethods.openuu_send_text_caret(_runtime, windowId, (float)value.X, (float)value.Y,
+            (float)value.Width, (float)value.Height, rect != null);
+    }
+
     public void RequestAppList()
     {
         if (_disposed || _runtime == IntPtr.Zero) return;

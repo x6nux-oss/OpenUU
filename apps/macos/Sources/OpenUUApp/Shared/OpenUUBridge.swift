@@ -108,6 +108,7 @@ struct ControlEventMessage: Codable, Sendable {
     let kind: String?
     let hotspot_x: Float?
     let hotspot_y: Float?
+    let visible: Bool?
     let content_hash: String?
     let clip_kind: Int32?
     let mime_type: String?
@@ -528,6 +529,12 @@ final class OpenUUBridge: @unchecked Sendable {
         kind.withCString { ptr in
             _ = openuu_send_cursor_update(runtime, ptr, nil, 0, 0, 0)
         }
+    }
+
+    func sendTextCaret(windowID: UInt32, rect: CGRect?) {
+        let value = rect ?? .zero
+        _ = openuu_send_text_caret(runtime, windowID, Float(value.minX), Float(value.minY),
+                                   Float(value.width), Float(value.height), rect != nil)
     }
 
     func sendWindowTopology(_ items: [WindowTopologyItem]) {

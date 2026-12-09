@@ -54,6 +54,7 @@ message ControlEnvelope {
     SelectDisplayRequest select_display = 66;
     DisplaySelectionResult display_selection_result = 67;
     DesktopAction desktop_action = 68;
+    TextCaretUpdate text_caret = 69;
   }
 }
 
@@ -333,6 +334,15 @@ message CursorUpdate {
   bytes png_data = 2;
   float hotspot_x = 3;
   float hotspot_y = 4;
+}
+
+message TextCaretUpdate {
+  uint32 window_id = 1;
+  float x = 2;
+  float y = 3;
+  float width = 4;
+  float height = 5;
+  bool visible = 6;
 }
 
 message Ping {

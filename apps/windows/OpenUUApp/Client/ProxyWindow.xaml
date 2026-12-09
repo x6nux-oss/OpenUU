@@ -33,6 +33,13 @@
                RenderOptions.BitmapScalingMode="HighQuality"
                IsHitTestVisible="False" />
 
+        <Canvas IsHitTestVisible="False">
+            <TextBox x:Name="ImeInputBox"
+                     Width="1" Height="20" Padding="0" BorderThickness="0"
+                     Opacity="0" Focusable="True"
+                     InputMethod.IsInputMethodEnabled="True" />
+        </Canvas>
+
         <!-- Placeholder shown briefly before first keyframe arrives -->
         <StackPanel x:Name="ConnectingPlaceholder"
                     VerticalAlignment="Center"

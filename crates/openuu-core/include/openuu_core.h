@@ -284,6 +284,9 @@ int32_t openuu_send_cursor_update(
     float hotspot_y
 );
 
+int32_t openuu_send_text_caret(OpenUURuntime *rt, uint32_t window_id, float x, float y,
+                              float width, float height, bool visible);
+
 /// Send active window topology list as JSON array (Host -> Client).
 /// Format: [{"window_id":123,"title":"WeChat","width":900,"height":600,"kind":0}]
 int32_t openuu_send_window_topology_json(

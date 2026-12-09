@@ -100,6 +100,7 @@ struct ParentToProxyWindowSpec: Codable, Sendable, Equatable {
     let isOverlayPreview: Bool
     let suggestedOriginX: Float
     let suggestedOriginY: Float
+    var scalePreferenceKey: String? = nil
 }
 
 struct ParentToProxyControl: Codable, Sendable {
@@ -109,6 +110,7 @@ struct ParentToProxyControl: Codable, Sendable {
         case closeWindow
         case focusWindows
         case cursorUpdate
+        case textCaret
         case setDebugHUD
         case setVideoPreferences
         case setClipboardSync
@@ -132,6 +134,7 @@ struct ParentToProxyControl: Codable, Sendable {
     var windowID: UInt32? = nil
     var targetPID: Int32? = nil
     var cursorKind: String? = nil
+    var caretRect: CGRect? = nil
     var boolValue: Bool? = nil
     var stringValue: String? = nil
     var secondBoolValue: Bool? = nil

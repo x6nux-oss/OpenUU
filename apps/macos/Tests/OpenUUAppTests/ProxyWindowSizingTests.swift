@@ -165,7 +165,10 @@ final class ProxyWindowSizingTests: XCTestCase {
 
         view.setCustomVideoScale(0.8)
         controller.syncRemoteFrameSize(windowID: 7, width: 900, height: 700)
-        try await Task.sleep(for: .milliseconds(1_600))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while view.bounds.size != CGSize(width: 360, height: 280), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         view.layoutSubtreeIfNeeded()
 
         XCTAssertEqual(sink.resizeCalls.count, 1)

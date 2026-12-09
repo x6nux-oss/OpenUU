@@ -1718,8 +1718,9 @@ final class MultiWindowCaptureManager {
             let anchorFrame = frameByID[anchorID] ?? frameByID[primaryID] ?? win.frame
             let inset = windowContentInsets[win.windowID] ?? .zero
             let size = windowCroppedSizes[win.windowID] ?? win.frame.size
-            let relX = isMain ? Float(0) : Float((win.frame.origin.x + inset.x) - anchorFrame.origin.x)
-            let relY = isMain ? Float(0) : Float((win.frame.origin.y + inset.y) - anchorFrame.origin.y)
+            let anchorInset = windowContentInsets[anchorID] ?? .zero
+            let relX = isMain ? Float(0) : Float((win.frame.origin.x + inset.x) - anchorFrame.origin.x - anchorInset.x)
+            let relY = isMain ? Float(0) : Float((win.frame.origin.y + inset.y) - anchorFrame.origin.y - anchorInset.y)
             let iconState = windowIconStates[win.windowID]
             let rawTitle = resolveOriginalTitle(for: win, appName: appName, dockTitle: iconState?.dockTitle)
             let windowIconB64: String? = isPopover ? nil : iconState?.iconB64

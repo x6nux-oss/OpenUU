@@ -269,6 +269,17 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                     if let kind = evt.kind {
                         self.broadcastToSessionProxies(ParentToProxyControl(kind: .cursorUpdate, cursorKind: kind))
                     }
+                case "text_caret":
+                    if let windowID = evt.window_id, let appKey = self.windowToDockKey[windowID] {
+                        let rect: CGRect?
+                        if evt.visible == true, let x = evt.x, let y = evt.y, let width = evt.width, let height = evt.height,
+                           x.isFinite, y.isFinite, width.isFinite, height.isFinite, width >= 0, height > 0 {
+                            rect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(width), height: CGFloat(height))
+                        } else { rect = nil }
+                        self.dockProxyManager.ipcServer.sendControl(
+                            ParentToProxyControl(kind: .textCaret, windowID: windowID, caretRect: rect), to: appKey
+                        )
+                    }
                 case "window_topology":
                     if let windows = evt.windows {
                         let summary = windows.map { "\($0.window_id)(k\($0.kind),\(Int($0.width))x\(Int($0.height)))" }.joined(separator: ",")
@@ -1084,7 +1095,9 @@ final class RemotePeerSession: ObservableObject, Identifiable {
             height: item.height,
             isOverlayPreview: isOverlayPreview,
             suggestedOriginX: 180 + hostOffset + winOffset,
-            suggestedOriginY: 220 - winOffset
+            suggestedOriginY: 220 - winOffset,
+            scalePreferenceKey: item.kind != 2 && !MultiWindowCaptureManager.isDesktopWindowID(item.window_id)
+                ? windowToBundleID[item.window_id].map { "\(id)|\($0)" } : nil
         )
         dockProxyManager.ipcServer.sendControl(
             ParentToProxyControl(kind: .windowTopologyItem, windowSpec: spec),

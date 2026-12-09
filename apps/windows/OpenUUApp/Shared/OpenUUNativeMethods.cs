@@ -241,6 +241,10 @@ internal static unsafe class OpenUUNativeMethods
     internal static extern int openuu_send_window_topology_json(IntPtr rt, byte* windowsJsonUtf8);
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_send_text_caret(IntPtr rt, uint windowId, float x, float y,
+        float width, float height, [MarshalAs(UnmanagedType.I1)] bool visible);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int openuu_send_resize_window(IntPtr rt, uint windowId, float width, float height);
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]

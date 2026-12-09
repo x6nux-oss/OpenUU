@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Windows.Automation;
+using System.Windows.Automation.Text;
 
 namespace OpenUU.Host;
 
@@ -19,6 +21,12 @@ public sealed class InputInjector : IDisposable
     private CancellationTokenSource? _restoreCursorCts;
     private bool _isRemoteButtonDown;
     private long _lastHoverTickMs;
+    private uint _hoveredWindowId;
+    private uint _caretWindowId;
+    private uint _lastCaretWindowId;
+    private System.Windows.Rect? _lastCaretRect;
+    private readonly System.Threading.Timer _caretTimer;
+    private int _caretPollActive;
     private long _lastUipiWarnTickMs;
     private long _lastSecureDesktopWarnTickMs;
     private long _lastDesktopSyncTickMs;
@@ -34,6 +42,7 @@ public sealed class InputInjector : IDisposable
 
     public Action<string>? OnDebugLog { get; set; }
     public Action<string>? OnCursorKindChanged { get; set; }
+    public Action<uint, System.Windows.Rect?>? OnTextCaretChanged { get; set; }
     public Action<uint>? OnNormalWindowInteracted { get; set; }
     public Action? OnRequestSas { get; set; }
 
@@ -47,6 +56,7 @@ public sealed class InputInjector : IDisposable
             Name = "OpenUU-InputWorker"
         };
         _workerThread.Start();
+        _caretTimer = new System.Threading.Timer(_ => PollTextCaret(), null, 120, 120);
     }
 
     public void HandleControlEvent(ControlEventMessage msg)
@@ -82,9 +92,101 @@ public sealed class InputInjector : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
         _restoreCursorCts?.Cancel();
+        if (_savedHostCursor is { } saved) Win32Interop.SetCursorPos(saved.X, saved.Y);
+        _disposed = true;
+        _caretTimer.Dispose();
         _queue.CompleteAdding();
+    }
+
+    public void ResetRemoteInput()
+    {
+        if (_disposed) return;
+        _queue.TryAdd(() =>
+        {
+            _hoveredWindowId = 0;
+            Volatile.Write(ref _caretWindowId, 0);
+            _isRemoteButtonDown = false;
+            ScheduleHostCursorRestore(0);
+        });
+    }
+
+    private void PollTextCaret()
+    {
+        if (_disposed || Interlocked.Exchange(ref _caretPollActive, 1) != 0) return;
+        try
+        {
+            uint windowId = Volatile.Read(ref _caretWindowId);
+            System.Windows.Rect? rect = null;
+            IntPtr hwnd = ResolveHwnd(windowId);
+            if (hwnd != IntPtr.Zero && Win32Interop.GetInputDesktopState(out _) == 0)
+            {
+                try { rect = ReadTextCaret(hwnd); }
+                catch { }
+            }
+            if (windowId != Volatile.Read(ref _caretWindowId) || _disposed) return;
+            if (_lastCaretWindowId != windowId)
+            {
+                if (_lastCaretWindowId != 0) OnTextCaretChanged?.Invoke(_lastCaretWindowId, null);
+                _lastCaretWindowId = windowId;
+                _lastCaretRect = null;
+            }
+            if (windowId != 0 && rect != _lastCaretRect)
+            {
+                _lastCaretRect = rect;
+                OnTextCaretChanged?.Invoke(windowId, rect);
+            }
+        }
+        finally { Volatile.Write(ref _caretPollActive, 0); }
+    }
+
+    private static System.Windows.Rect? ReadTextCaret(IntPtr hwnd)
+    {
+        uint threadId = Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
+        var info = new Win32Interop.GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<Win32Interop.GUITHREADINFO>() };
+        System.Windows.Rect? screenRect = null;
+        bool hasThreadInfo = Win32Interop.GetGUIThreadInfo(threadId, ref info);
+        if (hasThreadInfo && info.hwndFocus != IntPtr.Zero && info.hwndFocus != hwnd && !Win32Interop.IsChild(hwnd, info.hwndFocus))
+            return null;
+        if (hasThreadInfo && info.hwndCaret != IntPtr.Zero &&
+            (info.hwndCaret == hwnd || Win32Interop.IsChild(hwnd, info.hwndCaret)))
+        {
+            var origin = new Win32Interop.POINT { X = info.rcCaret.Left, Y = info.rcCaret.Top };
+            if (info.rcCaret.Height > 0 && Win32Interop.ClientToScreen(info.hwndCaret, ref origin))
+                screenRect = new System.Windows.Rect(origin.X, origin.Y, Math.Max(1, info.rcCaret.Width), info.rcCaret.Height);
+        }
+        if (screenRect == null)
+        {
+            var focused = AutomationElement.FocusedElement;
+            if (focused == null || focused.Current.ProcessId != pid || focused.Current.IsPassword ||
+                !focused.TryGetCurrentPattern(TextPattern.Pattern, out var pattern)) return null;
+            var selection = ((TextPattern)pattern).GetSelection();
+            if (selection.Length == 0) return null;
+            var caret = selection[0].Clone();
+            caret.MoveEndpointByRange(TextPatternRangeEndpoint.Start, caret, TextPatternRangeEndpoint.End);
+            var rectangles = caret.GetBoundingRectangles();
+            bool useRightEdge = false;
+            if (rectangles.Length == 0)
+            {
+                if (caret.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, 1) == 0)
+                {
+                    caret.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -1);
+                    useRightEdge = true;
+                }
+                rectangles = caret.GetBoundingRectangles();
+            }
+            if (rectangles.Length == 0) return null;
+            var textBounds = rectangles[0];
+            screenRect = new System.Windows.Rect(useRightEdge ? textBounds.Right : textBounds.Left, textBounds.Top, 1, textBounds.Height);
+        }
+        var bounds = Win32Interop.GetVisibleWindowBounds(hwnd);
+        var value = screenRect.Value;
+        if (!double.IsFinite(value.X) || !double.IsFinite(value.Y) || !double.IsFinite(value.Height) ||
+            value.Height <= 0 || value.X < bounds.Left - 2 || value.X > bounds.Right + 2 ||
+            value.Y < bounds.Top - 2 || value.Y > bounds.Bottom + 2) return null;
+        double scale = Win32Interop.GetDpiScale(hwnd);
+        return new System.Windows.Rect((value.X - bounds.Left) / scale, (value.Y - bounds.Top) / scale,
+                                       Math.Max(1, value.Width / scale), value.Height / scale);
     }
 
     private void WorkerLoop()
@@ -111,6 +213,16 @@ public sealed class InputInjector : IDisposable
         if (winId == MultiWindowCaptureManager.FullDesktopWindowId)
         {
             ProcessFullDesktopEvent(msg);
+            return;
+        }
+
+        if (msg.Type == "mouse" && msg.EventType == 4)
+        {
+            if (_hoveredWindowId == winId)
+            {
+                _hoveredWindowId = 0;
+                ScheduleHostCursorRestore(20);
+            }
             return;
         }
 
@@ -157,18 +269,14 @@ public sealed class InputInjector : IDisposable
 
         var bounds = Win32Interop.GetVisibleWindowBounds(hwnd);
         double dpiScale = Win32Interop.GetDpiScale(hwnd);
+        if (msg.Type is "key" or "text_commit" or "scroll" || (msg.Type == "mouse" && msg.EventType == 1))
+            Volatile.Write(ref _caretWindowId, winId);
 
         switch (msg.Type)
         {
             case "mouse":
             {
                 int type = msg.EventType ?? 0;
-                if (type == 4) // Cursor exited proxy window
-                {
-                    ScheduleHostCursorRestore(20);
-                    return;
-                }
-
                 int px = bounds.Left + (int)Math.Round((msg.X ?? 0f) * dpiScale);
                 int py = bounds.Top + (int)Math.Round((msg.Y ?? 0f) * dpiScale);
                 px = Math.Clamp(px, bounds.Left + 1, Math.Max(bounds.Left + 1, bounds.Right - 2));
@@ -176,15 +284,14 @@ public sealed class InputInjector : IDisposable
 
                 if (type == 0) // Hover move
                 {
+                    _hoveredWindowId = winId;
                     long nowMs = Environment.TickCount64;
                     if (nowMs - _lastHoverTickMs < 30) return;
                     _lastHoverTickMs = nowMs;
 
-                    if (!isPopup && (!HoverCursorSync || SilentMode))
-                        return;
-
+                    SaveHostCursorBeforeWarp();
                     SendMouseAbsolute(px, py, Win32Interop.MOUSEEVENTF_MOVE, 0);
-                    InspectAndEmitCursor();
+                    if (HoverCursorSync) InspectAndEmitCursor();
                     return;
                 }
 
@@ -489,11 +596,14 @@ public sealed class InputInjector : IDisposable
             try
             {
                 await Task.Delay(delayMs, ct);
-                if (!_isRemoteButtonDown && _savedHostCursor is { } saved)
+                if (!_disposed) _queue.TryAdd(() =>
                 {
-                    _savedHostCursor = null;
-                    Win32Interop.SetCursorPos(saved.X, saved.Y);
-                }
+                    if (!ct.IsCancellationRequested && !_isRemoteButtonDown && _hoveredWindowId == 0 && _savedHostCursor is { } saved)
+                    {
+                        _savedHostCursor = null;
+                        Win32Interop.SetCursorPos(saved.X, saved.Y);
+                    }
+                });
             }
             catch
             {
