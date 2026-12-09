@@ -47,9 +47,9 @@ final class SessionRecorder: @unchecked Sendable {
     }
 
     /// 追加一帧展示画面，可从任意线程调用。
-    func append(pixelBuffer: CVPixelBuffer, hostTime: TimeInterval) {
+    func append(_ frame: VideoDisplayRenderer.DisplayedFrame, hostTime: TimeInterval) {
         queue.async { [weak self] in
-            self?.appendLocked(pixelBuffer: pixelBuffer, hostTime: hostTime)
+            self?.appendLocked(pixelBuffer: frame.pixelBuffer, hostTime: hostTime)
         }
     }
 

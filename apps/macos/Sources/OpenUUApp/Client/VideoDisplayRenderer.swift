@@ -155,6 +155,11 @@ final class FastVideoRouter: @unchecked Sendable {
 /// - Smoothly micro-paces Wi-Fi / QUIC packet bursts across consecutive VSync intervals (`+12ms` spacing, capped at `38ms` max lead)
 ///   so burst frames are never overwritten before VSync by `DisplayImmediately`.
 final class VideoDisplayRenderer: @unchecked Sendable {
+    /// 持有一帧已展示的画面，截图和录像只读取像素。
+    struct DisplayedFrame: @unchecked Sendable {
+        let pixelBuffer: CVPixelBuffer
+    }
+
     let displayLayer = AVSampleBufferDisplayLayer()
     private nonisolated(unsafe) var sbRenderer: AVSampleBufferVideoRenderer?
     private nonisolated(unsafe) var controlTimebase: CMTimebase?
@@ -239,15 +244,13 @@ final class VideoDisplayRenderer: @unchecked Sendable {
 
     /// Copies the frame currently presented by the VideoToolbox renderer for local screenshot actions.
     func makeSnapshotImage() async -> CGImage? {
-        guard let pixelBuffer = await copyDisplayedPixelBuffer() else { return nil }
-        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        guard let frame = await copyDisplayedFrame() else { return nil }
+        let image = CIImage(cvPixelBuffer: frame.pixelBuffer)
         let context = CIContext(options: [.useSoftwareRenderer: false])
         return context.createCGImage(image, from: image.extent)
     }
 
-    /// 返回渲染器当前展示的像素缓冲（已持有）。
-    /// 会话录像使用它录制用户实际看到的画面。
-    func copyDisplayedPixelBuffer() async -> CVPixelBuffer? {
+    func copyDisplayedFrame() async -> DisplayedFrame? {
         await withCheckedContinuation { continuation in
             renderQueue.async {
                 guard #available(macOS 14.4, *),
@@ -255,7 +258,7 @@ final class VideoDisplayRenderer: @unchecked Sendable {
                     continuation.resume(returning: nil)
                     return
                 }
-                continuation.resume(returning: pixelBuffer)
+                continuation.resume(returning: DisplayedFrame(pixelBuffer: pixelBuffer))
             }
         }
     }

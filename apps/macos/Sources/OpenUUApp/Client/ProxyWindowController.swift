@@ -706,11 +706,12 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         isSamplingRecordingFrame = true
         let hostTime = ProcessInfo.processInfo.systemUptime
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionRecorder === recorder else { return }
+            let frame = await self.renderer.copyDisplayedFrame()
+            guard self.sessionRecorder === recorder else { return }
             self.isSamplingRecordingFrame = false
-            guard self.isRecording, self.sessionRecorder === recorder else { return }
-            guard let pixelBuffer = await self.renderer.copyDisplayedPixelBuffer() else { return }
-            recorder.append(pixelBuffer: pixelBuffer, hostTime: hostTime)
+            guard self.isRecording, let frame else { return }
+            recorder.append(frame, hostTime: hostTime)
         }
     }
 
