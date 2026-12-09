@@ -866,7 +866,11 @@ public sealed class AppState : ObservableBase, IDisposable
                         MaxBitrateKbps: (int)(evt.MaxBitrateKbps ?? 0),
                         PreferHevc: (evt.PreferHevc ?? false) && !hevcUnsupported,
                         HevcUnsupported: hevcUnsupported,
-                        PreferredCodec: evt.PreferredCodec ?? 0
+                        PreferredCodec: evt.PreferredCodec ?? 0,
+                        SupportsVp9: evt.SupportsVp9 ?? false,
+                        SupportsVp8: evt.SupportsVp8 ?? false,
+                        SupportsAv1: evt.SupportsAv1 ?? false,
+                        Prefer444: evt.Prefer444 ?? false
                     );
                     System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
                     {
@@ -1080,6 +1084,7 @@ public sealed class AppState : ObservableBase, IDisposable
             DesktopSessionChat.Capability(DesktopSessionAction.BlockLocalInput);
         if (CaptureManager.PrivacyCaptureSupported)
             capabilities |= DesktopSessionChat.Capability(DesktopSessionAction.Privacy);
+        capabilities |= SoftwareVideoCodecs.HostCapabilities;
         HostBridge.SendDesktopAction(DesktopSessionAction.Capabilities, capabilities: capabilities);
     }
 

@@ -960,7 +960,7 @@ private struct ActiveSessionQuickPanel: View {
                 .frame(width: 120)
                 .help(L10n.t("session.video_quality"))
                 .disabled(!session.phase.isConnected)
-                if SoftwareVideoCodecEnvironment.isAvailable {
+                if SoftwareVideoCodecEnvironment.isAvailable || SoftwareVideoCodecEnvironment.isAvailable(.av1) {
                     Toggle("4:4:4", isOn: Binding(
                         get: { session.prefersChroma444 },
                         set: { session.setPrefersChroma444($0) }

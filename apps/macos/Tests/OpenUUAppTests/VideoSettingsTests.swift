@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import XCTest
 @testable import OpenUUApp
 
@@ -41,7 +42,7 @@ final class VideoSettingsTests: XCTestCase {
             XCTAssertEqual(engine.effectiveEncodeDimensions(for: size).w, expectedWidth)
         }
         engine.hiDPIDownsamplingEnabled = true
-        XCTAssertEqual(engine.effectiveEncodeDimensions(for: size).w, 1920)
+        XCTAssertEqual(engine.effectiveEncodeDimensions(for: size).w, 3840)
         engine.hiDPIDownsamplingEnabled = false
 
         engine.hostVideoQuality = .hd
@@ -114,18 +115,22 @@ final class VideoSettingsTests: XCTestCase {
         XCTAssertEqual(capture.h, 2700)
     }
 
-    func testOneKVirtualDisplayCapturesFourKAndEncodesOneK() {
+    func testSingleWindowOnHiDPIVirtualDisplayPreservesNativePixels() {
         let engine = ScreenCaptureEngine()
         engine.usesVirtualDisplayHiDPI = true
+        engine.hiDPIDownsamplingEnabled = true
         engine.hostVideoQuality = .original
         let size = CGSize(width: 1920, height: 1080)
 
         let encoding = engine.effectiveEncodeDimensions(for: size)
         let capture = engine.effectiveCaptureDimensions(for: size, encoding: encoding)
-        XCTAssertEqual(encoding.w, 1920)
-        XCTAssertEqual(encoding.h, 1080)
+        XCTAssertEqual(encoding.w, 3840)
+        XCTAssertEqual(encoding.h, 2160)
         XCTAssertEqual(capture.w, 3840)
         XCTAssertEqual(capture.h, 2160)
+
+        engine.hostVideoQuality = .auto
+        XCTAssertEqual(engine.effectiveEncodeDimensions(for: size).w, 3840)
 
         engine.hostVideoQuality = .hd
         let cappedEncoding = engine.effectiveEncodeDimensions(for: size)
@@ -136,11 +141,60 @@ final class VideoSettingsTests: XCTestCase {
         XCTAssertEqual(nativeCapture.h, 2160)
     }
 
+    func testOriginalSingleWindowPreservesRetinaPixelsWithSupersamplingEnabled() {
+        let engine = ScreenCaptureEngine()
+        engine.hiDPIDownsamplingEnabled = true
+        engine.dynamicResolutionEnabled = false
+        engine.hostVideoQuality = .original
+        let size = CGSize(width: 1202, height: 750)
+        XCTAssertEqual(engine.effectiveEncodeDimensions(for: size).w, 2404)
+        XCTAssertEqual(engine.effectiveEncodeDimensions(for: size).h, 1500)
+
+        engine.hostVideoQuality = .hd
+        engine.clientQuality.mode = .original
+        XCTAssertEqual(engine.effectiveEncodeDimensions(for: size).w, 1280)
+    }
+
     func testRemovedRawQualityMigratesToOriginal() {
         XCTAssertEqual(HostVideoQuality.allCases.map(\.rawValue), [
             "auto", "standard", "hd", "superHD", "bluRay", "original",
         ])
         XCTAssertEqual(AppState.migratedHostVideoQuality("raw"), .original)
         XCTAssertNil(AppState.migratedHostVideoQuality("unknown"))
+    }
+
+    func testOriginalDesktopPreservesNativeHiDPIPixelsBeforeEncoding() {
+        let engine = ScreenCaptureEngine()
+        engine.isDesktopCapture = true
+        engine.usesVirtualDisplayHiDPI = true
+        engine.hiDPIDownsamplingEnabled = true
+        engine.hostVideoQuality = .original
+        engine.clientQuality.mode = .original
+        let size = CGSize(width: 1920, height: 1080)
+
+        let encoding = engine.effectiveEncodeDimensions(for: size)
+        XCTAssertEqual(encoding.w, 3840)
+        XCTAssertEqual(encoding.h, 2160)
+        XCTAssertEqual(engine.capturePixelFormat, kCVPixelFormatType_32BGRA)
+
+        engine.hostVideoQuality = .auto
+        engine.clientQuality.mode = .auto
+        XCTAssertEqual(engine.effectiveEncodeDimensions(for: size).w, 3840)
+
+        engine.hostVideoQuality = .superHD
+        engine.clientQuality.mode = .balanced
+        XCTAssertEqual(engine.effectiveEncodeDimensions(for: size).w, 1920)
+        XCTAssertEqual(engine.effectiveCaptureDimensions(for: size, encoding: (1920, 1080)).w, 3840)
+    }
+
+    func testQualityCapsKeepNativeRGBCaptureForFilteredDownsampling() {
+        let engine = ScreenCaptureEngine()
+        engine.hostVideoQuality = .hd
+        let size = CGSize(width: 1920, height: 1080)
+        let encoding = engine.effectiveEncodeDimensions(for: size)
+        XCTAssertEqual(encoding.w, 1280)
+        XCTAssertEqual(engine.effectiveCaptureDimensions(for: size, encoding: encoding).w, 3840)
+        XCTAssertEqual(engine.effectiveCaptureDimensions(for: size, encoding: encoding).h, 2160)
+        XCTAssertEqual(engine.capturePixelFormat, kCVPixelFormatType_32BGRA)
     }
 }

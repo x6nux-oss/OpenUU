@@ -4,7 +4,7 @@ import Foundation
 import SwiftUI
 
 enum AppVersion {
-    static let fallback = "0.8.3"
+    static let fallback = "0.9.0"
     /// Non-empty prerelease identifier (e.g. `"exp.1"`, `"beta.1"`) marks a Beta build and shows the BETA tag.
     /// Leave empty (`""`) on stable releases.
     static let prereleaseTag = ""

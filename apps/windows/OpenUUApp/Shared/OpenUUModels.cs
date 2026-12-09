@@ -385,6 +385,18 @@ public sealed class ControlEventMessage
     [JsonPropertyName("preferred_codec")]
     public uint? PreferredCodec { get; set; }
 
+    [JsonPropertyName("supports_vp8")]
+    public bool? SupportsVp8 { get; set; }
+
+    [JsonPropertyName("supports_vp9")]
+    public bool? SupportsVp9 { get; set; }
+
+    [JsonPropertyName("supports_av1")]
+    public bool? SupportsAv1 { get; set; }
+
+    [JsonPropertyName("prefer_444")]
+    public bool? Prefer444 { get; set; }
+
     [JsonPropertyName("action_kind")]
     public DesktopSessionAction? ActionKind { get; set; }
 

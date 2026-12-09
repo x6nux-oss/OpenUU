@@ -170,10 +170,10 @@ APK 通过 GitHub Releases 分发而不是应用商店，系统询问时请允�
 - **多路直连竞速。** 同一局域网内自动发现设备。跨公网时同时竞速 **局域网 QUIC → 公网 IPv6 / 端口映射 → P2P 打洞（网页端为 WebRTC P2P）→ 加密中继**。局域网地址直接从系统网卡读取，开着 Clash、Surge 等 TUN / VPN 代理也不会被遮住。
 - **手机与平板操控。** 窗口独立远程模式下，右键菜单和弹出层也会在原位显示。新开的子窗口自动获得焦点，横屏时有标签栏可以切换（`×` 只关闭对应的远端窗口）。支持适应 / 铺满、直接触控或虚拟触控板、`1×–5×` 捏合缩放，以及发送照片和文件。
 - **跨系统快捷键。** macOS 与 Windows 之间自动映射 `Ctrl` 与 `⌘ Command`。
-- **macOS 虚拟副屏分辨率。** 1K、2K、4K 档使用各自原始像素分辨率。独立的 **4K HiDPI** 型号固定为 `3840×2160` 像素，由 macOS 原生提供 `1920×1080` 逻辑桌面。被控服务运行期间切换档位自动生效。HiDPI 窗口按原始像素采集，通过 Lanczos 滤波缩至逻辑尺寸后编码。
+- **macOS 虚拟副屏分辨率。** 1K、2K、4K 档使用各自原始像素分辨率。独立的 **4K HiDPI** 型号固定为 `3840×2160` 像素，由 macOS 原生提供 `1920×1080` 逻辑桌面。被控服务运行期间切换档位自动生效。该副屏上的单窗口保留原生像素进行编码，显示缩放和输入映射使用逻辑坐标；画质和网络限制需要降低输出分辨率时使用 Lanczos 滤波。
 - **桌面端串流控制。** macOS 被控端可在「安全与画质」设置最高画质，以及最高 120 FPS 或无上限的帧率。码率上限可输入 1–120 Mbps，`0` 为自动。实际码率取决于画质档位、画面尺寸和网络状况。macOS 和 Windows 控制端默认自动，可在会话中切换画质。
-- **macOS 自适应串流。** 根据每个窗口的发送积压与接收端反馈，在拥塞时调整码率、帧率和分辨率，并在恢复后逐步提高。静止画面通过有限次数补刷改善最终清晰度。连接支持 VP9 的 Mac 被控端时，macOS 和 Windows 控制端支持软件 VP9 回退，可在会话中开启 **真彩（4:4:4）** 来保留彩色文字细节。VP9 会增加 CPU 占用，实际帧率可能下降。
-- **macOS HiDPI 超采样推流。** 开启「HiDPI 超采样推流」后，单窗口按 Retina 原生 2× 像素采集，由被控端缩至 1× 逻辑尺寸后编码。普通 1× 显示器可配合 **4K HiDPI** 虚拟副屏使用。开启该设置时全桌面输出最高 1080p。画质档位和网络状况可进一步降低输出分辨率。
+- **五种桌面视频编码。** macOS 和 Windows 的被控端与控制端均支持 H.264、H.265/HEVC、VP8、VP9 和 AV1，可在会话中切换双方共同支持的编码。VP9 和 AV1 支持 **真彩（4:4:4）**，VP8 使用 4:2:0。软件编码会占用 CPU，实际帧率可能下降。编码库缺失或编解码失败时回退至兼容格式，旧客户端沿用已协商的格式。
+- **自适应串流与 HiDPI 采集。** 根据每个窗口的发送积压和接收端反馈调整码率、帧率及分辨率，并有限次补刷静止画面。普通窗口和全桌面先采集 BGRA，再缩放或转换色度。**4K HiDPI** 虚拟副屏上的单窗口以及「原画」档保留原生像素，例如 `1202×750 pt` 的 Retina 窗口可按 `2404×1500` 编码；其他单窗口可开启超采样，经 Lanczos 滤波缩至逻辑尺寸。全桌面「原画」和内网「自动」保留原生 HiDPI 像素，4K HiDPI 虚拟副屏最高输出 3840×2160，仍遵守更低的画质与网络限制。降低桌面输出分辨率时先对 RGB 滤波缩放，保留边缘和彩色文字细节。
 - **画面监控。** macOS 和 Windows 控制端单行显示帧率、码率、编码、分辨率与解码耗时，可在「安全与画质」里选择上下边缘的六个位置。
 - **远程窗口工具栏。** 将鼠标移至窗口边缘可打开工具栏，使用仅查看、截图、录像、本地缩放和窗口尺寸、快捷键、鼠标设置与会话剪贴板开关。也可手动向远程窗口发送剪贴板文字或文件。
 - **单窗口自定义缩放。** 优先保留控制端窗口大小，按比例调整远端窗口。远端无法达到目标尺寸时，控制端按远端实际尺寸和所选比例调整窗口，画面填满内容区。缩放设置按远端设备和应用保存。
@@ -245,7 +245,7 @@ open ./build/OpenUU.app
 
 本地构建时，先将 `OPENUU_CODESIGN_IDENTITY` 设为钥匙串中同一签名身份的名称或指纹，再运行脚本。
 
-macOS 构建脚本会编译并静态链接固定版本的 `libvpx`，以 macOS 14 为最低目标，提供软件 VP9。首次构建需要联网。可用 `OPENUU_LIBVPX_PREFIX` 指向已有安装，其中须包含 `include/vpx`、`lib/libvpx.a`、`LICENSE` 和 `PATENTS`。直接运行 `swift build` 时，若找不到该库则禁用 VP9，仍保留硬件 H.264 / HEVC。应用运行时无需安装 FFmpeg。
+macOS 构建脚本会编译并静态链接固定版本的 `libvpx`（VP8/VP9）和 `libaom`（AV1），以 macOS 14 为最低目标。首次构建需要联网和 CMake。可用 `OPENUU_LIBVPX_PREFIX`、`OPENUU_LIBAOM_PREFIX` 指向已有静态安装，其中须包含对应的头文件、静态库、`LICENSE` 和 `PATENTS`。直接使用 Swift 构建时，先运行 `bash scripts/build-libaom-macos.sh`，包配置会自动查找固定版本的构建产物。缺少相应库时禁用该软件编码，仍保留硬件 H.264 / HEVC。应用运行时无需安装 FFmpeg。
 
 **Windows 控制端 & 被控端**
 ```powershell
@@ -255,7 +255,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
 # 便携版压缩包：               .\build\OpenUU-Windows-x64.zip
 ```
 
-Windows 本地构建需要 VP9 支持时，用 vcpkg 安装 `libvpx:x64-windows-static`，并在 x64 Visual Studio 开发者命令提示符中运行构建脚本。若 vcpkg 未安装在 `C:\vcpkg`，需设置 `VCPKG_INSTALLATION_ROOT`。GitHub 发布包包含解码器。
+Windows 本地构建需要 VP8/VP9/AV1 支持时，用 vcpkg 安装 `libvpx:x64-windows-static` 和 `aom:x64-windows-static`，并在 x64 Visual Studio 开发者命令提示符中运行构建脚本。若 vcpkg 未安装在 `C:\vcpkg`，需设置 `VCPKG_INSTALLATION_ROOT`。GitHub 发布包包含编码器、解码器和许可声明。
 
 **Android 控制端 & 被控端**
 ```bash
@@ -282,7 +282,7 @@ Windows 本地构建需要 VP9 支持时，用 vcpkg 安装 `libvpx:x64-windows-
 - `crates/openuu-web`：WebAssembly（`wasm32-unknown-unknown`）网页端内核（`iroh`、`rustls-rustcrypto`、RFC 9001 QUIC 加密、Protobuf 编解码）
 - `crates/openuu-coord`：9 位设备码信令服务
 - `crates/openuu-cli`：连通性测试与调试命令行工具
-- `proto/openuu.proto`：跨平台 Protobuf v3 控制协议（H.264 / HEVC）
+- `proto/openuu.proto`：跨平台 Protobuf v3 控制协议与视频编码能力协商
 - `apps/macos`：macOS 应用（SwiftUI + AppKit + ScreenCaptureKit + VideoToolbox）
 - `apps/windows`：Windows 应用（.NET 8 WPF + Win32/DWM + DXGI + Media Foundation）
 - `apps/ios`：iOS / iPadOS 应用（SwiftUI + UIKit + VideoToolbox）

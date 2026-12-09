@@ -55,6 +55,7 @@ cache_ready() {
     && grep -qx "sha256=$SHA256" "$marker" \
     && grep -qx "arch=$ARCH" "$marker" \
     && grep -qx "deployment_target=$DEPLOYMENT_TARGET" "$marker" \
+    && grep -qx 'vp8=1' "$marker" \
     && lipo_info="$(lipo -info "$PREFIX/lib/libvpx.a" 2>/dev/null)" \
     && [[ "$lipo_info" == *"architecture: $ARCH"* ]]
 }
@@ -93,7 +94,7 @@ log "building libvpx $VERSION ($ARCH, deployment target $DEPLOYMENT_TARGET)"
     --disable-tools \
     --disable-docs \
     --disable-unit-tests \
-    --disable-vp8 \
+    --enable-vp8 \
     --enable-vp9 \
     --enable-vp9-highbitdepth \
     --disable-postproc \
@@ -122,6 +123,7 @@ sha256=$SHA256
 arch=$ARCH
 target=$TARGET
 deployment_target=$DEPLOYMENT_TARGET
+vp8=1
 EOF
 
 rm -rf "$WORK_DIR"

@@ -524,11 +524,12 @@ final class RemotePeerSession: ObservableObject, Identifiable {
         case .setVideoPreferences:
             guard phase.isConnected, let windowID = msg.windowID, windowToDockKey[windowID] == appKey else { return }
             if let quality = msg.streamQuality { setStreamQuality(quality) }
-            if let prefer444 = msg.prefersChroma444, SoftwareVideoCodecEnvironment.isAvailable {
+            if let prefer444 = msg.prefersChroma444,
+               SoftwareVideoCodecEnvironment.isAvailable || SoftwareVideoCodecEnvironment.isAvailable(.av1) {
                 setPrefersChroma444(prefer444)
             }
-            if let codec = msg.preferredCodec, [UInt32(0), 1, 2, 4].contains(codec),
-               codec != 4 || SoftwareVideoCodecEnvironment.isAvailable {
+            if let codec = msg.preferredCodec, [UInt32(0), 1, 2, 3, 4, 5].contains(codec),
+               SoftwareVideoCodec(rawValue: UInt8(clamping: codec)).map({ SoftwareVideoCodecEnvironment.isAvailable($0) }) ?? true {
                 preferredCodec = codec
                 sendVideoPreferences()
             }

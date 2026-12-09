@@ -120,7 +120,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     private volatile bool _videoFeedbackEnabled;
     private volatile bool _disposed;
     private bool _hevcDecoderUnsupported;
-    private bool _vp9DecoderUnsupported;
+    private readonly HashSet<byte> _unsupportedSoftwareCodecs = new();
     public string StatusMessage
     {
         get => _statusMessage;
@@ -224,13 +224,16 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
 
     private bool _prefersChroma444;
     public bool PrefersChroma444 => _prefersChroma444;
-    public bool SupportsVp9 => !_vp9DecoderUnsupported && VideoDisplayRenderer.ProbeVp9DecoderSupported();
+    public bool SupportsVp9 => SupportsSoftwareCodec(4);
+    public bool SupportsSoftwareCodec(byte codec) => !_unsupportedSoftwareCodecs.Contains(codec) && SoftwareVideoCodecs.IsAvailable(codec);
+    public bool RemoteSupportsSoftwareCodec(byte codec) => (_desktopCapabilities & SoftwareVideoCodecs.Capability(codec)) != 0;
     public bool SupportsHevc => !_hevcDecoderUnsupported;
     public uint PreferredCodec { get; private set; }
 
     public void SetPreferredCodec(uint codec)
     {
-        if (codec is not (0 or 1 or 2 or 4) || (codec == 2 && !SupportsHevc) || (codec == 4 && !SupportsVp9)) return;
+        if (codec is not (0 or 1 or 2 or 3 or 4 or 5) || (codec == 2 && !SupportsHevc) ||
+            SoftwareVideoCodecs.IsSoftware((byte)codec) && (!SupportsSoftwareCodec((byte)codec) || !RemoteSupportsSoftwareCodec((byte)codec))) return;
         PreferredCodec = codec;
         if (IsConnected) SendVideoPreferences();
     }
@@ -415,16 +418,16 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
             });
         };
 
-        VideoRouter.OnVp9Unsupported = windowId =>
+        VideoRouter.OnSoftwareCodecUnsupported = (windowId, codec) =>
         {
             System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
             {
-                if (_disposed || !IsConnected || _vp9DecoderUnsupported) return;
-                _vp9DecoderUnsupported = true;
+                if (_disposed || !IsConnected || !_unsupportedSoftwareCodecs.Add(codec)) return;
+                if (PreferredCodec == codec) PreferredCodec = 0;
                 SendVideoPreferences();
                 if (windowId != 0)
                     Bridge.RequestKeyframe(windowId);
-                OnStatusLog?.Invoke($"[{Alias}] {L10n.T("video.vp9_missing")}");
+                OnStatusLog?.Invoke($"[{Alias}] {SoftwareVideoCodecs.Name(codec)} decode failed; switched to a compatible codec");
                 OnPropertyChanged(nameof(SupportsVp9));
                 OnStateMutated?.Invoke();
                 foreach (var win in _proxyWindows.Values)
@@ -757,7 +760,9 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
             hevcUnsupported: _hevcDecoderUnsupported,
             supportsVp9: SupportsVp9,
             prefer444: _prefersChroma444,
-            preferredCodec: PreferredCodec == 2 && !SupportsHevc || PreferredCodec == 4 && !SupportsVp9 ? 0u : PreferredCodec
+            preferredCodec: PreferredCodec == 2 && !SupportsHevc ? 0u : PreferredCodec,
+            supportsVp8: SupportsSoftwareCodec(3),
+            supportsAv1: SupportsSoftwareCodec(5)
         );
     }
 
@@ -770,7 +775,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         PreferredCodec = 0;
         StreamQuality = ClientStreamQualityMode.Auto;
         _hevcDecoderUnsupported = false;
-        _vp9DecoderUnsupported = false;
+        _unsupportedSoftwareCodecs.Clear();
         ErrorMessage = "";
         StatusMessage = L10n.F("sess.connecting_to", DeviceCodeFormatter.FormatInput(Target));
         LinkBadge = L10n.T("sess.handshaking");

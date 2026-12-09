@@ -39,7 +39,9 @@ impl TryFrom<u8> for StreamType {
 pub enum VideoCodec {
     H264 = 1,
     Hevc = 2,
+    Vp8 = 3,
     Vp9 = 4,
+    Av1 = 5,
 }
 
 impl TryFrom<u8> for VideoCodec {
@@ -49,7 +51,9 @@ impl TryFrom<u8> for VideoCodec {
         match value {
             1 => Ok(Self::H264),
             2 => Ok(Self::Hevc),
+            3 => Ok(Self::Vp8),
             4 => Ok(Self::Vp9),
+            5 => Ok(Self::Av1),
             other => Err(OpenUUError::Protocol(format!("unknown video codec: {other}"))),
         }
     }
@@ -204,7 +208,48 @@ pub fn decode_control_payload(bytes: &[u8]) -> Result<pb::ControlEnvelope> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn all_desktop_video_codecs_are_accepted() {
+        for value in [1, 2, 3, 4, 5] {
+            let codec = super::VideoCodec::try_from(value).unwrap();
+            let frame = VideoFrame {
+                codec,
+                flags: VIDEO_FLAG_KEYFRAME,
+                window_id: 7,
+                timestamp_us: 1,
+                width: 3840,
+                height: 2160,
+                payload: Bytes::from_static(b"frame"),
+            };
+            let encoded = frame.encode_frame();
+            let (decoded, flags, window_id, _, width, height, length) =
+                VideoFrame::decode_header(&encoded).unwrap();
+            assert_eq!(decoded as u8, value);
+            assert_eq!(
+                (flags, window_id, width, height, length),
+                (1, 7, 3840, 2160, 5)
+            );
+        }
+        assert!(super::VideoCodec::try_from(255).is_err());
+    }
+
     use super::*;
+
+    #[test]
+    fn stream_quality_negotiates_new_codecs_without_enabling_them_for_old_clients() {
+        let legacy = pb::StreamQualityRequest::decode(&[0x08, 0x05, 0x28, 0x01][..]).unwrap();
+        assert!(!legacy.supports_vp8 && !legacy.supports_vp9 && !legacy.supports_av1);
+        let request = pb::StreamQualityRequest {
+            supports_vp8: true,
+            supports_vp9: true,
+            supports_av1: true,
+            prefer_444: true,
+            preferred_codec: 5,
+            ..Default::default()
+        };
+        let decoded = pb::StreamQualityRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, request);
+    }
 
     #[test]
     fn roundtrip_video_frame() {

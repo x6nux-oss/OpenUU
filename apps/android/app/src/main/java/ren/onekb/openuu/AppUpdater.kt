@@ -112,7 +112,7 @@ class AppUpdater(
         const val PRERELEASE_TAG = ""
 
         val currentVersion: String
-            get() = BuildConfig.VERSION_NAME.ifBlank { "0.8.3" }
+            get() = BuildConfig.VERSION_NAME.ifBlank { "0.9.0" }
 
         val isBeta: Boolean
             get() = buildTag.isNotEmpty() || currentVersion.contains('-')

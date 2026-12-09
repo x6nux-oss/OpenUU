@@ -332,7 +332,11 @@ public sealed class ServiceHostWorker : IDisposable
                         MaxBitrateKbps: (int)(evt.MaxBitrateKbps ?? 0),
                         PreferHevc: (evt.PreferHevc ?? false) && !hevcUnsupported,
                         HevcUnsupported: hevcUnsupported,
-                        PreferredCodec: evt.PreferredCodec ?? 0
+                        PreferredCodec: evt.PreferredCodec ?? 0,
+                        SupportsVp9: evt.SupportsVp9 ?? false,
+                        SupportsVp8: evt.SupportsVp8 ?? false,
+                        SupportsAv1: evt.SupportsAv1 ?? false,
+                        Prefer444: evt.Prefer444 ?? false
                     );
                     _dispatcher.BeginInvoke(() => _captureManager.ClientQuality = cfg);
                     break;
@@ -611,6 +615,7 @@ public sealed class ServiceHostWorker : IDisposable
             if (_captureManager.PrivacyCaptureSupported)
                 capabilities |= DesktopSessionChat.Capability(DesktopSessionAction.Privacy);
         }
+        capabilities |= SoftwareVideoCodecs.HostCapabilities;
         _hostBridge.SendDesktopAction(DesktopSessionAction.Capabilities, capabilities: capabilities);
     }
 

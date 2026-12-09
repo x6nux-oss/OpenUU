@@ -158,7 +158,9 @@ message StreamQualityRequest {
   bool hevc_unsupported = 6;   // true = client cannot decode HEVC; Host must lock encoder to H.264
   bool supports_vp9 = 7;       // client can decode VP9
   bool prefer_444 = 8;         // client prefers 4:4:4 chroma when both ends support it
-  uint32 preferred_codec = 9;  // 0=Auto, 1=H.264, 2=HEVC, 4=VP9
+  uint32 preferred_codec = 9;  // 0=Auto, 1=H.264, 2=HEVC, 3=VP8, 4=VP9, 5=AV1
+  bool supports_vp8 = 10;
+  bool supports_av1 = 11;
 }
 
 // Receiver -> Host, at most once every ~2 seconds per window.

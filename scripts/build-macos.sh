@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "0.8.3")"
-APP_BUILD="803"
+APP_VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION" 2>/dev/null || echo "0.9.0")"
+APP_BUILD="900"
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:$PATH"
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/openuu-clang-cache}"
 
@@ -33,6 +33,16 @@ if [ ! -f "$OPENUU_LIBVPX_PREFIX/LICENSE" ] || [ ! -f "$OPENUU_LIBVPX_PREFIX/PAT
 fi
 
 echo "==> 2/4 Building openuu-core (Rust release staticlib)..."
+if [ -z "${OPENUU_LIBAOM_PREFIX:-}" ]; then
+  OPENUU_LIBAOM_PREFIX="$(bash "$ROOT_DIR/scripts/build-libaom-macos.sh")"
+  export OPENUU_LIBAOM_PREFIX
+fi
+for required in lib/libaom.a include/aom/aom_encoder.h LICENSE PATENTS; do
+  if [ ! -f "$OPENUU_LIBAOM_PREFIX/$required" ]; then
+    echo "error: libaom file missing: $OPENUU_LIBAOM_PREFIX/$required" >&2
+    exit 1
+  fi
+done
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p openuu-core --release --offline
 
 echo "==> 3/4 Building OpenUUApp (macOS Swift release)..."
@@ -61,6 +71,8 @@ mkdir -p "$APP_DIR/Contents/MacOS" \
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/OpenUU"
 cp "$OPENUU_LIBVPX_PREFIX/LICENSE" "$APP_DIR/Contents/Resources/libvpx-LICENSE.txt"
 cp "$OPENUU_LIBVPX_PREFIX/PATENTS" "$APP_DIR/Contents/Resources/libvpx-PATENTS.txt"
+cp "$OPENUU_LIBAOM_PREFIX/LICENSE" "$APP_DIR/Contents/Resources/libaom-LICENSE.txt"
+cp "$OPENUU_LIBAOM_PREFIX/PATENTS" "$APP_DIR/Contents/Resources/libaom-PATENTS.txt"
 if [ -f "$ROOT_DIR/apps/macos/Resources/AppIcon.icns" ]; then
   cp "$ROOT_DIR/apps/macos/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi

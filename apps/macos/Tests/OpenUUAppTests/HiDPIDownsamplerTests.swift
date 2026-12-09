@@ -51,6 +51,31 @@ final class HiDPIDownsamplerTests: XCTestCase {
         XCTAssertNil(downsampler.resize(source, width: 32, height: 32))
     }
 
+    func testBGRADiagonalEdgesAreAntialiasedWhenReduced() throws {
+        let source = try makeBuffer(width: 128, height: 128, format: kCVPixelFormatType_32BGRA)
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(source, []), kCVReturnSuccess)
+        let pixels = try XCTUnwrap(CVPixelBufferGetBaseAddress(source)).assumingMemoryBound(to: UInt8.self)
+        for row in 0..<128 {
+            for column in 0..<128 {
+                let offset = row * CVPixelBufferGetBytesPerRow(source) + column * 4
+                let value: UInt8 = column >= row ? 255 : 0
+                pixels[offset] = value
+                pixels[offset + 1] = value
+                pixels[offset + 2] = value
+                pixels[offset + 3] = 255
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(source, [])
+        var downsampler = HiDPIDownsampler()
+        let reduced = try XCTUnwrap(downsampler.resize(source, width: 64, height: 64))
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(reduced, .readOnly), kCVReturnSuccess)
+        defer { CVPixelBufferUnlockBaseAddress(reduced, .readOnly) }
+        let output = try XCTUnwrap(CVPixelBufferGetBaseAddress(reduced)).assumingMemoryBound(to: UInt8.self)
+        let edge = output[32 * CVPixelBufferGetBytesPerRow(reduced) + 32 * 4]
+        XCTAssertGreaterThan(edge, 10)
+        XCTAssertLessThan(edge, 245)
+    }
+
     private func makeBuffer(width: Int, height: Int, format: OSType) throws -> CVPixelBuffer {
         var buffer: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(nil, width, height, format, nil, &buffer), kCVReturnSuccess)

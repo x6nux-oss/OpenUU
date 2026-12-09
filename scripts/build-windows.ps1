@@ -97,10 +97,11 @@ else {
     throw "No C++17 compiler found (install LLVM-MinGW or Visual Studio Build Tools)."
 }
 
-Write-Host "==> 3/6 Building openuu_win_vp9.dll (optional software VP9 decoder)..."
+Write-Host "==> 3/6 Building openuu_win_vp9.dll (VP8 / VP9 / AV1 software codecs)..."
 $vp9DllOut = Join-Path $nativeOutDir "openuu_win_vp9.dll"
 if (Test-Path $vp9DllOut) { Remove-Item -Force $vp9DllOut }
 $vp9Src = Join-Path $RootDir "apps\macos\Sources\COpenUUVPX\openuu_vpx.c"
+$videoSrc = Join-Path $RootDir "apps\macos\Sources\COpenUUVPX\openuu_video.c"
 $vp9Include = Join-Path $RootDir "apps\macos\Sources\COpenUUVPX\include"
 $vp9Def = Join-Path $RootDir "apps\windows\native\openuu_win_vp9.def"
 $requireVp9 = $env:OPENUU_REQUIRE_VP9 -eq "1"
@@ -110,25 +111,29 @@ $vcpkgInstalled = Join-Path $vcpkgRoot "installed\x64-windows-static"
 $vpxInclude = Join-Path $vcpkgInstalled "include"
 $vpxLib = Get-ChildItem -LiteralPath (Join-Path $vcpkgInstalled "lib") -Filter "vpx*.lib" -ErrorAction SilentlyContinue |
     Select-Object -First 1
+$aomLib = Get-ChildItem -LiteralPath (Join-Path $vcpkgInstalled "lib") -Filter "*aom*.lib" -ErrorAction SilentlyContinue |
+    Select-Object -First 1
 $msvcCl = Get-Command "cl.exe" -ErrorAction SilentlyContinue
 $vp9Built = $false
 
-if ($msvcCl -and $vpxLib -and (Test-Path (Join-Path $vpxInclude "vpx\vpx_decoder.h"))) {
+if ($msvcCl -and $vpxLib -and $aomLib -and (Test-Path (Join-Path $vpxInclude "vpx\vpx_decoder.h")) -and
+    (Test-Path (Join-Path $vpxInclude "aom\aom_encoder.h"))) {
     $vp9WorkDir = Join-Path $RootDir "build\vp9-win-x64"
     if (Test-Path $vp9WorkDir) { Remove-Item -Recurse -Force $vp9WorkDir }
     New-Item -ItemType Directory -Force -Path $vp9WorkDir | Out-Null
     Push-Location $vp9WorkDir
     try {
-        & $msvcCl.Source /nologo /O2 /std:c11 /MT /LD /DOPENUU_HAS_VPX `
+        & $msvcCl.Source /nologo /O2 /std:c11 /MT /LD /DOPENUU_HAS_VPX /DOPENUU_HAS_AOM `
             "/I$vp9Include" "/I$vpxInclude" `
-            $vp9Src "/Fe:$vp9DllOut" /link "/DEF:$vp9Def" $vpxLib.FullName
+            $vp9Src $videoSrc "/Fe:$vp9DllOut" /link "/DEF:$vp9Def" $vpxLib.FullName $aomLib.FullName
         if ($LASTEXITCODE -ne 0) { throw "MSVC VP9 DLL build failed with exit code $LASTEXITCODE" }
         $linker = Get-Command "link.exe" -ErrorAction SilentlyContinue
         if ($linker) {
             $exports = & $linker.Source /dump /exports $vp9DllOut
             if ($LASTEXITCODE -ne 0) { throw "Could not inspect openuu_win_vp9.dll exports." }
             $exportText = $exports -join "`n"
-            foreach ($symbol in @("openuu_vpx_available", "openuu_vpx_decoder_create", "openuu_win_vp9_decode_bgra", "openuu_vpx_decoder_destroy")) {
+            foreach ($symbol in @("openuu_video_codec_available", "openuu_video_encoder_create", "openuu_video_encoder_encode_bgra",
+                "openuu_video_encoder_destroy", "openuu_video_decoder_create", "openuu_video_decoder_decode_bgra", "openuu_video_decoder_destroy")) {
                 if ($exportText -notmatch "\b$symbol\b") { throw "openuu_win_vp9.dll is missing export $symbol." }
             }
             $dependencies = & $linker.Source /dump /dependents $vp9DllOut
@@ -146,15 +151,15 @@ if ($msvcCl -and $vpxLib -and (Test-Path (Join-Path $vpxInclude "vpx\vpx_decoder
 
 if (-not $vp9Built) {
     if ($requireVp9) {
-        throw "VP9 DLL is required but libvpx x64-windows-static or MSVC cl.exe is unavailable."
+        throw "Software codecs are required but libvpx/aom x64-windows-static or MSVC cl.exe is unavailable."
     }
-    Write-Warning "Skipping openuu_win_vp9.dll (install libvpx:x64-windows-static and run from an MSVC environment)."
+    Write-Warning "Skipping software codecs (install libvpx:x64-windows-static and aom:x64-windows-static, and run from an MSVC environment)."
 }
 
 $csprojPath = Join-Path $RootDir "apps\windows\OpenUUApp\OpenUUApp.csproj"
 [xml]$csprojXml = Get-Content $csprojPath -Encoding UTF8
 $appVersion = ($csprojXml.Project.PropertyGroup.Version | Select-Object -First 1)
-if (-not $appVersion) { $appVersion = "0.8.3" }
+if (-not $appVersion) { $appVersion = "0.9.0" }
 
 function Test-PublishDirLocked([string]$Dir) {
     if (-not (Test-Path $Dir)) { return $false }
@@ -212,6 +217,7 @@ if ($vp9Built) {
     Copy-Item -Force (Join-Path $nativeOutDir "openuu_win_vp9.dll") (Join-Path $publishDir "openuu_win_vp9.dll")
     $vpxCopyright = Join-Path $vcpkgInstalled "share\libvpx\copyright"
     Copy-Item -Force $vpxCopyright (Join-Path $publishDir "libvpx-copyright.txt")
+    Copy-Item -Force (Join-Path $vcpkgInstalled "share\aom\copyright") (Join-Path $publishDir "libaom-copyright.txt")
     Copy-Item -Force (Join-Path $RootDir "apps\windows\native\libvpx-PATENTS.txt") (Join-Path $publishDir "libvpx-PATENTS.txt")
 }
 

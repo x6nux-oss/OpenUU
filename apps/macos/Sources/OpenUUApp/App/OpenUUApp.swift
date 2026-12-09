@@ -519,7 +519,9 @@ final class AppState: ObservableObject {
                     hevcUnsupported: hevcUnsupported,
                     supportsVP9: evt.supports_vp9 ?? false,
                     prefer444: evt.prefer_444 ?? false,
-                    preferredCodec: evt.preferred_codec ?? 0
+                    preferredCodec: evt.preferred_codec ?? 0,
+                    supportsVP8: evt.supports_vp8 ?? false,
+                    supportsAV1: evt.supports_av1 ?? false
                 )
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
@@ -1639,6 +1641,8 @@ final class AppState: ObservableObject {
             var capabilities = DesktopSessionAction.chat.capability | DesktopSessionAction.restart.capability
                 | DesktopSessionAction.voice.capability | DesktopSessionAction.switchSides.capability
             if SoftwareVideoCodecEnvironment.isAvailable { capabilities |= DesktopSessionAction.vp9Capability }
+            if SoftwareVideoCodecEnvironment.isAvailable(.vp8) { capabilities |= DesktopSessionAction.vp8Capability }
+            if SoftwareVideoCodecEnvironment.isAvailable(.av1) { capabilities |= DesktopSessionAction.av1Capability }
             if AXIsProcessTrusted() {
                 capabilities |= DesktopSessionAction.lock.capability | DesktopSessionAction.lockOnDisconnect.capability
                     | DesktopSessionAction.blockLocalInput.capability | DesktopSessionAction.privacy.capability

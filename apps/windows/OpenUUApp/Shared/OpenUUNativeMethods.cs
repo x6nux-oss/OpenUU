@@ -163,7 +163,7 @@ internal static unsafe class OpenUUNativeMethods
     );
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int openuu_send_stream_quality_with_preference(
+    internal static extern int openuu_send_stream_quality_with_capabilities(
         IntPtr rt,
         uint qualityMode,
         uint maxLongEdge,
@@ -173,7 +173,9 @@ internal static unsafe class OpenUUNativeMethods
         [MarshalAs(UnmanagedType.I1)] bool hevcUnsupported,
         [MarshalAs(UnmanagedType.I1)] bool supportsVp9,
         [MarshalAs(UnmanagedType.I1)] bool prefer444,
-        uint preferredCodec
+        uint preferredCodec,
+        [MarshalAs(UnmanagedType.I1)] bool supportsVp8,
+        [MarshalAs(UnmanagedType.I1)] bool supportsAv1
     );
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
@@ -505,4 +507,40 @@ internal static unsafe class OpenUUNativeMethods
     [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     internal static extern void openuu_vpx_decoder_destroy(IntPtr decoder);
+
+    [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool openuu_video_codec_available(byte codec);
+
+    [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    internal static extern IntPtr openuu_video_encoder_create(byte codec, int width, int height, int fps, int bitrateKbps,
+        [MarshalAs(UnmanagedType.I1)] bool chroma444);
+
+    [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool openuu_video_encoder_encode_bgra(IntPtr encoder, byte* input, nuint inputLength,
+        long pts, [MarshalAs(UnmanagedType.I1)] bool forceKeyframe, out IntPtr output, out nuint outputLength,
+        [MarshalAs(UnmanagedType.I1)] out bool keyframe);
+
+    [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    internal static extern void openuu_video_encoder_destroy(IntPtr encoder);
+
+    [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    internal static extern IntPtr openuu_video_decoder_create(byte codec, int width, int height,
+        [MarshalAs(UnmanagedType.I1)] bool chroma444);
+
+    [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool openuu_video_decoder_decode_bgra(IntPtr decoder, [In] byte[] input, nuint inputLength,
+        [Out] byte[] output, nuint outputLength);
+
+    [DllImport(Vp9Dll, CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    internal static extern void openuu_video_decoder_destroy(IntPtr decoder);
 }

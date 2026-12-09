@@ -695,6 +695,8 @@ enum ControlEventJson {
         prefer_hevc: bool,
         hevc_unsupported: bool,
         supports_vp9: bool,
+        supports_vp8: bool,
+        supports_av1: bool,
         prefer_444: bool,
         preferred_codec: u32,
     },
@@ -880,6 +882,8 @@ fn envelope_to_json(env: &pb::ControlEnvelope) -> String {
             prefer_hevc: sq.prefer_hevc,
             hevc_unsupported: sq.hevc_unsupported,
             supports_vp9: sq.supports_vp9,
+            supports_vp8: sq.supports_vp8,
+            supports_av1: sq.supports_av1,
             prefer_444: sq.prefer_444,
             preferred_codec: sq.preferred_codec,
         },
@@ -3682,6 +3686,8 @@ pub unsafe extern "C" fn openuu_send_stream_quality(
             prefer_hevc: prefer_hevc && !hevc_unsupported,
             hevc_unsupported,
             supports_vp9: false,
+            supports_vp8: false,
+            supports_av1: false,
             prefer_444: false,
             preferred_codec: 0,
         }),
@@ -3713,6 +3719,8 @@ pub unsafe extern "C" fn openuu_send_stream_quality_with_codecs(
             prefer_hevc: prefer_hevc && !hevc_unsupported,
             hevc_unsupported,
             supports_vp9,
+            supports_vp8: false,
+            supports_av1: false,
             prefer_444: prefer_444 && supports_vp9,
             preferred_codec: 0,
         }),
@@ -3732,6 +3740,37 @@ pub unsafe extern "C" fn openuu_send_stream_quality_with_preference(
     prefer_444: bool,
     preferred_codec: u32,
 ) -> i32 {
+    openuu_send_stream_quality_with_capabilities(
+        rt,
+        quality_mode,
+        max_long_edge,
+        max_fps,
+        max_bitrate_kbps,
+        prefer_hevc,
+        hevc_unsupported,
+        supports_vp9,
+        prefer_444,
+        preferred_codec,
+        false,
+        false,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_send_stream_quality_with_capabilities(
+    rt: *mut OpenUURuntime,
+    quality_mode: u32,
+    max_long_edge: u32,
+    max_fps: u32,
+    max_bitrate_kbps: u32,
+    prefer_hevc: bool,
+    hevc_unsupported: bool,
+    supports_vp9: bool,
+    prefer_444: bool,
+    preferred_codec: u32,
+    supports_vp8: bool,
+    supports_av1: bool,
+) -> i32 {
     if rt.is_null() {
         return -1;
     }
@@ -3745,7 +3784,9 @@ pub unsafe extern "C" fn openuu_send_stream_quality_with_preference(
             prefer_hevc: prefer_hevc && !hevc_unsupported,
             hevc_unsupported,
             supports_vp9,
-            prefer_444: prefer_444 && supports_vp9,
+            supports_vp8,
+            supports_av1,
+            prefer_444: prefer_444 && (supports_vp9 || supports_av1),
             preferred_codec,
         }),
     )

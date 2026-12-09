@@ -34,9 +34,9 @@ let wasmModulePromise = null;
 export async function ensureWasmLoaded() {
   if (!wasmModulePromise) {
     wasmModulePromise = (async () => {
-      const mod = await import("./pkg/openuu_web.js?v=0.8.3");
+      const mod = await import("./pkg/openuu_web.js?v=0.9.0");
       await mod.default({
-        module_or_path: new URL("./pkg/openuu_web_bg.wasm?v=0.8.3", import.meta.url),
+        module_or_path: new URL("./pkg/openuu_web_bg.wasm?v=0.9.0", import.meta.url),
       });
       return mod;
     })();

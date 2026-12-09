@@ -131,6 +131,8 @@ struct ControlEventMessage: Codable, Sendable {
     let prefer_hevc: Bool?
     let hevc_unsupported: Bool?
     let supports_vp9: Bool?
+    let supports_vp8: Bool?
+    let supports_av1: Bool?
     let prefer_444: Bool?
     let preferred_codec: UInt32?
     let topology: HostDisplayTopology?
@@ -404,7 +406,7 @@ final class OpenUUBridge: @unchecked Sendable {
         preferredCodec: UInt32 = 0
     ) {
         let supportsVP9 = SoftwareVideoCodecEnvironment.isAvailable
-        _ = openuu_send_stream_quality_with_preference(
+        _ = openuu_send_stream_quality_with_capabilities(
             runtime,
             qualityMode,
             maxLongEdge,
@@ -413,8 +415,10 @@ final class OpenUUBridge: @unchecked Sendable {
             preferHEVC && !hevcUnsupported,
             hevcUnsupported,
             supportsVP9,
-            supportsVP9 && prefer444,
-            preferredCodec
+            prefer444,
+            preferredCodec,
+            SoftwareVideoCodecEnvironment.isAvailable(.vp8),
+            SoftwareVideoCodecEnvironment.isAvailable(.av1)
         )
     }
 

@@ -334,11 +334,13 @@ public sealed unsafe class OpenUUBridge : IDisposable
         bool hevcUnsupported = false,
         bool supportsVp9 = false,
         bool prefer444 = false,
-        uint preferredCodec = 0
+        uint preferredCodec = 0,
+        bool supportsVp8 = false,
+        bool supportsAv1 = false
     )
     {
         if (_disposed || _runtime == IntPtr.Zero) return;
-        OpenUUNativeMethods.openuu_send_stream_quality_with_preference(
+        OpenUUNativeMethods.openuu_send_stream_quality_with_capabilities(
             _runtime,
             qualityMode,
             maxLongEdge,
@@ -347,8 +349,10 @@ public sealed unsafe class OpenUUBridge : IDisposable
             preferHevc && !hevcUnsupported,
             hevcUnsupported,
             supportsVp9,
-            prefer444 && supportsVp9,
-            preferredCodec
+            prefer444 && (supportsVp9 || supportsAv1),
+            preferredCodec,
+            supportsVp8,
+            supportsAv1
         );
     }
 

@@ -31,6 +31,59 @@ final class SoftwareVideoCodecTests: XCTestCase {
         try roundTrip(chroma: .yuv420)
     }
 
+    func testVP8RoundTrip() throws {
+        try roundTrip(chroma: .yuv420, codec: .vp8)
+    }
+
+    func testAV1FourTwoZeroRoundTrip() throws {
+        try roundTrip(chroma: .yuv420, codec: .av1)
+    }
+
+    func testAV1FourFourFourRoundTrip() throws {
+        try roundTrip(chroma: .yuv444, codec: .av1)
+    }
+
+    func testWindowsSoftwareCodecsEncodeAndDecodeBGRA() throws {
+        let width: Int32 = 64
+        let height: Int32 = 64
+        var source = [UInt8](repeating: 0, count: Int(width * height * 4))
+        for offset in stride(from: 0, to: source.count, by: 4) {
+            source[offset] = 192
+            source[offset + 1] = 96
+            source[offset + 2] = 72
+            source[offset + 3] = 255
+        }
+        for codec in SoftwareVideoCodec.allCases {
+            XCTAssertTrue(SoftwareVideoCodecEnvironment.isAvailable(codec), codec.name)
+            for chroma in (codec == .vp8 ? [SoftwareVideoChroma.yuv420] : [.yuv420, .yuv444]) {
+                let encoder = try XCTUnwrap(openuu_video_encoder_create(codec.rawValue, width, height, 30, 3_000, chroma.is444))
+                defer { openuu_video_encoder_destroy(encoder) }
+                var output: UnsafePointer<UInt8>?
+                var outputSize = 0
+                var keyframe = false
+                XCTAssertTrue(openuu_video_encoder_encode_bgra(encoder, &source, source.count, 0, true, &output, &outputSize, &keyframe))
+                XCTAssertTrue(keyframe)
+                let data = Data(bytes: try XCTUnwrap(output), count: outputSize)
+                let payload = try XCTUnwrap(SoftwareVP9Wire.payload(width: Int(width), height: Int(height), bitstream: data, chroma: chroma))
+                let decoder = try XCTUnwrap(openuu_video_decoder_create(codec.rawValue, width, height, chroma.is444))
+                defer { openuu_video_decoder_destroy(decoder) }
+                var decoded = [UInt8](repeating: 0, count: source.count)
+                let decodedSize = decoded.count
+                XCTAssertTrue(payload.withUnsafeBytes { bytes in
+                    openuu_video_decoder_decode_bgra(decoder, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, &decoded, decodedSize)
+                }, "\(codec.name) \(chroma)")
+                XCTAssertEqual(Double(decoded[0]), 192, accuracy: 8, codec.name)
+                XCTAssertEqual(Double(decoded[1]), 96, accuracy: 8, codec.name)
+                XCTAssertEqual(Double(decoded[2]), 72, accuracy: 8, codec.name)
+                XCTAssertEqual(decoded[3], 255)
+                XCTAssertFalse(openuu_video_decoder_decode(decoder, [0, 1, 2], 3, &decoded, decodedSize))
+                XCTAssertTrue(openuu_video_encoder_set_bitrate(encoder, 6_000))
+            }
+        }
+        XCTAssertNil(openuu_video_encoder_create(3, width, height, 30, 3_000, true))
+        XCTAssertNil(openuu_video_decoder_create(255, width, height, false))
+    }
+
     func testWindowsVP9DecoderPreservesFullRangeBGRA() throws {
         guard SoftwareVideoCodecEnvironment.isAvailable else {
             throw XCTSkip("libvpx is not linked")
@@ -111,9 +164,9 @@ final class SoftwareVideoCodecTests: XCTestCase {
         XCTAssertNotNil(decoder.decode(data: frame.bitstream, presentationTimeUS: 0, isKeyframe: true))
     }
 
-    private func roundTrip(chroma: SoftwareVideoChroma) throws {
-        guard SoftwareVideoCodecEnvironment.isAvailable else {
-            throw XCTSkip("libvpx is not linked")
+    private func roundTrip(chroma: SoftwareVideoChroma, codec: SoftwareVideoCodec = .vp9) throws {
+        guard SoftwareVideoCodecEnvironment.isAvailable(codec) else {
+            throw XCTSkip("\(codec.name) is not linked")
         }
         let width = 64
         let height = 64
@@ -124,10 +177,12 @@ final class SoftwareVideoCodecTests: XCTestCase {
                 height: height,
                 fps: 30,
                 bitrateKbps: 1_200,
-                chroma: chroma
+                chroma: chroma,
+                codec: codec
             )
         )
         var packet: Data?
+        var frames: [SoftwareEncodedFrame] = []
         for index in 0..<3 {
             let encoded = encoder.encode(
                 pixelBuffer: source,
@@ -138,10 +193,11 @@ final class SoftwareVideoCodecTests: XCTestCase {
                 XCTAssertEqual(encoded?.isKeyframe, true)
                 packet = encoded?.data
             }
+            frames.append(try XCTUnwrap(encoded))
         }
         let first = try XCTUnwrap(packet)
 
-        let decoder = try SoftwareVideoDecoder(width: width, height: height, chroma: chroma)
+        let decoder = try SoftwareVideoDecoder(width: width, height: height, chroma: chroma, codec: codec)
         let decoded = try XCTUnwrap(decoder.decode(
             data: first,
             presentationTimeUS: 0,
@@ -157,6 +213,10 @@ final class SoftwareVideoCodecTests: XCTestCase {
         let pixelBuffer = try XCTUnwrap(decoded.makePixelBuffer())
         let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
         XCTAssertGreaterThanOrEqual(uvStride, chroma.is444 ? width * 2 : width)
+
+        for frame in frames.dropFirst() {
+            XCTAssertNotNil(decoder.decode(data: frame.data, presentationTimeUS: frame.presentationTimeUS, isKeyframe: frame.isKeyframe))
+        }
 
         encoder.stop()
         decoder.stop()

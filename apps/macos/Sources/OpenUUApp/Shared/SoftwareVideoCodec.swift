@@ -19,6 +19,21 @@ enum SoftwareVideoCodecError: Error {
 
 enum SoftwareVideoCodecEnvironment {
     static var isAvailable: Bool { openuu_vpx_available() }
+    static func isAvailable(_ codec: SoftwareVideoCodec) -> Bool { openuu_video_codec_available(codec.rawValue) }
+}
+
+enum SoftwareVideoCodec: UInt8, CaseIterable, Sendable {
+    case vp8 = 3
+    case vp9 = 4
+    case av1 = 5
+
+    var name: String {
+        switch self {
+        case .vp8: "VP8"
+        case .vp9: "VP9"
+        case .av1: "AV1"
+        }
+    }
 }
 
 /// Wire format for the optional VP9 lane:
@@ -134,6 +149,7 @@ final class SoftwareVideoEncoder: @unchecked Sendable {
         let fps: Int
         let bitrateKbps: Int
         let chroma: SoftwareVideoChroma
+        var codec: SoftwareVideoCodec = .vp9
     }
 
     private let configuration: Configuration
@@ -147,10 +163,12 @@ final class SoftwareVideoEncoder: @unchecked Sendable {
               configuration.fps > 0, configuration.bitrateKbps > 0 else {
             throw SoftwareVideoCodecError.invalidConfiguration
         }
-        guard SoftwareVideoCodecEnvironment.isAvailable else {
+        guard SoftwareVideoCodecEnvironment.isAvailable(configuration.codec),
+              configuration.codec != .vp8 || !configuration.chroma.is444 else {
             throw SoftwareVideoCodecError.codecUnavailable
         }
-        guard let created = openuu_vpx_encoder_create(
+        guard let created = openuu_video_encoder_create(
+            configuration.codec.rawValue,
             Int32(configuration.width),
             Int32(configuration.height),
             Int32(configuration.fps),
@@ -184,7 +202,7 @@ final class SoftwareVideoEncoder: @unchecked Sendable {
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                 return false
             }
-            return openuu_vpx_encoder_encode(
+            return openuu_video_encoder_encode(
                 encoder,
                 base,
                 frame.count,
@@ -211,7 +229,7 @@ final class SoftwareVideoEncoder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !closed, let encoder, kbps > 0 else { return false }
-        return openuu_vpx_encoder_set_bitrate(encoder, Int32(kbps))
+        return openuu_video_encoder_set_bitrate(encoder, Int32(kbps))
     }
 
     func stop() {
@@ -225,7 +243,7 @@ final class SoftwareVideoEncoder: @unchecked Sendable {
         encoder = nil
         lock.unlock()
         if let old {
-            openuu_vpx_encoder_destroy(old)
+            openuu_video_encoder_destroy(old)
         }
     }
 
@@ -242,14 +260,15 @@ final class SoftwareVideoDecoder: @unchecked Sendable {
     private var decoder: OpaquePointer?
     private var closed = false
 
-    init(width: Int, height: Int, chroma: SoftwareVideoChroma) throws {
+    init(width: Int, height: Int, chroma: SoftwareVideoChroma, codec: SoftwareVideoCodec = .vp9) throws {
         guard width >= 2, height >= 2, width % 2 == 0, height % 2 == 0 else {
             throw SoftwareVideoCodecError.invalidConfiguration
         }
-        guard SoftwareVideoCodecEnvironment.isAvailable else {
+        guard SoftwareVideoCodecEnvironment.isAvailable(codec), codec != .vp8 || !chroma.is444 else {
             throw SoftwareVideoCodecError.codecUnavailable
         }
-        guard let created = openuu_vpx_decoder_create(
+        guard let created = openuu_video_decoder_create(
+            codec.rawValue,
             Int32(width),
             Int32(height),
             chroma.is444
@@ -278,7 +297,7 @@ final class SoftwareVideoDecoder: @unchecked Sendable {
                 return false
             }
             return output.withUnsafeMutableBufferPointer { dst in
-                openuu_vpx_decoder_decode(
+                openuu_video_decoder_decode(
                     decoder,
                     base,
                     data.count,
@@ -307,7 +326,7 @@ final class SoftwareVideoDecoder: @unchecked Sendable {
         decoder = nil
         lock.unlock()
         if let old {
-            openuu_vpx_decoder_destroy(old)
+            openuu_video_decoder_destroy(old)
         }
     }
 

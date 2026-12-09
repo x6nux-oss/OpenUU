@@ -179,7 +179,7 @@ final class VideoDisplayRenderer: @unchecked Sendable {
     private var onVideoRecovery: (@Sendable () -> Void)?
     private var lastRecoveryRequestNS: UInt64 = 0
     private var softwareDecoder: SoftwareVideoDecoder?
-    private var softwareFormat: (width: Int, height: Int, chroma: SoftwareVideoChroma)?
+    private var softwareFormat: (width: Int, height: Int, chroma: SoftwareVideoChroma, codec: UInt8)?
     private var feedbackStartNS: UInt64 = 0
     private var feedbackFirstArrivalNS: UInt64 = 0
     private var feedbackFrames: UInt32 = 0
@@ -276,7 +276,7 @@ final class VideoDisplayRenderer: @unchecked Sendable {
             let nowNS = DispatchTime.now().uptimeNanoseconds
             self.collectFeedback(packet: packet, nowNS: nowNS)
             defer { self.reportFeedbackIfDue(nowNS: nowNS, arrivalNS: packet.receivedAtNS) }
-            if packet.codec == SoftwareVP9Wire.codecID {
+            if SoftwareVideoCodec(rawValue: packet.codec) != nil {
                 if !self.processVP9(packet) {
                     self.feedbackSkipped += 1
                     if nowNS - self.lastRecoveryRequestNS >= 1_000_000_000 {
@@ -320,12 +320,13 @@ final class VideoDisplayRenderer: @unchecked Sendable {
         let keyframe = (packet.flags & 1) != 0
         guard let frame = SoftwareVP9Wire.parse(payload: packet.data, flags: packet.flags) else { return false }
         if softwareDecoder == nil || softwareFormat?.width != frame.width || softwareFormat?.height != frame.height
-            || softwareFormat?.chroma != frame.chroma {
-            guard keyframe, let decoder = try? SoftwareVideoDecoder(width: frame.width, height: frame.height, chroma: frame.chroma) else {
+            || softwareFormat?.chroma != frame.chroma || softwareFormat?.codec != packet.codec {
+            guard keyframe, let codec = SoftwareVideoCodec(rawValue: packet.codec),
+                  let decoder = try? SoftwareVideoDecoder(width: frame.width, height: frame.height, chroma: frame.chroma, codec: codec) else {
                 return false
             }
             softwareDecoder = decoder
-            softwareFormat = (frame.width, frame.height, frame.chroma)
+            softwareFormat = (frame.width, frame.height, frame.chroma, packet.codec)
             sbRenderer?.flush()
         }
         guard let decoded = softwareDecoder?.decode(data: frame.bitstream, presentationTimeUS: packet.timestampUS, isKeyframe: keyframe),
@@ -641,9 +642,8 @@ final class VideoDisplayRenderer: @unchecked Sendable {
         let scale = Double(encW) / Double(logW)
 
         let snapshot = VideoStreamTelemetry(
-            codecName: packet.codec == SoftwareVP9Wire.codecID
-                ? ((packet.flags & SoftwareVP9Wire.flag444) != 0 ? "VP9 4:4:4" : "VP9")
-                : (packet.codec == 2 ? "HEVC" : "H.264"),
+            codecName: SoftwareVideoCodec(rawValue: packet.codec).map { $0.name + ((packet.flags & SoftwareVP9Wire.flag444) != 0 ? " 4:4:4" : "") }
+                ?? (packet.codec == 2 ? "HEVC" : "H.264"),
             fps: fps,
             hostFPS: hostFPS,
             maxGapMs: maxGapMsInWindow,

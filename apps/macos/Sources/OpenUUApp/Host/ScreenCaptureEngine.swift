@@ -68,6 +68,16 @@ struct ClientStreamQualityConfig: Sendable, Equatable {
     var supportsVP9: Bool = false
     var prefer444: Bool = false
     var preferredCodec: UInt32 = 0
+    var supportsVP8: Bool = false
+    var supportsAV1: Bool = false
+
+    func supports(_ codec: SoftwareVideoCodec) -> Bool {
+        switch codec {
+        case .vp8: supportsVP8
+        case .vp9: supportsVP9
+        case .av1: supportsAV1
+        }
+    }
 
     static let `default` = ClientStreamQualityConfig()
 }
@@ -256,6 +266,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     private var compressionSession: VTCompressionSession?
     private var softwareEncoder: SoftwareVideoEncoder?
     private var softwareChroma: SoftwareVideoChroma?
+    private var softwareCodec: SoftwareVideoCodec?
     private var softwareFallback = false
     private var softwareUnavailable = false
     private var lastSoftwarePTS: UInt64 = 0
@@ -278,7 +289,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
                                             scaleFactor: CGFloat, excludeInputHUDs: Bool)?
     private var currentFPS: Int = 60
     private var lastTrackedSize: CGSize = .zero
-    private var isDesktopCapture = false
+    var isDesktopCapture = false
     private var isFloatingPopover: Bool = false
     private var isNativeMenuPopover: Bool = false
     private var hasDetectedAlphaTrim: Bool = false
@@ -311,8 +322,11 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
 
     var onEncodedFrame: ((_ codec: UInt8, _ flags: UInt8, _ windowID: UInt32, _ ptsUS: UInt64, _ width: UInt16, _ height: UInt16, _ data: Data) -> Bool)?
 
-    private var canUseVP9: Bool {
-        clientQuality.supportsVP9 && SoftwareVideoCodecEnvironment.isAvailable && !isFloatingPopover && !softwareUnavailable
+    private var fallbackSoftwareCodec: SoftwareVideoCodec? {
+        guard !isFloatingPopover, !softwareUnavailable else { return nil }
+        return [SoftwareVideoCodec.vp9, .av1, .vp8].first {
+            clientQuality.supports($0) && SoftwareVideoCodecEnvironment.isAvailable($0)
+        }
     }
 
     private func withPrivacyLock<T>(_ body: () -> T) -> T {
@@ -322,10 +336,20 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     private var requestedSoftwareChroma: SoftwareVideoChroma? {
-        guard canUseVP9 else { return nil }
-        if clientQuality.preferredCodec == 1 || clientQuality.preferredCodec == 2 { return nil }
-        if clientQuality.prefer444 { return .yuv444 }
-        return softwareFallback || clientQuality.preferredCodec == 4 ? .yuv420 : nil
+        guard let codec = requestedSoftwareCodec else { return nil }
+        return clientQuality.prefer444 && codec != .vp8 ? .yuv444 : .yuv420
+    }
+
+    private var requestedSoftwareCodec: SoftwareVideoCodec? {
+        guard !isFloatingPopover, !softwareUnavailable else { return nil }
+        if let codec = SoftwareVideoCodec(rawValue: UInt8(clamping: clientQuality.preferredCodec)) {
+            return clientQuality.supports(codec) && SoftwareVideoCodecEnvironment.isAvailable(codec) ? codec : nil
+        }
+        guard clientQuality.preferredCodec == 0, softwareFallback || clientQuality.prefer444 else { return nil }
+        return [SoftwareVideoCodec.vp9, .av1, .vp8].first {
+            clientQuality.supports($0) && SoftwareVideoCodecEnvironment.isAvailable($0) &&
+                (!clientQuality.prefer444 || $0 != .vp8)
+        }
     }
 
     private var wantsHEVC: Bool {
@@ -334,8 +358,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             clientQuality.mode == .smooth || clientQuality.mode == .low
     }
 
-    private var needsBGRACapture: Bool {
-        (isFloatingPopover && !isNativeMenuPopover) || softwareChroma == .yuv444
+    var capturePixelFormat: OSType {
+        !isFloatingPopover || !isNativeMenuPopover ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
     }
 
     private var backingScale: CGFloat {
@@ -347,7 +371,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     func effectiveCaptureDimensions(for logicalSize: CGSize, encoding: (w: Int, h: Int)) -> (w: Int, h: Int) {
-        guard usesHiDPISupersampling else { return encoding }
+        guard !isFloatingPopover else { return encoding }
         return Self.ensureMinimumEncodeDimensions(
             width: Int((logicalSize.width * backingScale).rounded()),
             height: Int((logicalSize.height * backingScale).rounded()),
@@ -356,8 +380,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     private func applyCapturePixelFormat(_ config: SCStreamConfiguration) {
-        config.pixelFormat = needsBGRACapture ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-        Self.applyCanonicalSRGBStreamConfig(config, isBGRA: needsBGRACapture)
+        config.pixelFormat = capturePixelFormat
+        Self.applyCanonicalSRGBStreamConfig(config, isBGRA: capturePixelFormat == kCVPixelFormatType_32BGRA)
     }
     var onContentInsetDetected: ((_ windowID: UInt32, _ insetOrigin: CGPoint, _ croppedLogicalSize: CGSize) -> Void)?
 
@@ -379,6 +403,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         let baseScale = backingScale
         let nativeW = max(2.0, logicalSize.width * baseScale)
         let nativeH = max(2.0, logicalSize.height * baseScale)
+        let wantsOriginal = hostVideoQuality == .original || clientQuality.mode == .original
 
         let rawW: Int
         let rawH: Int
@@ -390,8 +415,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             if dynamicResolutionEnabled {
                 switch networkTier {
                 case .lan:
-                    let wantsOriginal = hostVideoQuality == .original || clientQuality.mode == .original
-                    targetMaxPx = wantsOriginal ? 3840.0 : 3200.0
+                    targetMaxPx = wantsOriginal || isDesktopCapture || usesVirtualDisplayHiDPI ? 3840.0 : 3200.0
                 case .wanDirect:
                     if linkRTTMs >= 140 || congestionLevel >= 2 {
                         targetMaxPx = 1280.0
@@ -443,14 +467,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             }
 
             var outputScale = min(1, targetMaxPx / max(nativeW, nativeH))
-            if usesHiDPISupersampling {
+            if usesHiDPISupersampling && !usesVirtualDisplayHiDPI && !isDesktopCapture && !wantsOriginal {
                 outputScale = min(outputScale, 1 / baseScale)
-            }
-            if isDesktopCapture && hiDPIDownsamplingEnabled {
-                let isLandscape = nativeW >= nativeH
-                let maxWidth: CGFloat = isLandscape ? 1920 : 1080
-                let maxHeight: CGFloat = isLandscape ? 1080 : 1920
-                outputScale = min(outputScale, maxWidth / nativeW, maxHeight / nativeH)
             }
             if qosState.resolutionScale < 1 {
                 outputScale *= qosState.resolutionScale
@@ -573,8 +591,6 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         config.width = capture.w
         config.height = capture.h
         config.minimumFrameInterval = captureFrameInterval(fps: effFPS)
-        // For custom floating popovers (`0 < windowLayer < 100`, e.g. WeChat emoji picker), use BGRA so we can
-        // auto-trim transparent custom shadow margins! For native menus (`>= 100`) and normal windows, use `420f`.
         applyCapturePixelFormat(config)
         config.showsCursor = false
         config.queueDepth = usesHiDPISupersampling ? 3 : 6
@@ -886,7 +902,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         captureQueue.async { [weak self] in
             guard let self, self.clientQuality != quality else { return }
             if self.clientQuality.supportsVP9 != quality.supportsVP9 || self.clientQuality.prefer444 != quality.prefer444 ||
-                self.clientQuality.preferredCodec != quality.preferredCodec {
+                self.clientQuality.preferredCodec != quality.preferredCodec ||
+                self.clientQuality.supportsVP8 != quality.supportsVP8 || self.clientQuality.supportsAV1 != quality.supportsAV1 {
                 self.softwareUnavailable = false
             }
             self.clientQuality = quality
@@ -938,7 +955,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         if let cfg = currentConfig {
             cfg.minimumFrameInterval = captureFrameInterval(fps: effFPS)
         }
-        let encodingModeChanged = (softwareEncoder == nil && compressionSession == nil) || requestedSoftwareChroma != softwareChroma
+        let encodingModeChanged = (softwareEncoder == nil && compressionSession == nil) ||
+            requestedSoftwareChroma != softwareChroma || requestedSoftwareCodec != softwareCodec
         let dimsOrCodecChanged =
             encW != expectedEncodeWidth || encH != expectedEncodeHeight ||
             encodingModeChanged ||
@@ -1056,6 +1074,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         compressionSession = nil
         softwareEncoder = nil
         softwareChroma = nil
+        softwareCodec = nil
         activeEncoderWidth = 0
         activeEncoderHeight = 0
     }
@@ -1214,8 +1233,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
 
     private func activateEncoder(width: Int32, height: Int32, fps: Int, forceH264: Bool = false) throws {
         let effFPS = effectiveTargetFPS(baseFPS: fps)
-        if let chroma = requestedSoftwareChroma {
-            if activateSoftwareEncoder(width: width, height: height, fps: effFPS, chroma: chroma) { return }
+        if let chroma = requestedSoftwareChroma, let codec = requestedSoftwareCodec {
+            if activateSoftwareEncoder(width: width, height: height, fps: effFPS, chroma: chroma, codec: codec) { return }
             softwareUnavailable = true
         }
         // Always prefer universally-compatible H.264 for compact floating popovers/context menus so small
@@ -1268,7 +1287,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
             )
         }
         guard status == noErr, let session else {
-            if canUseVP9, activateSoftwareEncoder(width: width, height: height, fps: effFPS, chroma: .yuv420) {
+            if let codec = fallbackSoftwareCodec,
+               activateSoftwareEncoder(width: width, height: height, fps: effFPS, chroma: .yuv420, codec: codec) {
                 softwareFallback = true
                 return
             }
@@ -1299,13 +1319,14 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.activeEncoderUsingHEVC = usingHEVC
     }
 
-    private func activateSoftwareEncoder(width: Int32, height: Int32, fps: Int, chroma: SoftwareVideoChroma) -> Bool {
+    private func activateSoftwareEncoder(width: Int32, height: Int32, fps: Int, chroma: SoftwareVideoChroma, codec: SoftwareVideoCodec = .vp9) -> Bool {
         let bitrate = computeTargetBitrate(width: width, height: height, fps: fps)
         let config = SoftwareVideoEncoder.Configuration(width: Int(width), height: Int(height),
-            fps: fps == 0 ? 60 : fps, bitrateKbps: bitrate / 1_000, chroma: chroma)
+            fps: fps == 0 ? 60 : fps, bitrateKbps: bitrate / 1_000, chroma: chroma, codec: codec)
         guard let encoder = try? SoftwareVideoEncoder(configuration: config) else { return false }
         softwareEncoder = encoder
         softwareChroma = chroma
+        softwareCodec = codec
         activeEncoderWidth = width
         activeEncoderHeight = height
         lastSoftwarePTS = 0
@@ -1323,7 +1344,7 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
               let payload = SoftwareVP9Wire.payload(width: Int(activeEncoderWidth), height: Int(activeEncoderHeight),
                   bitstream: frame.data, chroma: chroma) else { return false }
         let flags = SoftwareVP9Wire.flags(chroma: chroma) | (frame.isKeyframe ? 1 : 0)
-        let delivered = onEncodedFrame?(SoftwareVP9Wire.codecID, flags, targetWindowID,
+        let delivered = onEncodedFrame?(softwareCodec?.rawValue ?? SoftwareVP9Wire.codecID, flags, targetWindowID,
             frame.presentationTimeUS, encodedWidth, encodedHeight, payload) ?? false
         if delivered { hasDeliveredFrame = true }
         return delivered
@@ -1334,9 +1355,9 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         let height = activeEncoderHeight > 0 ? activeEncoderHeight : Int32(CVPixelBufferGetHeight(buffer) & ~1)
         invalidateAllEncoders()
         forceNextKeyframe = true
-        if canUseVP9 {
+        if let codec = fallbackSoftwareCodec {
             softwareFallback = true
-            if activateSoftwareEncoder(width: width, height: height, fps: effectiveTargetFPS(baseFPS: currentFPS), chroma: .yuv420) {
+            if activateSoftwareEncoder(width: width, height: height, fps: effectiveTargetFPS(baseFPS: currentFPS), chroma: .yuv420, codec: codec) {
                 forceNextKeyframe = !encodeSoftwareFrame(buffer, pts: pts, forceKeyframe: true)
                 return
             }
@@ -1405,7 +1426,8 @@ final class ScreenCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         let bufferToEncode: CVPixelBuffer
         if let crop = pixelCropRect, let cropped = cropBGRAPixelBuffer(imageBuffer, crop: crop) {
             bufferToEncode = cropped
-        } else if usesHiDPISupersampling {
+        } else if CVPixelBufferGetWidth(imageBuffer) != Int(activeEncoderWidth) ||
+                    CVPixelBufferGetHeight(imageBuffer) != Int(activeEncoderHeight) {
             guard CVPixelBufferGetPixelFormatType(imageBuffer) == currentConfig?.pixelFormat,
                   let scaled = hiDPIDownsampler.resize(imageBuffer, width: Int(activeEncoderWidth), height: Int(activeEncoderHeight)) else {
                 return

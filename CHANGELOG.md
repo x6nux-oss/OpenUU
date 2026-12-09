@@ -8,12 +8,16 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### English
 
+- Retain native backing pixels for single windows on the 4K HiDPI virtual display and at Original quality, while keeping window zoom and input mapping in logical coordinates. Lower quality and network limits still apply.
+- Add VP8 and AV1 and complete Windows VP9 streaming, with per-codec capability negotiation, live switching and compatible fallback. VP9 and AV1 support 4:4:4. Package pinned software codec libraries and their license notices.
+- Capture native BGRA pixels before filtered resizing and chroma conversion. Preserve native 4K HiDPI pixels for Original desktop quality, while retaining single-window supersampling. This avoids early 4:2:0 conversion and forced logical-size desktop output that lose colored text and edge detail.
 - Keep the controller's input method and position its candidate window using remote text-caret coordinates, falling back to the last click for unsupported apps. Restore mouse hover and remember zoom per remote device and app.
 - Add live quality switching and receiver feedback on Windows controllers. On macOS and Windows, show video stats and measured scale in a compact, single-line overlay with six selectable positions.
 - Add display and video settings to the macOS and Windows remote window toolbars, including full screen, fit to window, quality, and video stats.
 - Enlarge desktop remote toolbar controls and fix missing Windows toolbar icons and dropdown text.
 - Add desktop toolbar controls for view-only mode, session clipboard sync, explicit text and file sending, screenshots, recording, display scaling, local window sizing, shortcuts, toolbar placement, and mouse preferences.
 - For custom zoom in single-window mode, resize the remote window first and fall back to resizing the controller if the remote window cannot reach the requested size.
+- Preserve custom zoom after dragging a single-window preview to the host's size limit, and apply that zoom when matching the remote window size on Windows.
 - Add remote display and resolution selection, codec preferences, and session actions for chat, voice calls, screen locking, restart, local input blocking, privacy, and switching control direction. The toolbar shows actions supported by the connected host. macOS hosts can also create a session virtual display.
 - Allow synced images in Windows clipboard history. Skip duplicate clipboard writes and prevent synced images from echoing back to the sender.
 - Add macOS streaming quality controls, a numeric bitrate limit field supporting up to 120 Mbps, up to 120 FPS or unlimited capture, and controller-side quality switching.
@@ -27,12 +31,16 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### 简体中文
 
+- 4K HiDPI 虚拟副屏上的单窗口以及原画档保留原生像素分辨率，窗口缩放与输入映射仍使用逻辑坐标，并继续遵守更低画质和网络限制。
+- 新增 VP8、AV1，补齐 Windows VP9 推流，并接通逐编码能力协商、会话内切换和失败回退。VP9、AV1 支持 4:4:4，构建包包含固定版本的软件编码库及许可声明。
+- 改为先采集原生 BGRA 像素，再进行滤波缩放和色度转换。全桌面「原画」保留原生 4K HiDPI 像素，单窗口继续支持超采样；避免提前转换 4:2:0、强制按逻辑尺寸输出桌面造成彩色文字和边缘细节丢失。
 - 保留控制端输入法，使用远端文字插入点坐标定位本地候选框；不提供坐标的应用回退到最近点击位置。恢复鼠标悬停，并按远端设备和应用记住缩放设置。
 - Windows 控制端新增会话内画质切换和接收端反馈。macOS 和 Windows 的画面监控浮窗改单行，显示实际缩放比例并提供六个停靠位置。
 - macOS 和 Windows 远程窗口工具栏新增显示与画面设置，包括全屏、适应窗口、画质和画面监控。
 - 放大桌面远程工具栏的按钮，修复 Windows 顶栏图标和下拉菜单文字显示为方块的问题。
 - 桌面工具栏新增仅查看、会话剪贴板开关、手动发送文字和文件、截图、录像、显示缩放、本地窗口尺寸、快捷键、工具栏位置和鼠标偏好。
 - 单窗口自定义缩放优先调整远端窗口，远端无法达到目标尺寸时再调整控制端窗口。
+- 单窗口拖大到远端尺寸上限后继续保持自定义缩放；Windows 的“匹配远端尺寸”也沿用所选缩放比例。
 - 增加远端显示器和分辨率选择、编码偏好，以及聊天、语音通话、锁屏、重启、本地输入屏蔽、隐私模式和交换控制方向。工具栏按已连接被控端的能力显示操作，macOS 被控端还可创建会话虚拟显示器。
 - Windows 剪贴板历史可以保留同步图片。跳过重复写入，避免同步图片被回传给发送端。
 - 新增 macOS 画质设置、最高 120 Mbps 的码率上限输入框，以及最高 120 FPS 或无上限的帧率设置，控制端可在会话中切换画质。

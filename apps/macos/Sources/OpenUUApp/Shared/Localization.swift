@@ -910,7 +910,7 @@ enum L10n {
         "settings.virtual_resolution_reset": Entry(zhHans: "恢复默认", zhHant: "恢復預設", en: "Restore Default"),
         "settings.virtual_resolution_hint": Entry(zhHans: "4K HiDPI 型号使用 macOS 原生缩放，固定 3840×2160 像素、1920×1080 逻辑桌面。切换档位自动生效，画面可能短暂刷新。", zhHant: "4K HiDPI 型號使用 macOS 原生縮放，固定 3840×2160 像素、1920×1080 邏輯桌面。切換檔位自動生效，畫面可能短暫更新。", en: "The 4K HiDPI model uses native macOS scaling: 3840×2160 pixels and a 1920×1080 logical desktop. Changes apply automatically and may briefly refresh the video."),
         "settings.hidpi_downsampling": Entry(zhHans: "HiDPI 超采样推流", zhHant: "HiDPI 超採樣串流", en: "HiDPI Supersampling"),
-        "settings.hidpi_downsampling_hint": Entry(zhHans: "单窗口使用 Retina 的 2× 像素采集，再缩至 1× 逻辑尺寸编码。普通屏幕可选用 4K HiDPI 虚拟副屏。全桌面输出最高 1080p。共享中切换即生效。", zhHant: "單視窗使用 Retina 的 2× 像素擷取，再縮至 1× 邏輯尺寸編碼。一般螢幕可選用 4K HiDPI 虛擬副螢幕。全桌面輸出最高 1080p。共享中切換即生效。", en: "Single windows capture native 2× Retina pixels and encode at 1× logical size. Use the 4K HiDPI virtual display with a 1× monitor. Full desktop output is capped at 1080p. Changes apply while sharing."),
+        "settings.hidpi_downsampling_hint": Entry(zhHans: "4K HiDPI 虚拟副屏和原画档保留原生像素分辨率，窗口显示与输入仍按逻辑尺寸映射。其他单窗口可将 2× 采集滤波至 1× 编码。输出仍受画质与网络限制，共享中切换即生效。", zhHant: "4K HiDPI 虛擬副螢幕和原畫檔保留原生像素解析度，視窗顯示與輸入仍按邏輯尺寸對應。其他單視窗可將 2× 擷取濾波至 1× 編碼。輸出仍受畫質與網路限制，共享中切換即生效。", en: "The 4K HiDPI virtual display and Original quality retain native pixel resolution; window sizing and input use logical coordinates. Other single windows can downsample 2× capture to 1× encoding. Quality and network limits still apply; changes take effect while sharing."),
         "settings.dyn_res": Entry(
             zhHans: "动态分辨率加速（高速滚动/播放视频时智能降采样，静止恢复 Retina 锐利文字）",
             zhHant: "動態解析度加速（高速捲動/播放影片時智慧降取樣，靜止恢復 Retina 銳利文字）",

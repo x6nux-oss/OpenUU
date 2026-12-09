@@ -18,6 +18,7 @@ struct OpenUUVpxEncoder {
 
 struct OpenUUVpxDecoder {
     vpx_codec_ctx_t codec;
+    vpx_codec_iface_t *iface;
     vpx_img_fmt_t format;
     unsigned int width;
     unsigned int height;
@@ -33,11 +34,16 @@ static size_t image_bytes(int width, int height, bool chroma444) {
 bool openuu_vpx_available(void) { return true; }
 
 OpenUUVpxEncoder *openuu_vpx_encoder_create(int width, int height, int fps, int bitrate_kbps, bool chroma444) {
+    return openuu_vpx_encoder_create_for_codec(4, width, height, fps, bitrate_kbps, chroma444);
+}
+
+OpenUUVpxEncoder *openuu_vpx_encoder_create_for_codec(uint8_t codec, int width, int height, int fps, int bitrate_kbps, bool chroma444) {
+    if ((codec != 3 && codec != 4) || (codec == 3 && chroma444)) return NULL;
     size_t frame_bytes = image_bytes(width, height, chroma444);
     if (!frame_bytes || fps < 1 || fps > 120 || bitrate_kbps < 1 || bitrate_kbps > 120000) return NULL;
     OpenUUVpxEncoder *encoder = calloc(1, sizeof(*encoder));
     if (!encoder) return NULL;
-    vpx_codec_iface_t *iface = vpx_codec_vp9_cx();
+    vpx_codec_iface_t *iface = codec == 3 ? vpx_codec_vp8_cx() : vpx_codec_vp9_cx();
     vpx_codec_enc_cfg_t *config = &encoder->config;
     if (vpx_codec_enc_config_default(iface, config, 0) != VPX_CODEC_OK) {
         free(encoder);
@@ -57,10 +63,10 @@ OpenUUVpxEncoder *openuu_vpx_encoder_create(int width, int height, int fps, int 
         free(encoder);
         return NULL;
     }
-    vpx_codec_control(&encoder->codec, VP8E_SET_CPUUSED, 8);
+    vpx_codec_control(&encoder->codec, VP8E_SET_CPUUSED, codec == 3 ? 12 : 8);
     vpx_codec_control(&encoder->codec, VP8E_SET_ENABLEAUTOALTREF, 0u);
     vpx_codec_control(&encoder->codec, VP8E_SET_MAX_INTRA_BITRATE_PCT, (unsigned int)fps * 5u);
-    vpx_codec_control(&encoder->codec, VP9E_SET_ROW_MT, 1u);
+    if (codec == 4) vpx_codec_control(&encoder->codec, VP9E_SET_ROW_MT, 1u);
     encoder->format = chroma444 ? VPX_IMG_FMT_I444 : VPX_IMG_FMT_I420;
     encoder->frame_bytes = frame_bytes;
     encoder->frame_duration = (unsigned long)(1000000 / fps);
@@ -108,12 +114,18 @@ void openuu_vpx_encoder_destroy(OpenUUVpxEncoder *encoder) {
 }
 
 OpenUUVpxDecoder *openuu_vpx_decoder_create(int width, int height, bool chroma444) {
+    return openuu_vpx_decoder_create_for_codec(4, width, height, chroma444);
+}
+
+OpenUUVpxDecoder *openuu_vpx_decoder_create_for_codec(uint8_t codec, int width, int height, bool chroma444) {
+    if ((codec != 3 && codec != 4) || (codec == 3 && chroma444)) return NULL;
     size_t frame_bytes = image_bytes(width, height, chroma444);
     if (!frame_bytes) return NULL;
     OpenUUVpxDecoder *decoder = calloc(1, sizeof(*decoder));
     if (!decoder) return NULL;
     vpx_codec_dec_cfg_t config = { .threads = 4, .w = (unsigned int)width, .h = (unsigned int)height };
-    if (vpx_codec_dec_init(&decoder->codec, vpx_codec_vp9_dx(), &config, 0) != VPX_CODEC_OK) {
+    decoder->iface = codec == 3 ? vpx_codec_vp8_dx() : vpx_codec_vp9_dx();
+    if (vpx_codec_dec_init(&decoder->codec, decoder->iface, &config, 0) != VPX_CODEC_OK) {
         free(decoder);
         return NULL;
     }
@@ -127,7 +139,7 @@ OpenUUVpxDecoder *openuu_vpx_decoder_create(int width, int height, bool chroma44
 static vpx_image_t *decode_frame(OpenUUVpxDecoder *decoder, const uint8_t *input, size_t input_len) {
     if (!input || input_len == 0 || input_len > UINT_MAX) return NULL;
     vpx_codec_stream_info_t stream = { .sz = sizeof(stream) };
-    vpx_codec_err_t peek = vpx_codec_peek_stream_info(vpx_codec_vp9_dx(), input, (unsigned int)input_len, &stream);
+    vpx_codec_err_t peek = vpx_codec_peek_stream_info(decoder->iface, input, (unsigned int)input_len, &stream);
     if (peek == VPX_CODEC_OK && stream.is_kf && (stream.w != decoder->width || stream.h != decoder->height)) return NULL;
     if (!decoder->has_keyframe && (peek != VPX_CODEC_OK || !stream.is_kf)) return NULL;
     if (vpx_codec_decode(&decoder->codec, input, (unsigned int)input_len, NULL, 0) != VPX_CODEC_OK) return NULL;
@@ -204,6 +216,8 @@ void openuu_vpx_decoder_destroy(OpenUUVpxDecoder *decoder) {
     free(decoder);
 }
 #else
+OpenUUVpxEncoder *openuu_vpx_encoder_create_for_codec(uint8_t codec, int width, int height, int fps, int bitrate_kbps, bool chroma444) { return NULL; }
+OpenUUVpxDecoder *openuu_vpx_decoder_create_for_codec(uint8_t codec, int width, int height, bool chroma444) { return NULL; }
 bool openuu_vpx_available(void) { return false; }
 OpenUUVpxEncoder *openuu_vpx_encoder_create(int width, int height, int fps, int bitrate_kbps, bool chroma444) { return NULL; }
 bool openuu_vpx_encoder_set_bitrate(OpenUUVpxEncoder *encoder, int bitrate_kbps) { return false; }

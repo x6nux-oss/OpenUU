@@ -568,11 +568,14 @@ public partial class ProxyWindow : Window
     {
         if (localSize.Width <= 0 || localSize.Height <= 0) return;
         var requestedSize = RemoteWindowSizeFor(localSize);
-        if (requestedSize == _lastResizeSent)
-            return;
-        _lastResizeSent = requestedSize;
-        _lastResizeSentMs = Environment.TickCount64;
-        _bridge.SendResizeWindow(_currentWindowId, requestedSize.Width, requestedSize.Height);
+        if (requestedSize != _lastResizeSent)
+        {
+            _lastResizeSent = requestedSize;
+            _lastResizeSentMs = Environment.TickCount64;
+            _bridge.SendResizeWindow(_currentWindowId, requestedSize.Width, requestedSize.Height);
+        }
+        if (_interactiveResizeStart == null && _scaleMode == LocalScaleMode.Custom)
+            ScheduleZoomResizeFallback(requestedSize);
     }
 
     private void UpdateVideoImageSize()
@@ -1386,18 +1389,19 @@ public partial class ProxyWindow : Window
         menu.Items.Add(qualityMenu);
 
         var codecMenu = DisplayMenuItem(LocalText("编码器", "編碼器", "Codec"));
-        foreach (var (codec, label) in new (uint, string)[] { (0, L10n.T("quality.auto")), (1, "H.264"), (2, "HEVC"), (4, "VP9") })
+        foreach (var (codec, label) in new (uint, string)[] { (0, L10n.T("quality.auto")), (1, "H.264"), (2, "H.265 / HEVC"), (3, "VP8"), (4, "VP9"), (5, "AV1") })
         {
-            if (codec == 2 && !session.SupportsHevc || codec == 4 && (!session.SupportsVp9 || !session.RemoteSupportsVp9)) continue;
+            if (codec == 2 && !session.SupportsHevc || SoftwareVideoCodecs.IsSoftware((byte)codec) &&
+                (!session.SupportsSoftwareCodec((byte)codec) || !session.RemoteSupportsSoftwareCodec((byte)codec))) continue;
             codecMenu.Items.Add(DisplayMenuItem(label, () => session.SetPreferredCodec(codec),
                 enabled: session.IsConnected, checkable: true, isChecked: codec == session.PreferredCodec));
         }
         menu.Items.Add(codecMenu);
 
-        if (session.SupportsVp9)
+        if (session.SupportsVp9 || session.SupportsSoftwareCodec(5))
         {
             menu.Items.Add(DisplayMenuItem(
-                "VP9 4:4:4",
+                "VP9 / AV1 4:4:4",
                 () => session.SetPrefersChroma444(!session.PrefersChroma444),
                 checkable: true,
                 isChecked: session.PrefersChroma444,
@@ -1534,6 +1538,13 @@ public partial class ProxyWindow : Window
         if (RemoteSizeMatches(target)) return;
         uint windowId = _currentWindowId;
         _bridge.SendResizeWindow(windowId, target.Width, target.Height);
+        ScheduleZoomResizeFallback(target);
+    }
+
+    private void ScheduleZoomResizeFallback((float Width, float Height) target)
+    {
+        CancelZoomResizeFallback();
+        uint windowId = _currentWindowId;
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
         timer.Tick += (_, _) =>
         {
@@ -1584,7 +1595,7 @@ public partial class ProxyWindow : Window
         var menu = DisplayMenuItem(LocalText("调整本地窗口", "調整本機視窗", "Adjust local window"));
         menu.Items.Add(DisplayMenuItem(
             LocalText("匹配远端尺寸", "符合遠端尺寸", "Match remote size"),
-            () => SetLocalWindowSize(RemoteLogicalSize.Width, RemoteLogicalSize.Height)));
+            SizeLocalWindowForCurrentScale));
         menu.Items.Add(DisplayMenuItem(
             LocalText("适合屏幕", "適合螢幕", "Fit to screen"),
             FitLocalWindowToScreen));

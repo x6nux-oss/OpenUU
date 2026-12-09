@@ -170,10 +170,10 @@ Install `OpenUU-*-iOS-unsigned.ipa` with **AltStore**, **SideStore**, **Sideload
 - **Direct Connection Racing.** Hosts on the same LAN are discovered automatically. Over the internet OpenUU races **LAN QUIC → public IPv6 / port-forward → P2P NAT traversal (WebRTC P2P in the browser) → encrypted relay**. It reads LAN addresses straight from the OS network interfaces, so a TUN/VPN proxy such as Clash or Surge doesn't hide them.
 - **Phone and tablet controls.** Context menus and popups render in place even in Single-App Window Mode. New child windows get focus automatically, and a landscape tab bar lets you switch between them (`×` closes only that remote window). Fit / Fill, direct touch or virtual trackpad, `1×–5×` pinch zoom, and photo/file sending.
 - **Cross-OS shortcuts.** `Ctrl` and `⌘ Command` map automatically between macOS and Windows.
-- **macOS virtual display resolution.** 1K, 2K and 4K presets use their native pixel resolution. The separate **4K HiDPI** model provides fixed `3840×2160` pixels and a native macOS `1920×1080` logical desktop. Mode changes take effect during Host Mode. Lanczos filtering downsamples a HiDPI window's backing pixels to its logical size before encoding.
+- **macOS virtual display resolution.** 1K, 2K and 4K presets use their native pixel resolution. The separate **4K HiDPI** model provides fixed `3840×2160` pixels and a native macOS `1920×1080` logical desktop. Mode changes take effect during Host Mode. Single windows on this display retain native backing pixels for encoding; display zoom and input mapping use logical coordinates. Quality and network limits can reduce the encoded resolution with Lanczos filtering.
 - **Desktop streaming controls.** On the macOS host, set the maximum video quality and a frame rate limit of up to 120 FPS or Unlimited in **Security & Quality**. Enter a bitrate cap of 1–120 Mbps or `0` for Auto. Actual bitrate depends on the quality preset, frame size and network conditions. macOS and Windows controllers start on Auto and can switch quality in the active session.
-- **macOS adaptive streaming.** Per-window send backlog and receiver feedback adjust bitrate, frame rate and resolution as congestion builds, then recover gradually. Bounded refresh retries improve the final static image. With a VP9-capable Mac host, macOS and Windows controllers support software VP9 fallback and can enable **True Color (4:4:4)** in the session to preserve colored text detail. VP9 uses more CPU and may reduce the achievable frame rate.
-- **macOS HiDPI supersampling.** Enable **HiDPI Supersampling** to capture a single window's native 2× Retina pixels and downsample on the host before encoding at 1× logical size. Use the **4K HiDPI** virtual display with a 1× monitor. Full desktop output is capped at 1080p while this setting is enabled. Quality and network conditions can lower the output resolution.
+- **Five desktop video codecs.** macOS and Windows hosts and controllers support H.264, H.265/HEVC, VP8, VP9 and AV1. Switch between mutually supported codecs during a session. VP9 and AV1 offer **True Color (4:4:4)**; VP8 uses 4:2:0. Software encoding consumes CPU and may lower frame rates. Missing or failing codecs fall back to a compatible format. Older clients keep their negotiated formats.
+- **Adaptive streaming and HiDPI capture.** Per-window send backlog and receiver feedback adjust bitrate, frame rate and resolution, with bounded static-image refresh. Normal windows and desktops are captured in BGRA before resizing or chroma conversion. Single windows on the **4K HiDPI** virtual display and windows using **Original** quality retain native pixels: a `1202×750 pt` Retina window can encode at `2404×1500`. Other single windows can use HiDPI supersampling with Lanczos downsampling to logical size. Full desktop **Original** quality and LAN **Auto** preserve native HiDPI pixels, up to 3840×2160 on the 4K HiDPI virtual display; lower quality and network limits still apply. Reduced desktop previews use filtered RGB scaling before encoding to preserve edges and colored text.
 - **Video stats.** The macOS and Windows controllers show FPS, bitrate, codec, resolution, and decode time on one line. Choose any of six positions along the top or bottom edge in **Security & Quality**.
 - **Remote window toolbar.** Move the pointer to the window edge to open the toolbar. It includes view-only mode, screenshots, recording, local zoom and sizing, keyboard shortcuts, mouse settings, and per-session clipboard sync. You can explicitly send clipboard text or files to the remote window.
 - **Custom zoom for single windows.** The controller keeps its window size and requests a remote size based on the selected zoom. If the remote window cannot reach that size, the controller resizes to match the actual remote size at the selected zoom and fills its content area. Zoom settings are saved per remote device and app.
@@ -245,7 +245,7 @@ open ./build/OpenUU.app
 
 For local builds, set `OPENUU_CODESIGN_IDENTITY` to the name or fingerprint of the same signing identity in your Keychain before running the script.
 
-The macOS build script builds and statically links pinned `libvpx` for software VP9, targeting macOS 14. Its first build requires network access. Set `OPENUU_LIBVPX_PREFIX` to use an existing installation with `include/vpx`, `lib/libvpx.a`, `LICENSE`, and `PATENTS`. A direct `swift build` without an available library disables VP9 and keeps hardware H.264 / HEVC available. No FFmpeg installation is required at runtime.
+The macOS build script builds and statically links pinned `libvpx` (VP8/VP9) and `libaom` (AV1), targeting macOS 14. Its first build requires network access and CMake. Set `OPENUU_LIBVPX_PREFIX` and `OPENUU_LIBAOM_PREFIX` to use existing static installations with their headers, libraries, `LICENSE` and `PATENTS`. For direct Swift builds, run `bash scripts/build-libaom-macos.sh` first; the package finds its pinned output automatically. Missing libraries disable their software codecs and keep hardware H.264 / HEVC available. No FFmpeg installation is required at runtime.
 
 **Windows Client & Host**
 ```powershell
@@ -255,7 +255,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
 # Portable:                          .\build\OpenUU-Windows-x64.zip
 ```
 
-For VP9 support in a local Windows build, install `libvpx:x64-windows-static` with vcpkg and run the build script from an x64 Visual Studio Developer Command Prompt. Set `VCPKG_INSTALLATION_ROOT` if vcpkg is installed outside `C:\vcpkg`. GitHub release packages include the decoder.
+For VP8/VP9/AV1 support in a local Windows build, install `libvpx:x64-windows-static` and `aom:x64-windows-static` with vcpkg and run the build script from an x64 Visual Studio Developer Command Prompt. Set `VCPKG_INSTALLATION_ROOT` if vcpkg is installed outside `C:\vcpkg`. GitHub release packages include the encoders, decoders and license notices.
 
 **Android Client & Host**
 ```bash
@@ -282,7 +282,7 @@ For VP9 support in a local Windows build, install `libvpx:x64-windows-static` wi
 - `crates/openuu-web`: WebAssembly (`wasm32-unknown-unknown`) client core (`iroh`, `rustls-rustcrypto`, RFC 9001 QUIC crypto, Protobuf codec)
 - `crates/openuu-coord`: 9-digit device-code signaling server
 - `crates/openuu-cli`: CLI for connectivity testing and debugging
-- `proto/openuu.proto`: cross-platform Protobuf v3 control protocol (H.264 / HEVC)
+- `proto/openuu.proto`: cross-platform Protobuf v3 control protocol and video codec negotiation
 - `apps/macos`: macOS app (SwiftUI + AppKit + ScreenCaptureKit + VideoToolbox)
 - `apps/windows`: Windows app (.NET 8 WPF + Win32/DWM + DXGI + Media Foundation)
 - `apps/ios`: iOS / iPadOS app (SwiftUI + UIKit + VideoToolbox)

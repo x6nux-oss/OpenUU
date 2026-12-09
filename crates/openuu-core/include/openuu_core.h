@@ -219,6 +219,21 @@ int32_t openuu_send_stream_quality_with_preference(
     uint32_t preferred_codec
 );
 
+int32_t openuu_send_stream_quality_with_capabilities(
+    OpenUURuntime *rt,
+    uint32_t quality_mode,
+    uint32_t max_long_edge,
+    uint32_t max_fps,
+    uint32_t max_bitrate_kbps,
+    bool prefer_hevc,
+    bool hevc_unsupported,
+    bool supports_vp9,
+    bool prefer_444,
+    uint32_t preferred_codec,
+    bool supports_vp8,
+    bool supports_av1
+);
+
 /// Send one receiver-side feedback sample (Client -> Host). Values are clamped by the core.
 int32_t openuu_send_video_feedback(
     OpenUURuntime *rt,

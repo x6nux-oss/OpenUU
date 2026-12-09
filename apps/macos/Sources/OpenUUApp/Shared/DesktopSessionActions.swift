@@ -6,6 +6,8 @@ enum DesktopSessionAction: Int32, Codable, Sendable {
     case switchSides, switchSidesComplete
 
     static let vp9Capability: UInt32 = 1 << 16
+    static let vp8Capability: UInt32 = 1 << 17
+    static let av1Capability: UInt32 = 1 << 18
     var capability: UInt32 { 1 << UInt32(rawValue) }
 
     static func lockScreen() -> Bool {

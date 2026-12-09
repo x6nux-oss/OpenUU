@@ -155,6 +155,10 @@ final class ProxyWindowSizingTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(sink.resizeCalls.last).width, 600, accuracy: 0.5)
         XCTAssertEqual(try XCTUnwrap(sink.resizeCalls.last).height, 400, accuracy: 0.5)
         XCTAssertEqual(view.bounds.size, CGSize(width: 480, height: 320))
+
+        controller.syncRemoteFrameSize(windowID: 7, width: 1200, height: 800)
+        try await Task.sleep(for: .milliseconds(1_600))
+        XCTAssertEqual(view.bounds.size, CGSize(width: 480, height: 320))
     }
 
     func testCustomZoomFallsBackToActualRemoteSize() async throws {
@@ -174,6 +178,35 @@ final class ProxyWindowSizingTests: XCTestCase {
         XCTAssertEqual(sink.resizeCalls.count, 1)
         XCTAssertEqual(view.bounds.size, CGSize(width: 360, height: 280))
         XCTAssertEqual(controller.renderer.displayLayer.frame, view.bounds)
+    }
+
+    func testLiveResizeKeepsCustomZoomWhenRemoteWindowReachesItsSizeLimit() async throws {
+        let sink = SizingTestSink()
+        let controller = ProxyWindowController(bridge: sink)
+        controller.syncRemoteFrameSize(windowID: 7, width: 800, height: 600)
+        let window = try XCTUnwrap(controller.window)
+        let view = try XCTUnwrap(window.contentView as? ProxyInteractiveView)
+        view.setCustomVideoScale(0.75)
+        controller.syncRemoteFrameSize(windowID: 7, width: 1066, height: 800)
+
+        controller.windowWillStartLiveResize(Notification(name: NSWindow.willStartLiveResizeNotification))
+        window.setContentSize(NSSize(width: 700, height: 500))
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification))
+        controller.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification))
+        XCTAssertEqual(try XCTUnwrap(sink.resizeCalls.last).width, 933, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(sink.resizeCalls.last).height, 667, accuracy: 0.5)
+        controller.syncRemoteFrameSize(windowID: 7, width: 1600, height: 1000)
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while view.bounds.size != CGSize(width: 600, height: 375), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        view.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(view.bounds.size, CGSize(width: 600, height: 375))
+        XCTAssertEqual(controller.renderer.displayLayer.frame, view.bounds)
+        XCTAssertEqual(sink.resizeCalls.count, 2)
+        XCTAssertEqual(view.remoteWindowSize(for: CGSize(width: 600, height: 375)), CGSize(width: 800, height: 500))
     }
 }
 

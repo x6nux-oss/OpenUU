@@ -117,15 +117,15 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b
 
-      - name: Install libvpx for Windows VP9
+      - name: Install Windows VP8, VP9 and AV1 codecs
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $root = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
           $vcpkg = Join-Path $root "vcpkg.exe"
           if (-not (Test-Path $vcpkg)) { throw "vcpkg not found at $vcpkg" }
-          & $vcpkg install "libvpx:x64-windows-static" --clean-after-build
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg libvpx install failed with exit code $LASTEXITCODE" }
+          & $vcpkg install "libvpx:x64-windows-static" "aom:x64-windows-static" --clean-after-build
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg codec install failed with exit code $LASTEXITCODE" }
 
       - name: Import macOS release signing identity
         if: runner.os == 'macOS' && needs.prepare.result == 'success'
@@ -173,7 +173,9 @@ jobs:
           path: |
             build/libvpx-1.17.0-macos-*
             build/cache/libvpx-1.17.0.tar.gz
-          key: libvpx-1.17.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-libvpx-macos.sh') }}
+            build/libaom-3.13.1-macos-*
+            build/cache/libaom-3.13.1.tar.gz
+          key: video-codecs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-libvpx-macos.sh', 'scripts/build-libaom-macos.sh') }}
 
       - name: Build macOS app
         if: runner.os == 'macOS'

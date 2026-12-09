@@ -16,7 +16,11 @@ public sealed record ClientStreamQualityConfig(
     int MaxBitrateKbps = 0,
     bool PreferHevc = false,
     bool HevcUnsupported = false,
-    uint PreferredCodec = 0 // 0=Auto, 1=H.264, 2=HEVC, 4=VP9 (Windows falls back to H.264)
+    uint PreferredCodec = 0,
+    bool SupportsVp9 = false,
+    bool SupportsVp8 = false,
+    bool SupportsAv1 = false,
+    bool Prefer444 = false
 );
 
 public sealed unsafe class ScreenCaptureEngine : IDisposable
@@ -403,7 +407,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         ushort reportedH = 0;
 
         byte[] bgraBuf = Array.Empty<byte>();
-        byte[] annexBBuf = new byte[8 * 1024 * 1024]; // 8 MiB max single compressed frame
+        byte[] annexBBuf = new byte[16 * 1024 * 1024];
         ulong lastHash = 0;
         long sentFramesAfterStart = 0;
         var sw = Stopwatch.StartNew();
@@ -411,6 +415,8 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         long lastSecureDeskWarnMs = -60_000;
         bool wasCaptureBlocked = false;
         bool needsIdleRefine = false;
+        bool softwareChroma444 = false;
+        var failedSoftwareCodecs = new HashSet<byte>();
 
         try
         {
@@ -508,7 +514,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     _reconfigRequested = false;
                     if (encoder != IntPtr.Zero)
                     {
-                        OpenUUNativeMethods.openuu_encoder_destroy(encoder);
+                        DestroyEncoder(encoder, actualCodec);
                         encoder = IntPtr.Zero;
                     }
                     activeEncW = dims.EncW;
@@ -519,24 +525,37 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
 
                     int bitrate = ComputeBitrate(activeEncW, activeEncH, activeFps, tier, rtt, cong, q);
                     bool hevcAllowed = !q.HevcUnsupported && !_isFloatingPopover;
-                    // Explicit client preference wins; VP9 (4) is unsupported here, so fall back to H.264.
                     bool wantHevc = q.PreferredCodec switch
                     {
                         1 => false,
                         2 => hevcAllowed,
-                        4 => false,
+                        3 or 4 or 5 => false,
                         _ => hevcAllowed && (tier.PrefersHevc() || q.PreferHevc || q.Mode is 3 or 4)
                     };
                     byte preferredCodec = wantHevc ? (byte)2 : (byte)1;
-                    encoder = OpenUUNativeMethods.openuu_encoder_create(
-                        activeEncW,
-                        activeEncH,
-                        activeFps,
-                        bitrate,
-                        preferredCodec,
-                        out actualCodec,
-                        out _
-                    );
+                    byte softwareCodec = _isFloatingPopover ? (byte)0 : (byte)(q.PreferredCodec switch
+                    {
+                        3 when q.SupportsVp8 => 3,
+                        4 when q.SupportsVp9 => 4,
+                        5 when q.SupportsAv1 => 5,
+                        0 when q.Prefer444 && q.SupportsVp9 => 4,
+                        0 when q.Prefer444 && q.SupportsAv1 => 5,
+                        _ => 0,
+                    });
+                    softwareChroma444 = softwareCodec != 3 && q.Prefer444;
+                    if (softwareCodec != 0 && !failedSoftwareCodecs.Contains(softwareCodec) && SoftwareVideoCodecs.IsAvailable(softwareCodec))
+                    {
+                        encoder = OpenUUNativeMethods.openuu_video_encoder_create(softwareCodec, activeEncW, activeEncH,
+                            Math.Clamp(activeFps, 1, 120), Math.Clamp(bitrate / 1000, 1, 120000), softwareChroma444);
+                        if (encoder != IntPtr.Zero) actualCodec = softwareCodec;
+                        else failedSoftwareCodecs.Add(softwareCodec);
+                    }
+                    if (encoder == IntPtr.Zero)
+                    {
+                        softwareChroma444 = false;
+                        encoder = OpenUUNativeMethods.openuu_encoder_create(
+                            activeEncW, activeEncH, activeFps, bitrate, preferredCodec, out actualCodec, out _);
+                    }
                     if (encoder == IntPtr.Zero)
                     {
                         OpenUULogger.Shared.Warn("CAPTURE", $"encoder_create failed win={_targetWindowId} {activeEncW}x{activeEncH}@{activeFps}");
@@ -643,7 +662,8 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     if (wantForceIdr)
                     {
                         _forceKeyframe = false;
-                        OpenUUNativeMethods.openuu_encoder_force_keyframe(encoder);
+                        if (!SoftwareVideoCodecs.IsSoftware(actualCodec))
+                            OpenUUNativeMethods.openuu_encoder_force_keyframe(encoder);
                     }
 
                     ulong ptsUs = (ulong)(sw.Elapsed.TotalMicroseconds);
@@ -652,15 +672,33 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     fixed (byte* pBgra = bgraBuf)
                     fixed (byte* pOut = annexBBuf)
                     {
-                        encodedBytes = OpenUUNativeMethods.openuu_encoder_encode_bgra(
-                            encoder,
-                            pBgra,
-                            activeEncW * 4,
-                            ptsUs,
-                            pOut,
-                            annexBBuf.Length,
-                            out isKey
-                        );
+                        if (SoftwareVideoCodecs.IsSoftware(actualCodec))
+                        {
+                            bool encoded = OpenUUNativeMethods.openuu_video_encoder_encode_bgra(encoder, pBgra,
+                                (nuint)(activeEncW * activeEncH * 4), (long)ptsUs, wantForceIdr,
+                                out IntPtr output, out nuint outputLength, out bool keyframe);
+                            encodedBytes = 0;
+                            isKey = keyframe ? (byte)1 : (byte)0;
+                            if (encoded && output != IntPtr.Zero && outputLength > 0 && outputLength <= (nuint)(annexBBuf.Length - 4))
+                            {
+                                annexBBuf[0] = (byte)(activeEncW >> 8);
+                                annexBBuf[1] = (byte)activeEncW;
+                                annexBBuf[2] = (byte)(activeEncH >> 8);
+                                annexBBuf[3] = (byte)activeEncH;
+                                new ReadOnlySpan<byte>((void*)output, (int)outputLength).CopyTo(annexBBuf.AsSpan(4));
+                                encodedBytes = (int)outputLength + 4;
+                            }
+                            else if (!encoded || outputLength > (nuint)(annexBBuf.Length - 4))
+                            {
+                                failedSoftwareCodecs.Add(actualCodec);
+                                _reconfigRequested = true;
+                            }
+                        }
+                        else
+                        {
+                            encodedBytes = OpenUUNativeMethods.openuu_encoder_encode_bgra(
+                                encoder, pBgra, activeEncW * 4, ptsUs, pOut, annexBBuf.Length, out isKey);
+                        }
                     }
 
                     if (encodedBytes > 0)
@@ -682,6 +720,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                         }
                         lastSentTickMs = frameStartMs;
                         byte flags = isKey != 0 ? (byte)0x01 : (byte)0x00;
+                        if (SoftwareVideoCodecs.IsSoftware(actualCodec) && softwareChroma444) flags |= 0x04;
                         OnEncodedFrame?.Invoke(
                             actualCodec,
                             flags,
@@ -710,10 +749,16 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         finally
         {
             if (encoder != IntPtr.Zero)
-                OpenUUNativeMethods.openuu_encoder_destroy(encoder);
+                DestroyEncoder(encoder, actualCodec);
             gdiCap?.Dispose();
             if (dxgiCap != IntPtr.Zero)
                 OpenUUNativeMethods.openuu_dxgi_capturer_destroy(dxgiCap);
         }
+    }
+
+    private static void DestroyEncoder(IntPtr encoder, byte codec)
+    {
+        if (SoftwareVideoCodecs.IsSoftware(codec)) OpenUUNativeMethods.openuu_video_encoder_destroy(encoder);
+        else OpenUUNativeMethods.openuu_encoder_destroy(encoder);
     }
 }

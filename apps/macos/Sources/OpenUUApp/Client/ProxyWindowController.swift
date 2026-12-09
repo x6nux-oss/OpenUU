@@ -186,6 +186,7 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
             let finalSize = win.contentView?.bounds.size ?? resizeStartContentSize
             if let finalSize, finalSize != resizeStartContentSize || lastSentRemoteResizeSize != nil {
                 sendLiveRemoteResize(for: finalSize)
+                interactiveView.finishLiveRemoteResize()
             }
             resizeStartContentSize = nil
             return
@@ -946,14 +947,21 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         let qualityItem = menu.addItem(withTitle: L10n.t("session.video_quality"), action: nil, keyEquivalent: "")
         qualityItem.submenu = qualityMenu
         let codecMenu = NSMenu()
-        let codecs: [(UInt32, String)] = [(0, L10n.t(ClientStreamQuality.auto.labelKey)), (1, "H.264"), (2, "HEVC"), (4, "VP9")]
-        let supportsRemoteVP9 = desktopCapabilities & DesktopSessionAction.vp9Capability != 0
-        for (codec, title) in codecs where codec != 4 || (supportsRemoteVP9 && SoftwareVideoCodecEnvironment.isAvailable) {
+        let codecs: [(UInt32, String)] = [(0, L10n.t(ClientStreamQuality.auto.labelKey)), (1, "H.264"), (2, "H.265 / HEVC"), (3, "VP8"), (4, "VP9"), (5, "AV1")]
+        for (codec, title) in codecs {
+            if let software = SoftwareVideoCodec(rawValue: UInt8(codec)) {
+                let capability: UInt32 = switch software {
+                case .vp8: DesktopSessionAction.vp8Capability
+                case .vp9: DesktopSessionAction.vp9Capability
+                case .av1: DesktopSessionAction.av1Capability
+                }
+                if desktopCapabilities & capability == 0 || !SoftwareVideoCodecEnvironment.isAvailable(software) { continue }
+            }
             add(codecMenu, title: title, action: .codec(codec), checked: preferredCodec == codec)
         }
         menu.addItem(withTitle: localized("编码器", "Codec"), action: nil, keyEquivalent: "").submenu = codecMenu
-        if SoftwareVideoCodecEnvironment.isAvailable {
-            add(menu, title: "VP9 4:4:4", action: .color, checked: prefersChroma444)
+        if SoftwareVideoCodecEnvironment.isAvailable || SoftwareVideoCodecEnvironment.isAvailable(.av1) {
+            add(menu, title: "VP9 / AV1 4:4:4", action: .color, checked: prefersChroma444)
         }
         add(menu, title: L10n.t("proxy.toolbar_refresh"), action: .refresh)
         menu.addItem(.separator())
@@ -1117,6 +1125,17 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         if remoteSizeMatches(target) { return }
         let windowID = remoteWindowID
         bridge.sendResizeWindow(windowID: windowID, width: Float(target.width), height: Float(target.height))
+        scheduleZoomResizeFallback(for: target)
+    }
+
+    func finishLiveRemoteResize() {
+        guard canResizeRemoteWindow, videoScaleMode == .custom else { return }
+        scheduleZoomResizeFallback(for: remoteWindowSize(for: bounds.size))
+    }
+
+    private func scheduleZoomResizeFallback(for target: CGSize) {
+        cancelZoomResizeFallback()
+        let windowID = remoteWindowID
         zoomResizeFallback = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(1_500))
             guard let self, !Task.isCancelled else { return }

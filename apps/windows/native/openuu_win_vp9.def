@@ -4,3 +4,13 @@ EXPORTS
     openuu_vpx_decoder_create
     openuu_win_vp9_decode_bgra
     openuu_vpx_decoder_destroy
+    openuu_video_codec_available
+    openuu_video_encoder_create
+    openuu_video_encoder_set_bitrate
+    openuu_video_encoder_encode
+    openuu_video_encoder_encode_bgra
+    openuu_video_encoder_destroy
+    openuu_video_decoder_create
+    openuu_video_decoder_decode
+    openuu_video_decoder_decode_bgra
+    openuu_video_decoder_destroy
