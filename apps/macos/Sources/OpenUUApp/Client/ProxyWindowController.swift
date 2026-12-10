@@ -17,6 +17,206 @@ final class RemoteProxyNSWindow: NSWindow {
     }
 }
 
+@MainActor
+private final class ProxyOverlayView: NSView {
+    let windowID: UInt32
+    private let bridge: any ProxyInputSink
+    private let renderer: VideoDisplayRenderer
+    private(set) var remoteLogicalSize: CGSize
+    private(set) var relX: CGFloat
+    private(set) var relY: CGFloat
+    private(set) var isOverlayPreview: Bool
+    private var activeButtons: Set<UInt32> = []
+    private var lastRemotePoint: (x: Float, y: Float) = (0, 0)
+    private var trackingArea: NSTrackingArea?
+    var inputEnabled = true {
+        didSet {
+            if inputEnabled != oldValue {
+                if !inputEnabled { releaseInput() }
+                rebuildTrackingArea()
+            }
+        }
+    }
+
+    init(windowID: UInt32, bridge: any ProxyInputSink, renderer: VideoDisplayRenderer,
+         spec: ParentToProxyWindowSpec) {
+        self.windowID = windowID
+        self.bridge = bridge
+        self.renderer = renderer
+        self.remoteLogicalSize = CGSize(width: max(1, CGFloat(spec.width)),
+                                        height: max(1, CGFloat(spec.height)))
+        self.relX = CGFloat(spec.relX)
+        self.relY = CGFloat(spec.relY)
+        self.isOverlayPreview = spec.isOverlayPreview
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        renderer.configureOnMainActor()
+        layer?.addSublayer(renderer.displayLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updateSpec(_ spec: ParentToProxyWindowSpec) {
+        relX = CGFloat(spec.relX)
+        relY = CGFloat(spec.relY)
+        remoteLogicalSize = CGSize(width: max(1, CGFloat(spec.width)),
+                                   height: max(1, CGFloat(spec.height)))
+        if isOverlayPreview != spec.isOverlayPreview {
+            if spec.isOverlayPreview { releaseInput() }
+            isOverlayPreview = spec.isOverlayPreview
+            rebuildTrackingArea()
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        rebuildTrackingArea()
+    }
+
+    private func rebuildTrackingArea() {
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
+        }
+        guard inputEnabled, !isOverlayPreview, !isHidden else { return }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let scale = window?.backingScaleFactor ?? 1
+        renderer.displayLayer.contentsScale = scale
+        renderer.displayLayer.frame = bounds
+        renderer.setEnhancementViewport(CGSize(width: bounds.width * scale, height: bounds.height * scale))
+        CATransaction.commit()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard inputEnabled, !isOverlayPreview else { return nil }
+        return super.hitTest(point)
+    }
+
+    override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func modifierMask(_ flags: NSEvent.ModifierFlags) -> UInt32 {
+        var mask: UInt32 = 0
+        if flags.contains(.shift) { mask |= 1 }
+        if flags.contains(.control) { mask |= 2 }
+        if flags.contains(.option) { mask |= 4 }
+        if flags.contains(.command) { mask |= 8 }
+        return mask
+    }
+
+    private func remotePoint(from event: NSEvent) -> (Float, Float) {
+        let local = convert(event.locationInWindow, from: nil)
+        guard bounds.width > 0, bounds.height > 0 else { return (0, 0) }
+        let nx = min(max(local.x / bounds.width, 0), 1)
+        let ny = min(max((bounds.maxY - local.y) / bounds.height, 0), 1)
+        return (Float(nx * remoteLogicalSize.width), Float(ny * remoteLogicalSize.height))
+    }
+
+    private func sendMouse(_ event: NSEvent, type: UInt8, button: UInt32) {
+        let point = remotePoint(from: event)
+        lastRemotePoint = point
+        bridge.sendMouse(windowID: windowID, x: point.0, y: point.1, type: type,
+                         button: button, clickCount: UInt32(event.clickCount),
+                         modifiers: modifierMask(event.modifierFlags))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard inputEnabled, !isOverlayPreview else { return }
+        sendMouse(event, type: 0, button: 0)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard inputEnabled, !isOverlayPreview, activeButtons.isEmpty else { return }
+        bridge.sendMouse(windowID: windowID, x: lastRemotePoint.x, y: lastRemotePoint.y,
+                         type: 4, modifiers: 0)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard inputEnabled else { return }
+        activeButtons.insert(0)
+        sendMouse(event, type: 1, button: 0)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard activeButtons.remove(0) != nil else { return }
+        sendMouse(event, type: 2, button: 0)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard activeButtons.contains(0) else { return }
+        sendMouse(event, type: 3, button: 0)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard inputEnabled else { return }
+        activeButtons.insert(1)
+        sendMouse(event, type: 1, button: 1)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        guard activeButtons.remove(1) != nil else { return }
+        sendMouse(event, type: 2, button: 1)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        guard activeButtons.contains(1) else { return }
+        sendMouse(event, type: 3, button: 1)
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard inputEnabled else { return }
+        activeButtons.insert(2)
+        sendMouse(event, type: 1, button: 2)
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard activeButtons.remove(2) != nil else { return }
+        sendMouse(event, type: 2, button: 2)
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        guard activeButtons.contains(2) else { return }
+        sendMouse(event, type: 3, button: 2)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard inputEnabled, !isOverlayPreview else { return }
+        let point = remotePoint(from: event)
+        bridge.sendScroll(windowID: windowID, x: point.0, y: point.1,
+                          deltaX: Float(event.scrollingDeltaX),
+                          deltaY: Float(event.scrollingDeltaY),
+                          isContinuous: event.hasPreciseScrollingDeltas,
+                          modifiers: modifierMask(event.modifierFlags))
+    }
+
+    func releaseInput() {
+        for button in activeButtons {
+            bridge.sendMouse(windowID: windowID, x: lastRemotePoint.x, y: lastRemotePoint.y,
+                             type: 2, button: button, clickCount: 1, modifiers: 0)
+        }
+        activeButtons.removeAll()
+        if !isOverlayPreview {
+            bridge.sendMouse(windowID: windowID, x: lastRemotePoint.x, y: lastRemotePoint.y, type: 4, modifiers: 0)
+        }
+    }
+}
+
 /// Native macOS proxy window that renders the remote app like a local Coherence window,
 /// forwarding mouse/scroll/keyboard events and supporting native local Chinese IME input.
 @MainActor
@@ -35,6 +235,20 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         return window.convertToScreen(interactiveView.convert(interactiveView.remoteVideoRect, to: nil))
     }
     var usesRemoteWindowSize: Bool { interactiveView.usesRemoteWindowSize }
+    var overlayWindowIDs: Set<UInt32> { interactiveView.overlayWindowIDs }
+
+    func upsertOverlay(windowID: UInt32, renderer: VideoDisplayRenderer, spec: ParentToProxyWindowSpec) {
+        interactiveView.upsertOverlay(windowID: windowID, renderer: renderer, spec: spec)
+    }
+
+    func removeOverlay(windowID: UInt32) {
+        interactiveView.removeOverlay(windowID: windowID)
+    }
+
+    func refreshOverlayPlacement() {
+        interactiveView.needsLayout = true
+    }
+
     func restoreScalePreference(key: String, defaults: UserDefaults? = nil) {
         interactiveView.restoreScalePreference(key: key, defaults: defaults)
     }
@@ -120,11 +334,13 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
 
     func closeProgrammatically() {
         isClosingProgrammatically = true
+        interactiveView.removeAllOverlays()
         interactiveView.stopSessionRecording()
         window?.close()
     }
 
     func windowWillClose(_ notification: Notification) {
+        interactiveView.removeAllOverlays()
         interactiveView.releaseRemoteInput()
         interactiveView.cancelZoomResizeFallback()
         interactiveView.stopSessionRecording()
@@ -138,6 +354,10 @@ final class ProxyWindowController: NSWindowController, NSWindowDelegate {
         if !isFloatingPopover {
             onWindowMovedByUser?()
         }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        interactiveView.unmarkText()
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -589,7 +809,10 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             }
         }
     }
-    private var markedTextStorage = NSAttributedString()
+    private let markedTextLayer = CATextLayer()
+    private var markedTextStorage = NSAttributedString() {
+        didSet { layoutMarkedText() }
+    }
     private var remoteTextCaret: CGRect?
 
     func updateTextCaret(_ rect: CGRect?) {
@@ -600,6 +823,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
            rect.minX <= remoteLogicalSize.width + 2, rect.minY <= remoteLogicalSize.height + 2 {
             remoteTextCaret = rect
         } else { remoteTextCaret = nil }
+        layoutMarkedText()
         inputContext?.invalidateCharacterCoordinates()
     }
     private var currentRemoteCursor: NSCursor = .arrow
@@ -625,6 +849,8 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     private var activeRemoteButtons: Set<UInt32> = []
     private var activeRemoteKeys: [UInt32: UInt32] = [:]
     private var lastRemotePoint: (x: Float, y: Float) = (0, 0)
+    private var overlayViews: [UInt32: ProxyOverlayView] = [:]
+    var overlayWindowIDs: Set<UInt32> { Set(overlayViews.keys) }
     private var sessionRecorder: SessionRecorder?
     private var recordingSampleTimer: Timer?
     private var isSamplingRecordingFrame = false
@@ -643,6 +869,14 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
 
         debugHUD.isHidden = true
         addSubview(debugHUD)
+
+        markedTextLayer.isHidden = true
+        markedTextLayer.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 0.96).cgColor
+        markedTextLayer.cornerRadius = 4
+        markedTextLayer.alignmentMode = .center
+        markedTextLayer.truncationMode = .end
+        markedTextLayer.zPosition = 1
+        layer?.addSublayer(markedTextLayer)
 
         dropOverlay.isHidden = true
         addSubview(dropOverlay)
@@ -692,11 +926,64 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     func setViewOnly(_ enabled: Bool) {
         guard enabled != isViewOnly else { return }
         isViewOnly = enabled
+        for overlay in overlayViews.values {
+            overlay.inputEnabled = !enabled
+        }
         if enabled {
             releaseRemoteInput()
             markedTextStorage = NSAttributedString()
             pendingDragOutItems.removeAll()
             dropOverlay.isHidden = true
+        }
+    }
+
+    func upsertOverlay(windowID: UInt32, renderer: VideoDisplayRenderer, spec: ParentToProxyWindowSpec) {
+        if let overlay = overlayViews[windowID] {
+            overlay.updateSpec(spec)
+        } else {
+            let overlay = ProxyOverlayView(windowID: windowID, bridge: bridge, renderer: renderer, spec: spec)
+            overlay.inputEnabled = !isViewOnly
+            addSubview(overlay, positioned: .below, relativeTo: hoverBar)
+            overlayViews[windowID] = overlay
+        }
+        needsLayout = true
+    }
+
+    func removeOverlay(windowID: UInt32) {
+        guard let overlay = overlayViews.removeValue(forKey: windowID) else { return }
+        overlay.releaseInput()
+        overlay.removeFromSuperview()
+    }
+
+    func removeAllOverlays() {
+        let overlays = Array(overlayViews.values)
+        overlayViews.removeAll()
+        for overlay in overlays {
+            overlay.releaseInput()
+            overlay.removeFromSuperview()
+        }
+    }
+
+    private func layoutOverlays() {
+        guard !overlayViews.isEmpty else { return }
+        let videoRect = remoteVideoRect
+        let visibleRect = videoRect.intersection(bounds)
+        guard !visibleRect.isEmpty else { return }
+        let parentW = max(1, remoteLogicalSize.width)
+        let parentH = max(1, remoteLogicalSize.height)
+        let scaleX = videoRect.width / parentW
+        let scaleY = videoRect.height / parentH
+        for overlay in overlayViews.values {
+            let width = overlay.remoteLogicalSize.width * scaleX
+            let height = overlay.remoteLogicalSize.height * scaleY
+            let x = videoRect.minX + overlay.relX * scaleX
+            let y = videoRect.maxY - overlay.relY * scaleY - height
+            overlay.frame = NSRect(
+                x: min(max(x, visibleRect.minX), max(visibleRect.minX, visibleRect.maxX - width)),
+                y: min(max(y, visibleRect.minY), max(visibleRect.minY, visibleRect.maxY - height)),
+                width: width,
+                height: height
+            )
         }
     }
 
@@ -1384,6 +1671,8 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
             topInset: isHoverBarVisible && toolbarPlacement == .top ? HoverTitlebarView.barHeight + 10 : 10
         )
         dropOverlay.frame = bounds
+        layoutOverlays()
+        layoutMarkedText()
         if remoteTextCaret != nil { inputContext?.invalidateCharacterCoordinates() }
     }
 
@@ -1486,6 +1775,10 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         let local = convert(event.locationInWindow, from: nil)
         setHoverBarVisible(shouldRevealToolbar(at: local))
         guard !isViewOnly else { return }
+        let overInteractiveOverlay = overlayViews.values.contains {
+            !$0.isOverlayPreview && $0.frame.contains(local)
+        }
+        guard !overInteractiveOverlay else { return }
         let now = CFAbsoluteTimeGetCurrent()
         guard remoteVideoRect.contains(local), now - lastHoverSentAt >= 0.032 else { return }
         lastHoverSentAt = now
@@ -1889,6 +2182,31 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     }
 
     // MARK: - NSTextInputClient (Native Local Chinese IME Support)
+
+    private func layoutMarkedText() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard hasMarkedText(), let window, bounds.width > 0, bounds.height > 0 else {
+            markedTextLayer.isHidden = true
+            markedTextLayer.string = nil
+            return
+        }
+        let caret = convert(window.convertFromScreen(firstRect(forCharacterRange: markedRange(), actualRange: nil)), from: nil)
+        let font = NSFont.systemFont(ofSize: min(max(caret.height * 0.8, 12), 24))
+        let text = NSAttributedString(string: markedTextStorage.string, attributes: [
+            .font: font, .foregroundColor: NSColor.white, .underlineStyle: NSUnderlineStyle.single.rawValue,
+        ])
+        let size = text.size()
+        let width = min(bounds.width, ceil(size.width) + 12)
+        let height = min(bounds.height, max(caret.height, ceil(size.height) + 4))
+        markedTextLayer.string = text
+        markedTextLayer.contentsScale = window.backingScaleFactor
+        markedTextLayer.frame = CGRect(x: min(max(caret.minX, bounds.minX), bounds.maxX - width),
+                                       y: min(max(caret.minY, bounds.minY), bounds.maxY - height),
+                                       width: width, height: height)
+        markedTextLayer.isHidden = false
+    }
 
     func insertText(_ string: Any, replacementRange: NSRange) {
         guard !isViewOnly else { return }

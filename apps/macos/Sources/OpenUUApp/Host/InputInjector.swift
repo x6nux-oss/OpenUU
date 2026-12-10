@@ -468,9 +468,6 @@ final class InputInjector: @unchecked Sendable {
             }
             if let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: isDown) {
                 ev.flags = flags
-                if isRepeat {
-                    ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
-                }
                 let isSystemGlobalShortcut =
                     (flags.contains(.maskCommand) && (keyCode == 49 /* Space */ || keyCode == 48 /* Tab */)) ||
                     (flags.contains(.maskControl) && (keyCode == 123 || keyCode == 124 || keyCode == 125 || keyCode == 126)) ||
@@ -484,6 +481,9 @@ final class InputInjector: @unchecked Sendable {
                     }
                     ev.postToPid(targetPID)
                 } else {
+                    if isRepeat {
+                        ev.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+                    }
                     if !isRemoteMouseButtonDown && !isSystemGlobalShortcut {
                         let changed = bringTargetWindowToFront(windowID: effectiveWinID, rawFrame: resolved.frame, windowLayer: resolved.layer, clickPoint: nil)
                         if changed && isDown {
@@ -1299,8 +1299,8 @@ final class InputInjector: @unchecked Sendable {
         while idx < utf16.count {
             let end = min(idx + chunkSize, utf16.count)
             var slice = Array(utf16[idx..<end])
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: Self.unicodeTextVirtualKey, keyDown: true),
+               let up = CGEvent(keyboardEventSource: nil, virtualKey: Self.unicodeTextVirtualKey, keyDown: false) {
                 down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 down.flags = []
@@ -1342,6 +1342,8 @@ final class InputInjector: @unchecked Sendable {
         }
         return raw
     }
+
+    private static let unicodeTextVirtualKey = CGKeyCode(UInt16.max)
 
     private func cgFlags(from mask: UInt32) -> CGEventFlags {
         var flags: CGEventFlags = []

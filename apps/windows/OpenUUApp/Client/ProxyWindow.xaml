@@ -33,11 +33,25 @@
                RenderOptions.BitmapScalingMode="HighQuality"
                IsHitTestVisible="False" />
 
+        <Canvas x:Name="PopoverLayer" IsHitTestVisible="False" />
+
         <Canvas IsHitTestVisible="False">
             <TextBox x:Name="ImeInputBox"
                      Width="1" Height="20" Padding="0" BorderThickness="0"
                      Opacity="0" Focusable="True"
                      InputMethod.IsInputMethodEnabled="True" />
+            <Border x:Name="ImePreeditPanel"
+                    Visibility="Collapsed"
+                    Background="#E61E293B"
+                    BorderBrush="#66FFFFFF"
+                    BorderThickness="1"
+                    CornerRadius="3"
+                    Padding="4,2">
+                <TextBlock x:Name="ImePreeditText"
+                           Foreground="#F8FAFC"
+                           FontSize="16"
+                           TextTrimming="CharacterEllipsis" />
+            </Border>
         </Canvas>
 
         <!-- Placeholder shown briefly before first keyframe arrives -->

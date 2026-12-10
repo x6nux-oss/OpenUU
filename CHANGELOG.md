@@ -8,6 +8,9 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### English
 
+- Fix Windows single-window forwarding of committed IME text and repeated Backspace presses. While composing locally, Backspace edits the composition.
+- Show uncommitted IME text, such as Pinyin, at the mapped remote caret on Windows and macOS controllers.
+- Compose attached menus and floating popovers inside the parent window on Windows and macOS controllers. Pointer input follows the overlaid content.
 - Add Windows host quality and bitrate caps, 120 FPS and unlimited capture options, and controller actions to copy screenshots, send remote shortcuts, and select multiple files.
 - Restore the Windows controller's text input focus after toolbar actions. On macOS hosts, refocus the requested window before delivering committed text when a sibling window still holds focus.
 - Recover video from queue overflow and WebRTC/QUIC changes with a fresh keyframe. The desktop monitor distinguishes a lack of incoming frames from a picture that is not updating.
@@ -40,6 +43,9 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### 简体中文
 
+- 修复 Windows 单窗口中文候选上屏和长按退格转发。输入法组词期间，退格用于编辑本地组词内容。
+- Windows 和 macOS 控制端在远端光标的映射位置显示尚未提交的拼音等组词文字。
+- Windows 和 macOS 控制端将附属于主窗口的菜单和浮动弹层叠加在主画面内，并按叠加位置转发鼠标操作。
 - Windows 被控端新增最高画质、码率上限、120 FPS 与无上限选项。控制端新增复制截图、发送远端快捷键、多选文件发送。
 - Windows 控制端执行工具栏操作后恢复文字输入焦点。macOS 被控端发现同一应用的其他窗口占用焦点时，先恢复目标窗口的焦点再提交文字。
 - 视频队列溢出或在 WebRTC 和 QUIC 之间切换时，使用新的关键帧恢复画面。桌面监控区分「暂无新帧」与「收帧中，等待画面」。

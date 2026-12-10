@@ -559,6 +559,7 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
 
     private var proxyWindows: [UInt32: ProxyWindowController] = [:]
     private var knownWindows: [UInt32: ParentToProxyWindowSpec] = [:]
+    private var videoWindowSizes: [UInt32: (width: UInt16, height: UInt16)] = [:]
     private var locallyClosedWindows: Set<UInt32> = []
     private var showDebugHUD = false
     private var debugHUDPosition: VideoHUDPosition = .bottomLeft
@@ -665,8 +666,8 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
                     if self.locallyClosedWindows.contains(winID) {
                         return
                     }
-                    let ctrl = self.ensureProxyWindow(for: winID)
-                    ctrl.syncRemoteFrameSize(windowID: winID, width: w, height: h)
+                    self.videoWindowSizes[winID] = (w, h)
+                    self.syncHostedSurface(for: winID)
                     router.markWindowSynced(windowID: winID, width: w, height: h)
                 }
             }
@@ -838,17 +839,26 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
 
         case .windowTopologyItem:
             guard let spec = msg.windowSpec else { return }
-            knownWindows[spec.windowID] = spec
-            if let ctrl = proxyWindows[spec.windowID] {
-                applyWindowSpec(spec, to: ctrl)
+            let previous = knownWindows.updateValue(spec, forKey: spec.windowID)
+            if let previous, let oldParent = overlayParent(of: previous), oldParent != overlayParent(of: spec) {
+                proxyWindows[oldParent]?.removeOverlay(windowID: spec.windowID)
+            }
+            if overlayParent(of: spec) == nil, let controller = proxyWindows[spec.windowID] {
+                applyWindowSpec(spec, to: controller)
+            } else {
+                syncHostedSurface(for: spec.windowID)
             }
 
         case .closeWindow:
             guard let winID = msg.windowID else { return }
+            let closingSpec = knownWindows[winID]
             knownWindows.removeValue(forKey: winID)
+            videoWindowSizes.removeValue(forKey: winID)
             locallyClosedWindows.remove(winID)
             fastVideoRouter.unregister(windowID: winID)
-            if let ctrl = proxyWindows.removeValue(forKey: winID) {
+            if let closingSpec, let parentID = overlayParent(of: closingSpec) {
+                proxyWindows[parentID]?.removeOverlay(windowID: winID)
+            } else if let ctrl = proxyWindows.removeValue(forKey: winID) {
                 ctrl.closeProgrammatically()
             }
 
@@ -988,6 +998,47 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
 
     // MARK: - Hosted Window Management
 
+    private func configureRendererFeedback(windowID: UInt32, renderer: VideoDisplayRenderer) {
+        let feedbackClient = ipcClient
+        renderer.setVideoFeedbackHandler { [weak feedbackClient] sample in
+            feedbackClient?.sendControl(ProxyToParentControl(kind: .videoFeedback, windowID: windowID, videoFeedback: sample))
+        }
+        renderer.setVideoRecoveryHandler { [weak feedbackClient] in
+            feedbackClient?.sendControl(ProxyToParentControl(kind: .requestVideoKeyframe, windowID: windowID))
+        }
+    }
+
+    private func overlayParent(of spec: ParentToProxyWindowSpec) -> UInt32? {
+        guard spec.kind == 2, spec.parentWindowID != 0, spec.parentWindowID != spec.windowID else { return nil }
+        return spec.parentWindowID
+    }
+
+    private func syncHostedSurface(for windowID: UInt32) {
+        guard let size = videoWindowSizes[windowID], !locallyClosedWindows.contains(windowID) else { return }
+        if let spec = knownWindows[windowID], let parentID = overlayParent(of: spec) {
+            guard let parent = proxyWindows[parentID],
+                  spec.width.isFinite, spec.height.isFinite, spec.width > 0, spec.height > 0,
+                  spec.relX.isFinite, spec.relY.isFinite else { return }
+            if let standalone = proxyWindows.removeValue(forKey: windowID) {
+                standalone.closeProgrammatically()
+            }
+            let renderer = fastVideoRouter.renderer(for: windowID)
+            if !parent.overlayWindowIDs.contains(windowID) {
+                configureRendererFeedback(windowID: windowID, renderer: renderer)
+            }
+            parent.upsertOverlay(windowID: windowID, renderer: renderer, spec: spec)
+            return
+        }
+        let isNewWindow = proxyWindows[windowID] == nil
+        let controller = ensureProxyWindow(for: windowID)
+        controller.syncRemoteFrameSize(windowID: windowID, width: size.width, height: size.height)
+        if isNewWindow {
+            for child in knownWindows.values.filter({ overlayParent(of: $0) == windowID }) {
+                syncHostedSurface(for: child.windowID)
+            }
+        }
+    }
+
     private func ensureProxyWindow(for windowID: UInt32) -> ProxyWindowController {
         if let existing = proxyWindows[windowID] {
             return existing
@@ -1008,13 +1059,7 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
 
         let winTitle = (spec?.title.isEmpty == false) ? spec!.title : title
         let renderer = fastVideoRouter.renderer(for: windowID)
-        let feedbackClient = ipcClient
-        renderer.setVideoFeedbackHandler { [weak feedbackClient] sample in
-            feedbackClient?.sendControl(ProxyToParentControl(kind: .videoFeedback, windowID: windowID, videoFeedback: sample))
-        }
-        renderer.setVideoRecoveryHandler { [weak feedbackClient] in
-            feedbackClient?.sendControl(ProxyToParentControl(kind: .requestVideoKeyframe, windowID: windowID))
-        }
+        configureRendererFeedback(windowID: windowID, renderer: renderer)
         let controller = ProxyWindowController(
             bridge: inputSink,
             renderer: renderer,
@@ -1059,6 +1104,7 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.locallyClosedWindows.insert(closedID)
             self.proxyWindows.removeValue(forKey: closedID)
+            self.videoWindowSizes.removeValue(forKey: closedID)
             self.fastVideoRouter.suppress(windowID: closedID)
 
             // Close any floating child popovers anchored to this window locally as well.
@@ -1067,12 +1113,9 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
                 .map(\.windowID)
             for childID in childIDs {
                 self.locallyClosedWindows.insert(childID)
+                self.videoWindowSizes.removeValue(forKey: childID)
                 self.fastVideoRouter.suppress(windowID: childID)
-                if let childCtrl = self.proxyWindows.removeValue(forKey: childID) {
-                    childCtrl.closeProgrammatically()
-                }
             }
-
             self.ipcClient.sendControl(
                 ProxyToParentControl(kind: .windowClosedByUser, windowID: closedID)
             )
@@ -1117,10 +1160,8 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
     }
 
     private func refreshFloatingPopoversPlacement() {
-        for (winID, ctrl) in proxyWindows {
-            if let spec = knownWindows[winID], spec.kind == 2 {
-                applyWindowSpec(spec, to: ctrl)
-            }
+        for ctrl in proxyWindows.values where !ctrl.overlayWindowIDs.isEmpty {
+            ctrl.refreshOverlayPlacement()
         }
     }
 
@@ -1148,7 +1189,13 @@ final class DockProxyRunner: NSObject, NSApplicationDelegate {
 
     private func focusHostedWindows(preferredWindowID: UInt32?, fromPID: Int32? = nil) {
         activateCurrentProcessCooperatively(fromPID: fromPID)
-        if let winID = preferredWindowID, let ctrl = proxyWindows[winID], let win = ctrl.window {
+        let hostWindowID: UInt32? = preferredWindowID.flatMap { winID in
+            if let spec = knownWindows[winID], spec.kind == 2, spec.parentWindowID != 0 {
+                return spec.parentWindowID
+            }
+            return winID
+        }
+        if let winID = hostWindowID, let ctrl = proxyWindows[winID], let win = ctrl.window {
             if win.isMiniaturized {
                 win.deminiaturize(nil)
             }

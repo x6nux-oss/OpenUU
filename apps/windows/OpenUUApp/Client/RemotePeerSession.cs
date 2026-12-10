@@ -334,6 +334,8 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     public ObservableCollection<RemoteAppSummary> RemoteApps { get; } = new();
 
     private readonly Dictionary<uint, ProxyWindow> _proxyWindows = new();
+    private readonly Dictionary<uint, ProxyWindow> _embeddedPopoverOwners = new();
+    private readonly Dictionary<uint, (ushort Width, ushort Height)> _latestWindowFrames = new();
     private readonly Dictionary<uint, WindowTopologyItem> _knownWindows = new();
     private readonly HashSet<uint> _locallyClosedWindows = new();
     private readonly Dictionary<string, ImageSource> _compositedIcons = new(StringComparer.OrdinalIgnoreCase);
@@ -732,8 +734,8 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                 {
                     if (_locallyClosedWindows.Contains(winId))
                         return;
-                    var pw = EnsureProxyWindow(winId);
-                    pw.SyncRemoteFrameSize(winId, w, h);
+                    _latestWindowFrames[winId] = (w, h);
+                    SyncWindowFrame(winId);
                 });
             }
         };
@@ -863,6 +865,8 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         foreach (var pw in _proxyWindows.Values)
             pw.CloseProgrammatically();
         _proxyWindows.Clear();
+        _embeddedPopoverOwners.Clear();
+        _latestWindowFrames.Clear();
         OpenWindowCount = 0;
         VideoRouter.Clear();
         _knownWindows.Clear();
@@ -935,7 +939,21 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         }
 
         foreach (var id in _knownWindows.Keys.Where(id => !activeIds.Contains(id)).ToList())
+        {
             _knownWindows.Remove(id);
+            _latestWindowFrames.Remove(id);
+            if (_embeddedPopoverOwners.Remove(id, out var owner))
+            {
+                owner.RemoveEmbeddedPopover(id);
+                VideoRouter.Unregister(id);
+                _windowToBundleId.Remove(id);
+            }
+            else if (!_proxyWindows.ContainsKey(id))
+            {
+                VideoRouter.Unregister(id);
+                _windowToBundleId.Remove(id);
+            }
+        }
 
         foreach (var item in remoteWindows.Where(w => w.Kind == 0))
             BindBundleId(item);
@@ -943,12 +961,11 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
             BindBundleId(item);
 
         foreach (var item in remoteWindows)
-        {
             _knownWindows[item.WindowId] = item;
-            if (_proxyWindows.TryGetValue(item.WindowId, out var pw))
-            {
+        foreach (var item in remoteWindows)
+        {
+            if (_proxyWindows.TryGetValue(item.WindowId, out var pw) && !IsEmbeddedPopover(item))
                 ApplyTopologyToProxyWindow(item, pw);
-            }
         }
 
         foreach (var kv in _proxyWindows.Where(kv => !activeIds.Contains(kv.Key)).ToList())
@@ -960,11 +977,75 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
             kv.Value.CloseProgrammatically();
         }
 
+        foreach (var item in remoteWindows)
+        {
+            if (IsEmbeddedPopover(item) || !_proxyWindows.ContainsKey(item.WindowId))
+                SyncWindowFrame(item.WindowId);
+        }
+
         if (remoteWindows.Count == 0)
             _openedBundleIds.Clear();
 
         OpenWindowCount = _proxyWindows.Count;
         OnStateMutated?.Invoke();
+    }
+
+    private static bool IsEmbeddedPopover(WindowTopologyItem item) =>
+        item.Kind == 2 && item.ParentWindowId != 0 && item.ParentWindowId != item.WindowId;
+
+    private void SyncWindowFrame(uint windowId)
+    {
+        if (!_latestWindowFrames.TryGetValue(windowId, out var size) ||
+            _locallyClosedWindows.Contains(windowId))
+            return;
+
+        if (!_knownWindows.TryGetValue(windowId, out var item))
+        {
+            if (IsDesktopWindowId(windowId))
+                EnsureProxyWindow(windowId).SyncRemoteFrameSize(windowId, size.Width, size.Height);
+            return;
+        }
+
+        if (IsEmbeddedPopover(item))
+        {
+            if (!TryAttachEmbeddedPopover(item))
+            {
+                if (_embeddedPopoverOwners.Remove(windowId, out var staleOwner))
+                    staleOwner.RemoveEmbeddedPopover(windowId);
+                if (HasValidPopoverTopology(item) && _proxyWindows.Remove(windowId, out var staleStandalone))
+                    staleStandalone.CloseProgrammatically();
+            }
+            return;
+        }
+
+        if (_embeddedPopoverOwners.Remove(windowId, out var owner))
+            owner.RemoveEmbeddedPopover(windowId);
+        bool isNewWindow = !_proxyWindows.ContainsKey(windowId);
+        EnsureProxyWindow(windowId).SyncRemoteFrameSize(windowId, size.Width, size.Height);
+        if (isNewWindow)
+        {
+            foreach (var child in _knownWindows.Values.Where(child => child.ParentWindowId == windowId && IsEmbeddedPopover(child)).ToArray())
+                SyncWindowFrame(child.WindowId);
+        }
+    }
+
+    private static bool HasValidPopoverTopology(WindowTopologyItem item) =>
+        item.Width > 0 && item.Height > 0 &&
+        float.IsFinite(item.Width) && float.IsFinite(item.Height) &&
+        float.IsFinite(item.RelX) && float.IsFinite(item.RelY);
+
+    private bool TryAttachEmbeddedPopover(WindowTopologyItem item)
+    {
+        if (!IsEmbeddedPopover(item) || !HasValidPopoverTopology(item) ||
+            !_proxyWindows.TryGetValue(item.ParentWindowId, out var owner) ||
+            _locallyClosedWindows.Contains(item.WindowId)) return false;
+        if (_embeddedPopoverOwners.TryGetValue(item.WindowId, out var previousOwner) && previousOwner != owner)
+            previousOwner.RemoveEmbeddedPopover(item.WindowId);
+        if (_proxyWindows.Remove(item.WindowId, out var standalone))
+            standalone.CloseProgrammatically();
+        owner.SetEmbeddedPopover(item, VideoRouter.RendererFor(item.WindowId), IsPopoverPreview(item));
+        _embeddedPopoverOwners[item.WindowId] = owner;
+        return true;
     }
 
     private ProxyWindow EnsureProxyWindow(uint windowId)
@@ -1024,12 +1105,14 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
             VideoRouter.Suppress(closedId);
 
             var childIds = _knownWindows.Values
-                .Where(w => w.ParentWindowId == closedId)
+                .Where(w => w.Kind == 2 && w.ParentWindowId == closedId)
                 .Select(w => w.WindowId)
                 .ToList();
             foreach (var cid in childIds)
             {
                 _locallyClosedWindows.Add(cid);
+                _latestWindowFrames.Remove(cid);
+                if (_embeddedPopoverOwners.Remove(cid, out var owner)) owner.RemoveEmbeddedPopover(cid);
                 VideoRouter.Suppress(cid);
                 _windowToBundleId.Remove(cid);
                 if (_proxyWindows.Remove(cid, out var childPw))
@@ -1037,6 +1120,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
             }
 
             Bridge.StopRemoteSession(closedId);
+            _latestWindowFrames.Remove(closedId);
             if (_windowToBundleId.Remove(closedId, out var closedBid) && !_windowToBundleId.Values.Contains(closedBid))
                 _openedBundleIds.Remove(closedBid);
 
@@ -1073,28 +1157,23 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         }
 
         bool isPopover = item.Kind == 2;
-        float myArea = item.Width * item.Height;
-        bool isOverlayPreview = isPopover && _knownWindows.Values.Any(other =>
-            other.WindowId != item.WindowId &&
-            other.Kind == 2 &&
-            other.ParentWindowId == item.ParentWindowId &&
-            (other.Width * other.Height) > myArea + 100f);
-
-        pw.ConfigureFloatingPopover(isPopover, isOverlayPreview);
+        pw.ConfigureFloatingPopover(isPopover, isPopover && IsPopoverPreview(item));
         if (isPopover && item.ParentWindowId != 0 && _proxyWindows.TryGetValue(item.ParentWindowId, out var parentPw))
         {
             var parentRemote = parentPw.RemoteLogicalSize;
             var parentBounds = parentPw.RemoteContentBounds;
             double scaleX = parentRemote.Width > 10 ? parentBounds.Width / parentRemote.Width : 1.0;
             double scaleY = parentRemote.Height > 10 ? parentBounds.Height / parentRemote.Height : 1.0;
-            pw.UpdatePopoverPlacement(
-                parentBounds,
-                item.RelX * scaleX,
-                item.RelY * scaleY,
-                new System.Windows.Size(item.Width, item.Height), scaleX, scaleY
-            );
+            pw.UpdatePopoverPlacement(parentBounds, item.RelX * scaleX, item.RelY * scaleY,
+                new System.Windows.Size(item.Width, item.Height), scaleX, scaleY);
         }
     }
+
+    private bool IsPopoverPreview(WindowTopologyItem item) => _knownWindows.Values.Any(other =>
+            other.WindowId != item.WindowId &&
+            other.Kind == 2 &&
+            other.ParentWindowId == item.ParentWindowId &&
+            (other.Width * other.Height) > item.Width * item.Height + 100f);
 
     private void RefreshFloatingPopoversPlacement()
     {

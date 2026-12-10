@@ -9,6 +9,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Shell;
 using System.Windows.Threading;
 using Button = System.Windows.Controls.Button;
+using Image = System.Windows.Controls.Image;
 using MessageBox = System.Windows.MessageBox;
 using OpenFileDialog = Microsoft.Win32.OpenFileDialog;
 using Orientation = System.Windows.Controls.Orientation;
@@ -87,8 +88,27 @@ public partial class ProxyWindow : Window
 
     private bool _isLeftMouseDown;
     private bool _didStartLocalDragOut;
-    private readonly HashSet<MouseButton> _forwardedMouseButtons = new();
-    private readonly HashSet<uint> _pressedRemoteKeys = new();
+    private readonly Dictionary<MouseButton, MouseTarget> _forwardedMouseButtons = new();
+    private readonly Dictionary<uint, EmbeddedPopover> _embeddedPopovers = new();
+    private uint _hoveredWindowId;
+    private uint _keyboardPopoverId;
+
+    private readonly record struct MouseTarget(uint WindowId, Rect Bounds, System.Windows.Size LogicalSize)
+    {
+        public (float X, float Y) Map(System.Windows.Point point) => (
+            (float)(Math.Clamp((point.X - Bounds.Left) / Math.Max(1, Bounds.Width), 0, 1) * LogicalSize.Width),
+            (float)(Math.Clamp((point.Y - Bounds.Top) / Math.Max(1, Bounds.Height), 0, 1) * LogicalSize.Height));
+    }
+
+    private sealed class EmbeddedPopover(Image image, VideoDisplayRenderer renderer)
+    {
+        public Image Image { get; } = image;
+        public VideoDisplayRenderer Renderer { get; } = renderer;
+        public WindowTopologyItem Topology { get; set; } = null!;
+        public Rect Bounds { get; set; }
+        public bool PassThrough { get; set; }
+    }
+    private readonly Dictionary<uint, uint> _pressedRemoteKeys = new();
     private System.Windows.Point _lastMouseLocalPt;
     private System.Windows.Point? _lastImeClick;
     private Rect? _remoteTextCaret;
@@ -208,6 +228,7 @@ public partial class ProxyWindow : Window
         InteractiveSurface.SizeChanged += (_, args) =>
         {
             PositionInputMethod();
+            LayoutEmbeddedPopovers();
             if (_interactiveResizeStart != null && CanResizeRemoteWindow && !_suppressResizeSync &&
                 !_isApplyingProgrammaticSize && Environment.TickCount64 - _lastResizeSentMs >= 75)
                 SendRemoteWindowSize(args.NewSize);
@@ -215,6 +236,11 @@ public partial class ProxyWindow : Window
         Closing += (_, _) =>
         {
             ReleaseForwardedRemoteInput();
+            foreach (var id in _embeddedPopovers.Keys.ToArray()) RemoveEmbeddedPopover(id);
+            Renderer.OnBitmapReplaced = null;
+            Renderer.OnFrameSizePresented = null;
+            Renderer.OnTelemetryUpdated = null;
+            Renderer.OnRequestKeyframe = null;
             CancelZoomResizeFallback();
             StopRecordingBlocking();
             _hudIdleTimer?.Stop();
@@ -232,14 +258,22 @@ public partial class ProxyWindow : Window
         InteractiveSurface.MouseWheel += OnSurfaceMouseWheel;
         InteractiveSurface.PreviewKeyDown += OnSurfacePreviewKeyDown;
         InteractiveSurface.PreviewKeyUp += OnSurfacePreviewKeyUp;
-        InteractiveSurface.PreviewTextInput += OnSurfaceTextInput;
-        ImeInputBox.LostKeyboardFocus += (_, _) => _isImeComposing = false;
-        TextCompositionManager.AddPreviewTextInputStartHandler(ImeInputBox, (_, _) => _isImeComposing = true);
-        TextCompositionManager.AddPreviewTextInputUpdateHandler(ImeInputBox, (_, _) => _isImeComposing = true);
+        ImeInputBox.AddHandler(TextCompositionManager.TextInputEvent,
+            new TextCompositionEventHandler(OnImeTextCommitted), handledEventsToo: true);
+        ImeInputBox.LostKeyboardFocus += (_, _) =>
+        {
+            _isImeComposing = false;
+            HideImePreedit();
+        };
+        TextCompositionManager.AddPreviewTextInputStartHandler(ImeInputBox,
+            (_, e) => BeginImeComposition(e.TextComposition.CompositionText));
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(ImeInputBox,
+            (_, e) => UpdateImeComposition(e.TextComposition.CompositionText));
         VideoImage.SizeChanged += (_, _) =>
         {
             PositionInputMethod();
             UpdateEnhancementViewport();
+            LayoutEmbeddedPopovers();
         };
 
         DragEnter += OnWindowDragEnter;
@@ -448,6 +482,7 @@ public partial class ProxyWindow : Window
         bool sizeChanged = Math.Abs(RemoteLogicalSize.Width - logW) > 2.0 ||
                            Math.Abs(RemoteLogicalSize.Height - logH) > 2.0;
         RemoteLogicalSize = new System.Windows.Size(logW, logH);
+        LayoutEmbeddedPopovers();
         if (isDesktop && !_scaleModeExplicit)
         {
             _scaleMode = LocalScaleMode.Fit;
@@ -762,10 +797,84 @@ public partial class ProxyWindow : Window
 
     private (float X, float Y) MapRemotePoint(System.Windows.Point localPt)
     {
-        Rect content = RemoteVideoRect();
-        double normX = Math.Clamp((localPt.X - content.Left) / Math.Max(1.0, content.Width), 0.0, 1.0);
-        double normY = Math.Clamp((localPt.Y - content.Top) / Math.Max(1.0, content.Height), 0.0, 1.0);
-        return ((float)(normX * RemoteLogicalSize.Width), (float)(normY * RemoteLogicalSize.Height));
+        return MainMouseTarget.Map(localPt);
+    }
+
+    private MouseTarget MainMouseTarget => new(_currentWindowId, RemoteVideoRect(), RemoteLogicalSize);
+    private uint KeyboardTargetId => _keyboardPopoverId == 0 ? _currentWindowId : _keyboardPopoverId;
+
+    private MouseTarget MouseTargetAt(System.Windows.Point point)
+    {
+        foreach (var popup in _embeddedPopovers.Values.Reverse())
+        {
+            if (!popup.PassThrough && popup.Image.Source != null && popup.Bounds.Contains(point))
+                return new MouseTarget(popup.Topology.WindowId, popup.Bounds,
+                    new System.Windows.Size(popup.Topology.Width, popup.Topology.Height));
+        }
+        return MainMouseTarget;
+    }
+
+    internal void SetEmbeddedPopover(WindowTopologyItem item, VideoDisplayRenderer renderer, bool passThrough)
+    {
+        if (item.Width <= 0 || item.Height <= 0 || !float.IsFinite(item.Width) || !float.IsFinite(item.Height) ||
+            !float.IsFinite(item.RelX) || !float.IsFinite(item.RelY))
+            return;
+        if (!_embeddedPopovers.TryGetValue(item.WindowId, out var popup))
+        {
+            var image = new Image { Source = renderer.CurrentBitmap, Stretch = Stretch.Fill };
+            PopoverLayer.Children.Add(image);
+            popup = new EmbeddedPopover(image, renderer);
+            _embeddedPopovers.Add(item.WindowId, popup);
+            renderer.OnBitmapReplaced = bitmap => image.Source = bitmap;
+            renderer.OnRequestKeyframe = _bridge.RequestKeyframe;
+        }
+        popup.Topology = item;
+        popup.PassThrough = passThrough;
+        LayoutEmbeddedPopovers();
+    }
+
+    internal void RemoveEmbeddedPopover(uint windowId)
+    {
+        if (!_embeddedPopovers.Remove(windowId, out var popup)) return;
+        if (_keyboardPopoverId == windowId)
+        {
+            ReleaseForwardedKeys(windowId);
+            _keyboardPopoverId = 0;
+        }
+        foreach (var button in _forwardedMouseButtons.Where(item => item.Value.WindowId == windowId).Select(item => item.Key).ToArray())
+            ReleaseForwardedMouseButton(button, _lastMouseLocalPt, 1);
+        if (_hoveredWindowId == windowId)
+        {
+            _bridge.SendMouse(windowId, 0, 0, type: 4, modifiers: 0);
+            _hoveredWindowId = 0;
+        }
+        popup.Renderer.OnBitmapReplaced = null;
+        popup.Renderer.OnRequestKeyframe = null;
+        popup.Image.Source = null;
+        PopoverLayer.Children.Remove(popup.Image);
+    }
+
+    private void LayoutEmbeddedPopovers()
+    {
+        if (_embeddedPopovers.Count == 0 || RemoteLogicalSize.Width <= 0 || RemoteLogicalSize.Height <= 0) return;
+        var video = RemoteVideoRect();
+        var visible = Rect.Intersect(video, new Rect(InteractiveSurface.RenderSize));
+        if (visible.IsEmpty || visible.Width <= 0 || visible.Height <= 0) return;
+        double scaleX = video.Width / RemoteLogicalSize.Width;
+        double scaleY = video.Height / RemoteLogicalSize.Height;
+        foreach (var popup in _embeddedPopovers.Values)
+        {
+            var item = popup.Topology;
+            double width = Math.Max(1, item.Width * scaleX);
+            double height = Math.Max(1, item.Height * scaleY);
+            double left = Math.Clamp(video.Left + item.RelX * scaleX, visible.Left, Math.Max(visible.Left, visible.Right - width));
+            double top = Math.Clamp(video.Top + item.RelY * scaleY, visible.Top, Math.Max(visible.Top, visible.Bottom - height));
+            popup.Bounds = new Rect(left, top, width, height);
+            popup.Image.Width = width;
+            popup.Image.Height = height;
+            Canvas.SetLeft(popup.Image, left);
+            Canvas.SetTop(popup.Image, top);
+        }
     }
 
     private bool IsOverRemoteContent(System.Windows.Point point) => RemoteVideoRect().Contains(point);
@@ -836,6 +945,7 @@ public partial class ProxyWindow : Window
         Canvas.SetTop(ImeInputBox, top);
         ImeInputBox.Height = Math.Max(1, lineHeight);
         ImeInputBox.FontSize = Math.Clamp(lineHeight * 0.8, 8, 40);
+        PositionImePreedit();
         if (_hwnd == IntPtr.Zero) return;
         IntPtr hImc = Win32Interop.ImmGetContext(_hwnd);
         if (hImc == IntPtr.Zero) return;
@@ -869,6 +979,65 @@ public partial class ProxyWindow : Window
         {
             Win32Interop.ImmReleaseContext(_hwnd, hImc);
         }
+    }
+
+    private void BeginImeComposition(string? text)
+    {
+        _isImeComposing = true;
+        if (!_isViewOnly && !string.IsNullOrEmpty(text))
+        {
+            ShowImePreedit(text);
+            return;
+        }
+        HideImePreedit();
+    }
+
+    private void UpdateImeComposition(string? text)
+    {
+        bool composing = !string.IsNullOrEmpty(text);
+        _isImeComposing = composing;
+        if (composing && !_isViewOnly)
+        {
+            ShowImePreedit(text ?? string.Empty);
+            return;
+        }
+        HideImePreedit();
+    }
+
+    private void ShowImePreedit(string text)
+    {
+        ImePreeditText.Text = text;
+        ImePreeditPanel.Visibility = Visibility.Visible;
+        PositionImePreedit();
+    }
+
+    private void HideImePreedit()
+    {
+        ImePreeditPanel.Visibility = Visibility.Collapsed;
+        ImePreeditText.Text = string.Empty;
+    }
+
+    private void PositionImePreedit()
+    {
+        if (ImePreeditPanel.Visibility != Visibility.Visible) return;
+        double width = Math.Max(1, InteractiveSurface.ActualWidth);
+        double height = Math.Max(1, InteractiveSurface.ActualHeight);
+        double left = Canvas.GetLeft(ImeInputBox);
+        double top = Canvas.GetTop(ImeInputBox);
+        if (!double.IsFinite(left)) left = 0;
+        if (!double.IsFinite(top)) top = 0;
+        double lineHeight = Math.Max(12, ImeInputBox.Height);
+        ImePreeditText.FontSize = Math.Clamp(lineHeight * 0.8, 8, 40);
+        double availableWidth = Math.Max(20, width - 4);
+        ImePreeditPanel.MaxWidth = availableWidth;
+        ImePreeditPanel.Measure(new System.Windows.Size(availableWidth, height));
+        var desired = ImePreeditPanel.DesiredSize;
+        double panelWidth = Math.Min(Math.Max(1, desired.Width), availableWidth);
+        double panelHeight = Math.Min(Math.Max(1, desired.Height), height);
+        left = Math.Clamp(left, 0, Math.Max(0, width - panelWidth));
+        Canvas.SetLeft(ImePreeditPanel, left);
+        Canvas.SetTop(ImePreeditPanel,
+            top + panelHeight <= height ? top : Math.Max(0, top - panelHeight));
     }
 
     private void RestoreImeFocus()
@@ -911,28 +1080,29 @@ public partial class ProxyWindow : Window
             ReleaseForwardedMouseButton(MouseButton.Middle, local, 1);
 
         MouseButton? pressedButton = null;
-        if (_forwardedMouseButtons.Contains(MouseButton.Left) && e.LeftButton == MouseButtonState.Pressed)
+        if (_forwardedMouseButtons.ContainsKey(MouseButton.Left) && e.LeftButton == MouseButtonState.Pressed)
             pressedButton = MouseButton.Left;
-        else if (_forwardedMouseButtons.Contains(MouseButton.Right) && e.RightButton == MouseButtonState.Pressed)
+        else if (_forwardedMouseButtons.ContainsKey(MouseButton.Right) && e.RightButton == MouseButtonState.Pressed)
             pressedButton = MouseButton.Right;
-        else if (_forwardedMouseButtons.Contains(MouseButton.Middle) && e.MiddleButton == MouseButtonState.Pressed)
+        else if (_forwardedMouseButtons.ContainsKey(MouseButton.Middle) && e.MiddleButton == MouseButtonState.Pressed)
             pressedButton = MouseButton.Middle;
 
         if (pressedButton is { } physicalButton)
         {
+            var pressedTarget = _forwardedMouseButtons[physicalButton];
             if (_didStartLocalDragOut) return;
 
             // Hand off to local Windows Explorer Drag-Out as soon as Host notifies drag-out metadata and cursor nears border
-            if (_pendingDragOutItems.Count > 0 && IsNearEdge(local))
+            if (pressedTarget.WindowId == _currentWindowId && _pendingDragOutItems.Count > 0 && IsNearEdge(local))
             {
                 BeginNativeWindowsDragOut();
                 return;
             }
 
             uint btn = RemoteButtonCode(RemoteButtonFor(physicalButton));
-            var (rx, ry) = MapRemotePoint(local);
+            var (rx, ry) = pressedTarget.Map(local);
             uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
-            _bridge.SendMouse(_currentWindowId, rx, ry, type: 3, button: btn, clickCount: 1, modifiers: mods);
+            _bridge.SendMouse(pressedTarget.WindowId, rx, ry, type: 3, button: btn, clickCount: 1, modifiers: mods);
             return;
         }
 
@@ -941,9 +1111,13 @@ public partial class ProxyWindow : Window
         if (now - _lastHoverSentMs < 32) return;
         _lastHoverSentMs = now;
 
-        var (hx, hy) = MapRemotePoint(local);
+        var hover = MouseTargetAt(local);
+        if (_hoveredWindowId != 0 && _hoveredWindowId != hover.WindowId)
+            _bridge.SendMouse(_hoveredWindowId, 0, 0, type: 4, modifiers: 0);
+        _hoveredWindowId = hover.WindowId;
+        var (hx, hy) = hover.Map(local);
         uint hMods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
-        _bridge.SendMouse(_currentWindowId, hx, hy, type: 0, button: 0, clickCount: 0, modifiers: hMods);
+        _bridge.SendMouse(hover.WindowId, hx, hy, type: 0, button: 0, clickCount: 0, modifiers: hMods);
     }
 
     private void OnSurfaceMouseLeave(object sender, System.Windows.Input.MouseEventArgs e)
@@ -952,7 +1126,9 @@ public partial class ProxyWindow : Window
             HoverTitlebarPill.Visibility = Visibility.Collapsed;
         if (!_isViewOnly && _currentWindowId != 0 && !_isLeftMouseDown)
         {
-            _bridge.SendMouse(_currentWindowId, 0, 0, type: 4, modifiers: 0);
+            if (_hoveredWindowId != 0)
+                _bridge.SendMouse(_hoveredWindowId, 0, 0, type: 4, modifiers: 0);
+            _hoveredWindowId = 0;
         }
     }
 
@@ -971,7 +1147,13 @@ public partial class ProxyWindow : Window
             return;
         }
         if (_currentWindowId == 0 || !IsOverRemoteContent(local)) return;
-        _forwardedMouseButtons.Add(e.ChangedButton);
+        var target = MouseTargetAt(local);
+        if (target.WindowId != KeyboardTargetId)
+        {
+            ReleaseForwardedKeys(KeyboardTargetId);
+            _keyboardPopoverId = target.WindowId == _currentWindowId ? 0 : target.WindowId;
+        }
+        _forwardedMouseButtons[e.ChangedButton] = target;
 
         uint btn = RemoteButtonCode(RemoteButtonFor(e.ChangedButton));
 
@@ -983,10 +1165,10 @@ public partial class ProxyWindow : Window
             InteractiveSurface.CaptureMouse();
         }
 
-        var (rx, ry) = MapRemotePoint(local);
+        var (rx, ry) = target.Map(local);
         uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
-        _onDebugLog?.Invoke(L10n.F("proxy.log_click", rx, ry, _currentWindowId));
-        _bridge.SendMouse(_currentWindowId, rx, ry, type: 1, button: btn, clickCount: (uint)Math.Max(1, e.ClickCount), modifiers: mods);
+        _onDebugLog?.Invoke(L10n.F("proxy.log_click", rx, ry, target.WindowId));
+        _bridge.SendMouse(target.WindowId, rx, ry, type: 1, button: btn, clickCount: (uint)Math.Max(1, e.ClickCount), modifiers: mods);
         e.Handled = true;
     }
 
@@ -1003,7 +1185,7 @@ public partial class ProxyWindow : Window
 
     private bool ReleaseForwardedMouseButton(MouseButton button, System.Windows.Point local, int clickCount)
     {
-        if (!_forwardedMouseButtons.Remove(button)) return false;
+        if (!_forwardedMouseButtons.Remove(button, out var target)) return false;
         uint btn = RemoteButtonCode(RemoteButtonFor(button));
 
         if (btn == 0)
@@ -1028,11 +1210,11 @@ public partial class ProxyWindow : Window
             }
         }
 
-        if (_currentWindowId != 0)
+        if (target.WindowId != 0)
         {
-            var (rx, ry) = MapRemotePoint(local);
+            var (rx, ry) = target.Map(local);
             uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
-            _bridge.SendMouse(_currentWindowId, rx, ry, type: 2, button: btn, clickCount: (uint)Math.Max(1, clickCount), modifiers: mods);
+            _bridge.SendMouse(target.WindowId, rx, ry, type: 2, button: btn, clickCount: (uint)Math.Max(1, clickCount), modifiers: mods);
         }
         return true;
     }
@@ -1065,11 +1247,12 @@ public partial class ProxyWindow : Window
         }
         var local = e.GetPosition(InteractiveSurface);
         if (!IsOverRemoteContent(local)) return;
-        var (rx, ry) = MapRemotePoint(local);
+        var target = MouseTargetAt(local);
+        var (rx, ry) = target.Map(local);
         uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
         float dy = e.Delta / 120.0f * 3.0f;
         if (_reverseMouseWheel) dy = -dy;
-        _bridge.SendScroll(_currentWindowId, rx, ry, deltaX: 0f, deltaY: dy, isContinuous: false, modifiers: mods);
+        _bridge.SendScroll(target.WindowId, rx, ry, deltaX: 0f, deltaY: dy, isContinuous: false, modifiers: mods);
         e.Handled = true;
     }
 
@@ -1091,9 +1274,11 @@ public partial class ProxyWindow : Window
         }
         if (_currentWindowId == 0) return;
 
-        // Let Windows Chinese/Japanese/Korean IME process composition keys unimpeded!
         if (actualKey == Key.ImeProcessed)
-            return;
+        {
+            if (e.ImeProcessedKey != Key.Back) return;
+            actualKey = Key.Back;
+        }
 
         if (!KeyCodeMapper.TryMapWpfKeyToCgKeyCode(actualKey, out uint cgKey, out int vk))
             return;
@@ -1101,15 +1286,16 @@ public partial class ProxyWindow : Window
         uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
         bool hasShortcutMod = (mods & (KeyCodeMapper.ModCmd | KeyCodeMapper.ModCtrl | KeyCodeMapper.ModAlt)) != 0;
         bool isControlKey = KeyCodeMapper.IsNonTextControlVk(vk);
-        if (_isImeComposing && !hasShortcutMod) return;
+        if (_isImeComposing && !hasShortcutMod && !_pressedRemoteKeys.ContainsKey(cgKey)) return;
 
         if (hasShortcutMod || isControlKey)
         {
             if (KeyCodeMapper.IsPasteShortcut(vk, mods))
                 OnBeforePasteShortcut?.Invoke();
 
-            _bridge.SendKey(_currentWindowId, cgKey, isDown: true, isRepeat: e.IsRepeat, modifiers: mods);
-            _pressedRemoteKeys.Add(cgKey);
+            var targetId = _pressedRemoteKeys.GetValueOrDefault(cgKey, KeyboardTargetId);
+            _bridge.SendKey(targetId, cgKey, isDown: true, isRepeat: e.IsRepeat, modifiers: mods);
+            _pressedRemoteKeys[cgKey] = targetId;
             e.Handled = true;
         }
     }
@@ -1128,40 +1314,36 @@ public partial class ProxyWindow : Window
             return;
         }
         if (_currentWindowId == 0) return;
-        if (actualKey == Key.ImeProcessed) return;
+        if (actualKey == Key.ImeProcessed)
+            actualKey = e.ImeProcessedKey;
 
-        if (!KeyCodeMapper.TryMapWpfKeyToCgKeyCode(actualKey, out uint cgKey, out int vk))
+        if (!KeyCodeMapper.TryMapWpfKeyToCgKeyCode(actualKey, out uint cgKey, out _))
             return;
 
         uint mods = KeyCodeMapper.BuildClientModifiers(Keyboard.Modifiers, MapCtrlToMacCommand);
-        bool hasShortcutMod = (mods & (KeyCodeMapper.ModCmd | KeyCodeMapper.ModCtrl | KeyCodeMapper.ModAlt)) != 0;
-        bool wasPressed = _pressedRemoteKeys.Remove(cgKey);
-        if (wasPressed)
+        if (_pressedRemoteKeys.Remove(cgKey, out var targetId))
         {
-            _bridge.SendKey(_currentWindowId, cgKey, isDown: false, isRepeat: false, modifiers: mods);
+            _bridge.SendKey(targetId, cgKey, isDown: false, isRepeat: false, modifiers: mods);
             e.Handled = true;
         }
     }
 
-    private void OnSurfaceTextInput(object sender, TextCompositionEventArgs e)
+    private void OnImeTextCommitted(object sender, TextCompositionEventArgs e)
     {
-        if (e.Handled) return;
         _isImeComposing = false;
-        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => ImeInputBox.Clear()));
-        if (_isViewOnly || _currentWindowId == 0 || string.IsNullOrEmpty(e.Text))
+        HideImePreedit();
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
         {
-            if (_isViewOnly)
-                e.Handled = true;
+            if (!_isImeComposing && ImeInputBox.Text.Length > 0)
+                ImeInputBox.Clear();
+        }));
+        if (_isViewOnly || _currentWindowId == 0 || string.IsNullOrEmpty(e.Text))
             return;
-        }
 
         // Filter raw control characters (< 0x20) already sent via PreviewKeyDown (Enter, Backspace, Tab, Esc)
         string printable = new string(e.Text.Where(ch => ch >= ' ').ToArray());
         if (!string.IsNullOrEmpty(printable))
-        {
-            _bridge.SendTextCommit(_currentWindowId, printable);
-            e.Handled = true;
-        }
+            _bridge.SendTextCommit(KeyboardTargetId, printable);
     }
 
     // ========================================================================
@@ -2066,7 +2248,10 @@ public partial class ProxyWindow : Window
     {
         if (_isViewOnly == enabled) return;
         if (enabled)
+        {
             ReleaseForwardedRemoteInput();
+            HideImePreedit();
+        }
         _isViewOnly = enabled;
         ImeInputBox.IsReadOnly = enabled;
         InputMethod.SetIsInputMethodEnabled(ImeInputBox, !enabled);
@@ -2081,21 +2266,31 @@ public partial class ProxyWindow : Window
     private void ReleaseForwardedRemoteInput()
     {
         _isImeComposing = false;
+        HideImePreedit();
         if (_currentWindowId != 0)
         {
             var local = _lastMouseLocalPt;
-            foreach (var button in _forwardedMouseButtons.ToArray())
+            foreach (var button in _forwardedMouseButtons.Keys.ToArray())
                 ReleaseForwardedMouseButton(button, local, 1);
-            foreach (uint key in _pressedRemoteKeys.ToArray())
-                _bridge.SendKey(_currentWindowId, key, isDown: false, isRepeat: false, modifiers: 0);
-            _pressedRemoteKeys.Clear();
-            if (!_didStartLocalDragOut)
-                _bridge.SendMouse(_currentWindowId, 0, 0, type: 4, modifiers: 0);
+            ReleaseForwardedKeys();
+            if (!_didStartLocalDragOut && _hoveredWindowId != 0)
+                _bridge.SendMouse(_hoveredWindowId, 0, 0, type: 4, modifiers: 0);
+            _hoveredWindowId = 0;
         }
         _forwardedMouseButtons.Clear();
         _isLeftMouseDown = false;
         if (InteractiveSurface.IsMouseCaptured)
             InteractiveSurface.ReleaseMouseCapture();
+    }
+
+    private void ReleaseForwardedKeys(uint? windowId = null)
+    {
+        foreach (var (key, targetId) in _pressedRemoteKeys.ToArray())
+        {
+            if (windowId.HasValue && targetId != windowId.Value) continue;
+            _bridge.SendKey(targetId, key, isDown: false, isRepeat: false, modifiers: 0);
+            _pressedRemoteKeys.Remove(key);
+        }
     }
 
     private BitmapSource? CaptureCurrentFrame()

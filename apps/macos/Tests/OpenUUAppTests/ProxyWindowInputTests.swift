@@ -24,6 +24,35 @@ final class ProxyWindowInputTests: XCTestCase {
         XCTAssertNotNil(view.inputContext)
     }
 
+    func testMarkedTextDisplaysAtCaretUntilCommitOrCancel() throws {
+        let sink = WindowInputTestSink()
+        let controller = ProxyWindowController(bridge: sink)
+        controller.syncRemoteFrameSize(windowID: 7, width: 1000, height: 800)
+        let view = try XCTUnwrap(controller.window?.contentView as? ProxyInteractiveView)
+        let replacement = NSRange(location: NSNotFound, length: 0)
+        view.updateTextCaret(CGRect(x: 140, y: 120, width: 1, height: 20))
+        view.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0), replacementRange: replacement)
+        let label = try XCTUnwrap(view.layer?.sublayers?.compactMap { $0 as? CATextLayer }.first)
+
+        XCTAssertFalse(label.isHidden)
+        XCTAssertEqual((label.string as? NSAttributedString)?.string, "nihao")
+        XCTAssertEqual(label.frame.minX, 140, accuracy: 1)
+        XCTAssertEqual(label.frame.minY, 260, accuracy: 1)
+        XCTAssertTrue(sink.text.isEmpty)
+
+        view.updateTextCaret(CGRect(x: 497, y: 120, width: 1, height: 20))
+        XCTAssertEqual(label.frame.maxX, view.bounds.maxX, accuracy: 1)
+        view.unmarkText()
+        XCTAssertTrue(label.isHidden)
+        XCTAssertTrue(sink.text.isEmpty)
+
+        view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: replacement)
+        XCTAssertEqual((label.string as? NSAttributedString)?.string, "ni")
+        view.insertText("你", replacementRange: replacement)
+        XCTAssertTrue(label.isHidden)
+        XCTAssertEqual(sink.text, ["你"])
+    }
+
     func testMouseMovementAndExitAreForwarded() throws {
         let sink = WindowInputTestSink()
         let controller = ProxyWindowController(bridge: sink)
@@ -51,6 +80,23 @@ final class ProxyWindowInputTests: XCTestCase {
         XCTAssertEqual(controller.window?.frame.maxY ?? 0, 460, accuracy: 1)
         XCTAssertEqual(controller.window?.frame.width ?? 0, 192, accuracy: 1)
         XCTAssertEqual(controller.window?.frame.height ?? 0, 24, accuracy: 1)
+    }
+
+    func testEmbeddedPopoverUsesLogicalSizeAndStaysInsideParent() throws {
+        let controller = ProxyWindowController(bridge: WindowInputTestSink())
+        controller.syncRemoteFrameSize(windowID: 7, width: 1000, height: 800)
+        let view = try XCTUnwrap(controller.window?.contentView as? ProxyInteractiveView)
+        let renderer = VideoDisplayRenderer()
+        let spec = ParentToProxyWindowSpec(windowID: 8, title: "Menu", kind: 2, parentWindowID: 7,
+                                           relX: 450, relY: 375, width: 120, height: 80,
+                                           isOverlayPreview: false, suggestedOriginX: 0, suggestedOriginY: 0)
+        controller.upsertOverlay(windowID: 8, renderer: renderer, spec: spec)
+        view.layoutSubtreeIfNeeded()
+
+        let overlay = try XCTUnwrap(view.subviews.first { $0.layer === renderer.displayLayer.superlayer })
+        XCTAssertEqual(overlay.frame, CGRect(x: 380, y: 0, width: 120, height: 80))
+        controller.removeOverlay(windowID: 8)
+        XCTAssertNil(overlay.superview)
     }
 
     func testReopenedAppRestoresZoomWithoutAffectingOtherApps() throws {
