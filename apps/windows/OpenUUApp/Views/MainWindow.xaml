@@ -772,11 +772,33 @@
                             <StackPanel>
                                 <TextBlock Text="{DynamicResource L_sec_capture_title}" FontSize="14.5" FontWeight="Bold" Foreground="{StaticResource TextPrimary}" Margin="0,0,0,14" />
 
-                                <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                <WrapPanel Margin="0,0,0,12">
                                     <TextBlock Text="{DynamicResource L_sec_max_fps_label}" MinWidth="132" Margin="0,0,8,0" VerticalAlignment="Center" FontSize="13" Foreground="{StaticResource TextPrimary}" />
                                     <Button x:Name="Fps30Btn" Content="{DynamicResource L_sec_fps30}" Margin="0,0,8,0" Padding="12,6" Click="Fps30Btn_Click" />
                                     <Button x:Name="Fps45Btn" Content="{DynamicResource L_sec_fps45}" Margin="0,0,8,0" Padding="12,6" Click="Fps45Btn_Click" />
-                                    <Button x:Name="Fps60Btn" Content="{DynamicResource L_sec_fps60}" Padding="12,6" Click="Fps60Btn_Click" />
+                                    <Button x:Name="Fps60Btn" Content="{DynamicResource L_sec_fps60}" Margin="0,0,8,0" Padding="12,6" Click="Fps60Btn_Click" />
+                                    <Button x:Name="Fps120Btn" Content="120 FPS" Margin="0,0,8,0" Padding="12,6" Click="Fps120Btn_Click" />
+                                    <Button x:Name="FpsUnlimitedBtn" Content="{DynamicResource L_sec_fps_unlimited}" Padding="12,6" Click="FpsUnlimitedBtn_Click" />
+                                </WrapPanel>
+
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                    <TextBlock Text="{DynamicResource L_sec_host_quality}" MinWidth="132" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                    <ComboBox x:Name="HostQualityCombo" Width="160" Height="30" SelectionChanged="HostQualityCombo_SelectionChanged">
+                                        <ComboBoxItem Content="{DynamicResource L_quality_auto}" />
+                                        <ComboBoxItem Content="{DynamicResource L_quality_standard}" />
+                                        <ComboBoxItem Content="{DynamicResource L_quality_hd}" />
+                                        <ComboBoxItem Content="{DynamicResource L_quality_super_hd}" />
+                                        <ComboBoxItem Content="{DynamicResource L_quality_blu_ray}" />
+                                        <ComboBoxItem Content="{DynamicResource L_quality_original}" />
+                                    </ComboBox>
+                                </StackPanel>
+
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                    <TextBlock Text="{DynamicResource L_sec_host_bitrate}" MinWidth="132" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                    <TextBox x:Name="HostBitrateBox" Width="72" MaxLength="3" VerticalContentAlignment="Center"
+                                             AutomationProperties.Name="{DynamicResource L_sec_host_bitrate}"
+                                             LostKeyboardFocus="HostBitrateBox_LostKeyboardFocus" KeyDown="HostBitrateBox_KeyDown" />
+                                    <TextBlock Text="{DynamicResource L_sec_host_bitrate_hint}" Margin="8,0,0,0" VerticalAlignment="Center" />
                                 </StackPanel>
 
                                 <CheckBox x:Name="DynResCheck"

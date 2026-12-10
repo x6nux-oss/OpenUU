@@ -601,8 +601,7 @@ public sealed record VideoStreamTelemetry(
     double AvgDecodeMs,
     int LastFrameBytes,
     bool IsLastKeyframe,
-    int SkippedBurstFrames,
-    long UpdatedAtTicks
+    int SkippedBurstFrames
 );
 
 public enum DebugHudPosition

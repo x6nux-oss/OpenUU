@@ -411,13 +411,13 @@ void set_variant_bool_or_u32(ICodecAPI *codecApi, const GUID &guid, bool val) {
     }
 }
 
-void set_variant_u32(ICodecAPI *codecApi, const GUID &guid, uint32_t val) {
-    if (!codecApi) return;
+HRESULT set_variant_u32(ICodecAPI *codecApi, const GUID &guid, uint32_t val) {
+    if (!codecApi) return E_POINTER;
     VARIANT v;
     VariantInit(&v);
     v.vt = VT_UI4;
     v.ulVal = val;
-    codecApi->SetValue(&guid, &v);
+    return codecApi->SetValue(&guid, &v);
 }
 
 } // namespace
@@ -997,7 +997,7 @@ OPENUU_MEDIA_API OpenUUWinEncoder *openuu_encoder_create(
     // Preserve exact even dimensions (e.g. 1920x1080) without vertical/horizontal stretching!
     const int32_t evenW = std::max(64, width & ~1);
     const int32_t evenH = std::max(64, height & ~1);
-    fps = std::clamp(fps, 15, 60);
+    fps = std::clamp(fps, 15, 120);
     bitrate_bps = std::max(500000, bitrate_bps);
 
     auto *enc = new OpenUUWinEncoder();
@@ -1053,10 +1053,11 @@ OPENUU_MEDIA_API void openuu_encoder_force_keyframe(OpenUUWinEncoder *enc) {
 OPENUU_MEDIA_API int32_t openuu_encoder_set_bitrate(OpenUUWinEncoder *enc, int32_t bitrate_bps, int32_t fps) {
     if (!enc || !enc->mft) return -1;
     enc->bitrate = std::max(500000, bitrate_bps);
-    enc->fps = std::clamp(fps, 15, 60);
-    if (enc->codecApi) {
-        set_variant_u32(enc->codecApi.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<uint32_t>(enc->bitrate));
-    }
+    enc->fps = std::clamp(fps, 15, 120);
+    if (!enc->codecApi) return -2;
+    HRESULT hr = set_variant_u32(
+        enc->codecApi.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<uint32_t>(enc->bitrate));
+    if (FAILED(hr)) return -3;
     return 0;
 }
 

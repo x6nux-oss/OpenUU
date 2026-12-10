@@ -653,7 +653,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
                 guard let self else { return }
                 self.lastTelemetry = snapshot
                 if self.isDebugHUDEnabled && !self.isFloatingPopover {
-                    self.debugHUD.update(with: snapshot, isIdle: false)
+                    self.debugHUD.update(with: snapshot, status: self.renderer.frameStatus)
                 }
             }
         }
@@ -790,8 +790,7 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
     func refreshLocalizedStrings() {
         hoverBar.refreshLocalizedStrings()
         if let snap = lastTelemetry {
-            let isIdle = (CFAbsoluteTimeGetCurrent() - snap.updatedAt) >= 0.65
-            debugHUD.update(with: snap, isIdle: isIdle)
+            debugHUD.update(with: snap, status: renderer.frameStatus)
         }
     }
 
@@ -803,15 +802,12 @@ final class ProxyInteractiveView: NSView, @preconcurrency NSTextInputClient, NSD
         hudIdleTimer = nil
         if shouldShow {
             if let snap = lastTelemetry {
-                let isIdle = (CFAbsoluteTimeGetCurrent() - snap.updatedAt) >= 0.65
-                debugHUD.update(with: snap, isIdle: isIdle)
+                debugHUD.update(with: snap, status: renderer.frameStatus)
             }
             hudIdleTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.isDebugHUDEnabled, !self.isFloatingPopover, let snap = self.lastTelemetry else { return }
-                    if CFAbsoluteTimeGetCurrent() - snap.updatedAt >= 0.65 {
-                        self.debugHUD.update(with: snap, isIdle: true)
-                    }
+                    self.debugHUD.update(with: snap, status: self.renderer.frameStatus)
                 }
             }
         }
@@ -2188,13 +2184,18 @@ private final class DebugStatsHUDView: NSView {
                                  width: max(0, bounds.width - 16), height: labelHeight)
     }
 
-    func update(with s: VideoStreamTelemetry, isIdle: Bool) {
-        let fpsText = isIdle ? L10n.t("proxy.hud_fps_idle") : "\(s.fps)/\(s.hostFPS) FPS"
-        let bitrateText = isIdle ? "0.00 Mbps" : String(format: "%.2f Mbps", s.bitrateMbps)
+    func update(with s: VideoStreamTelemetry, status: VideoFrameActivity.Status) {
+        let fpsText: String
+        switch status {
+        case .running: fpsText = "\(s.fps)/\(s.hostFPS) FPS"
+        case .waitingForPicture: fpsText = L10n.t("proxy.hud_waiting_picture")
+        case .noNewFrames: fpsText = L10n.t("proxy.hud_no_new_frames")
+        }
+        let bitrateText = status == .running ? String(format: "%.2f Mbps", s.bitrateMbps) : "– Mbps"
         let videoText = String(format: "%@ %d×%d %.2f×", s.codecName, s.encodedWidth, s.encodedHeight, s.scaleRatio)
             + (s.aiEnhanced ? " AI 2×" : "")
         let decodeText = L10n.f("proxy.hud_decode_short", s.avgDecodeMs)
-        let gapText = isIdle ? L10n.t("proxy.hud_gap_idle") : L10n.f("proxy.hud_gap_short", s.maxGapMs)
+        let gapText = status == .running ? L10n.f("proxy.hud_gap_short", s.maxGapMs) : L10n.t("proxy.hud_gap_idle")
         let frameKB = max(1, s.lastFrameBytes / 1024)
         let frameKind = s.isLastKeyframe ? "I" : "P"
         let text = [fpsText, bitrateText, videoText, decodeText, gapText,

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -186,7 +185,7 @@ public partial class ProxyWindow : Window
             {
                 _lastTelemetry = snap;
                 if (_isDebugHudEnabled && !IsFloatingPopover)
-                    UpdateHudDisplay(snap, isIdle: false);
+                    UpdateHudDisplay(snap);
             });
         };
 
@@ -224,6 +223,7 @@ public partial class ProxyWindow : Window
                 OnWindowClosedByUser?.Invoke(_currentWindowId);
         };
         Deactivated += (_, _) => ReleaseForwardedRemoteInput();
+        Activated += (_, _) => RestoreImeFocus();
 
         InteractiveSurface.MouseMove += OnSurfaceMouseMove;
         InteractiveSurface.MouseLeave += OnSurfaceMouseLeave;
@@ -232,9 +232,10 @@ public partial class ProxyWindow : Window
         InteractiveSurface.MouseWheel += OnSurfaceMouseWheel;
         InteractiveSurface.PreviewKeyDown += OnSurfacePreviewKeyDown;
         InteractiveSurface.PreviewKeyUp += OnSurfacePreviewKeyUp;
+        InteractiveSurface.PreviewTextInput += OnSurfaceTextInput;
+        ImeInputBox.LostKeyboardFocus += (_, _) => _isImeComposing = false;
         TextCompositionManager.AddPreviewTextInputStartHandler(ImeInputBox, (_, _) => _isImeComposing = true);
         TextCompositionManager.AddPreviewTextInputUpdateHandler(ImeInputBox, (_, _) => _isImeComposing = true);
-        TextCompositionManager.AddPreviewTextInputHandler(ImeInputBox, OnSurfaceTextInput);
         VideoImage.SizeChanged += (_, _) =>
         {
             PositionInputMethod();
@@ -306,7 +307,7 @@ public partial class ProxyWindow : Window
         if (!IsFloatingPopover)
             WindowTaskbarInfo.Description = string.IsNullOrWhiteSpace(_lastBadgeText) ? Title : L10n.F("proxy.unread_desc", Title, _lastBadgeText);
         if (_isDebugHudEnabled && !IsFloatingPopover && _lastTelemetry != null)
-            UpdateHudDisplay(_lastTelemetry, IsTelemetryIdle(_lastTelemetry));
+            UpdateHudDisplay(_lastTelemetry);
     }
 
     public void RefreshSessionToolbar()
@@ -651,13 +652,13 @@ public partial class ProxyWindow : Window
         if (shouldShow)
         {
             if (_lastTelemetry != null)
-                UpdateHudDisplay(_lastTelemetry, IsTelemetryIdle(_lastTelemetry));
+                UpdateHudDisplay(_lastTelemetry);
 
             _hudIdleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             _hudIdleTimer.Tick += (_, _) =>
             {
-                if (_isDebugHudEnabled && !IsFloatingPopover && _lastTelemetry != null && IsTelemetryIdle(_lastTelemetry))
-                    UpdateHudDisplay(_lastTelemetry, isIdle: true);
+                if (_isDebugHudEnabled && !IsFloatingPopover && _lastTelemetry != null)
+                    UpdateHudDisplay(_lastTelemetry);
             };
             _hudIdleTimer.Start();
         }
@@ -740,14 +741,14 @@ public partial class ProxyWindow : Window
         DebugHudText.MaxWidth = Math.Max(20, available - 20);
     }
 
-    private static bool IsTelemetryIdle(VideoStreamTelemetry s)
-        => Stopwatch.GetElapsedTime(s.UpdatedAtTicks).TotalSeconds >= 0.65;
-
-    private void UpdateHudDisplay(VideoStreamTelemetry s, bool isIdle)
+    private void UpdateHudDisplay(VideoStreamTelemetry s)
     {
-        string fpsText = isIdle ? L10n.T("proxy.hud_idle_fps") : $"{s.Fps}/{s.HostFps} FPS";
-        string brText = isIdle ? "0.00 Mbps" : $"{s.BitrateMbps:F2} Mbps";
-        string gapText = isIdle ? "-" : $"{s.MaxGapMs} ms";
+        bool pictureIsUpdating = Renderer.HasRecentPicture;
+        string fpsText = pictureIsUpdating
+            ? $"{s.Fps}/{s.HostFps} FPS"
+            : L10n.T(Renderer.HasRecentInput ? "proxy.hud_waiting_picture" : "proxy.hud_no_new_frames");
+        string brText = pictureIsUpdating ? $"{s.BitrateMbps:F2} Mbps" : "– Mbps";
+        string gapText = pictureIsUpdating ? $"{s.MaxGapMs} ms" : "–";
         string stats = L10n.F("proxy.hud_single_line", fpsText, brText, gapText,
             s.CodecName, s.EncodedWidth, s.EncodedHeight, s.ScaleRatio, s.AvgDecodeMs);
         int frameKB = Math.Max(1, s.LastFrameBytes / 1024);
@@ -868,6 +869,23 @@ public partial class ProxyWindow : Window
         {
             Win32Interop.ImmReleaseContext(_hwnd, hImc);
         }
+    }
+
+    private void RestoreImeFocus()
+    {
+        if (!IsActive || !IsVisible || IsFloatingPopover || IsOverlayPreview || _isViewOnly ||
+            _isDisplayMenuOpen || _isClosingProgrammatically || _currentWindowId == 0)
+            return;
+
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        {
+            if (!IsActive || !IsVisible || IsFloatingPopover || IsOverlayPreview || _isViewOnly ||
+                _isDisplayMenuOpen || _isClosingProgrammatically || _currentWindowId == 0 ||
+                ImeInputBox.IsKeyboardFocusWithin)
+                return;
+
+            ImeInputBox.Focus();
+        }));
     }
 
     private void OnSurfaceMouseMove(object sender, System.Windows.Input.MouseEventArgs e)
@@ -1127,6 +1145,7 @@ public partial class ProxyWindow : Window
 
     private void OnSurfaceTextInput(object sender, TextCompositionEventArgs e)
     {
+        if (e.Handled) return;
         _isImeComposing = false;
         Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => ImeInputBox.Clear()));
         if (_isViewOnly || _currentWindowId == 0 || string.IsNullOrEmpty(e.Text))
@@ -1342,6 +1361,10 @@ public partial class ProxyWindow : Window
             LocalText("保存截图...", "儲存截圖...", "Save screenshot..."),
             SaveScreenshot,
             enabled: Renderer.CurrentBitmap != null));
+        menu.Items.Add(DisplayMenuItem(
+            LocalText("复制截图到剪贴板", "複製截圖到剪貼簿", "Copy screenshot to clipboard"),
+            CopyScreenshotToClipboard,
+            enabled: Renderer.CurrentBitmap != null));
         bool isRecording = _recorder?.IsRecording == true;
         menu.Items.Add(DisplayMenuItem(
             LocalText(isRecording ? "停止录像" : "开始录像",
@@ -1352,6 +1375,7 @@ public partial class ProxyWindow : Window
             isChecked: isRecording,
             enabled: session.IsConnected || isRecording));
         menu.Items.Add(BuildShortcutsMenu());
+        menu.Items.Add(BuildRemoteShortcutsMenu(session));
         menu.Items.Add(BuildToolbarPositionMenu());
         menu.Items.Add(DisplayMenuItem(
             L10n.T("proxy.toolbar_pin"),
@@ -1497,6 +1521,7 @@ public partial class ProxyWindow : Window
                                IsPointerNearToolbar(Mouse.GetPosition(InteractiveSurface));
             HoverTitlebarPill.Visibility = !IsFloatingPopover && (_isToolbarPinned || nearToolbar)
                 ? Visibility.Visible : Visibility.Collapsed;
+            RestoreImeFocus();
         };
         _isDisplayMenuOpen = true;
         menu.IsOpen = true;
@@ -1725,6 +1750,8 @@ public partial class ProxyWindow : Window
         menu.Items.Add(ShortcutMenuItem(
             LocalText("保存截图", "儲存截圖", "Save screenshot"), "Ctrl+Shift+S", SaveScreenshot));
         menu.Items.Add(ShortcutMenuItem(
+            LocalText("复制截图", "複製截圖", "Copy screenshot"), "Ctrl+Shift+C", CopyScreenshotToClipboard));
+        menu.Items.Add(ShortcutMenuItem(
             LocalText("原始缩放", "原始縮放", "Original zoom"), "Ctrl+Shift+0",
             () => SetScaleMode(LocalScaleMode.Original)));
         menu.Items.Add(ShortcutMenuItem(
@@ -1740,6 +1767,55 @@ public partial class ProxyWindow : Window
             LocalText("工具栏上 / 下", "工具列上 / 下", "Toolbar top / bottom"), "Ctrl+Shift+T",
             CycleToolbarPlacement));
         return menu;
+    }
+
+    private MenuItem BuildRemoteShortcutsMenu(RemotePeerSession session)
+    {
+        var menu = DisplayMenuItem(LocalText("远端快捷键", "遠端快捷鍵", "Remote shortcuts"));
+        bool mac = session.RemoteIsMacOs;
+        bool enabled = CanSendExplicitRemoteInput();
+
+        void Add(string label, string gesture, uint keyCode, uint modifiers)
+        {
+            var item = ShortcutMenuItem(label, gesture, () => SendRemoteShortcut(keyCode, modifiers));
+            item.IsEnabled = enabled;
+            menu.Items.Add(item);
+        }
+
+        uint command = mac ? KeyCodeMapper.ModCmd : KeyCodeMapper.ModCtrl;
+        Add(LocalText("复制", "複製", "Copy"), mac ? "⌘C" : "Ctrl+C", 8, command);
+        Add(LocalText("粘贴", "貼上", "Paste"), mac ? "⌘V" : "Ctrl+V", 9, command);
+        Add(LocalText("剪切", "剪下", "Cut"), mac ? "⌘X" : "Ctrl+X", 7, command);
+        Add(LocalText("全选", "全選", "Select all"), mac ? "⌘A" : "Ctrl+A", 0, command);
+        Add(LocalText("撤销", "復原", "Undo"), mac ? "⌘Z" : "Ctrl+Z", 6, command);
+        if (mac)
+            Add(LocalText("重做", "重做", "Redo"), "⇧⌘Z", 6, KeyCodeMapper.ModCmd | KeyCodeMapper.ModShift);
+        else
+            Add(LocalText("重做", "重做", "Redo"), "Ctrl+Y", 16, KeyCodeMapper.ModCtrl);
+        menu.Items.Add(new Separator());
+        if (mac)
+        {
+            Add(LocalText("关闭窗口", "關閉視窗", "Close window"), "⌘W", 13, KeyCodeMapper.ModCmd);
+            Add(LocalText("切换应用", "切換應用程式", "Switch app"), "⌘Tab", 48, KeyCodeMapper.ModCmd);
+            Add("Spotlight", "⌘Space", 49, KeyCodeMapper.ModCmd);
+        }
+        else
+        {
+            Add(LocalText("关闭窗口", "關閉視窗", "Close window"), "Alt+F4", 118, KeyCodeMapper.ModAlt);
+            Add(LocalText("切换应用", "切換應用程式", "Switch app"), "Alt+Tab", 48, KeyCodeMapper.ModAlt);
+            Add(LocalText("开始菜单", "開始功能表", "Start menu"), "Win", 55, 0);
+        }
+        Add("Esc", "Esc", 53, 0);
+        return menu;
+    }
+
+    private void SendRemoteShortcut(uint keyCode, uint modifiers)
+    {
+        if (!CanSendExplicitRemoteInput()) return;
+        if (keyCode == 9)
+            OnBeforePasteShortcut?.Invoke();
+        _bridge.SendKey(_currentWindowId, keyCode, isDown: true, isRepeat: false, modifiers: modifiers);
+        _bridge.SendKey(_currentWindowId, keyCode, isDown: false, isRepeat: false, modifiers: modifiers);
     }
 
     private static MenuItem ShortcutMenuItem(string header, string gesture, Action action)
@@ -1950,6 +2026,9 @@ public partial class ProxyWindow : Window
                 case Key.S:
                     SaveScreenshot();
                     break;
+                case Key.C:
+                    CopyScreenshotToClipboard();
+                    break;
                 case Key.D0:
                 case Key.NumPad0:
                     SetScaleMode(LocalScaleMode.Original);
@@ -1975,7 +2054,7 @@ public partial class ProxyWindow : Window
 
     private static bool IsLocalShortcutGesture(Key key)
     {
-        if (key is not (Key.V or Key.S or Key.D0 or Key.NumPad0 or Key.D9 or Key.NumPad9 or Key.R or Key.M or Key.T))
+        if (key is not (Key.V or Key.S or Key.C or Key.D0 or Key.NumPad0 or Key.D9 or Key.NumPad9 or Key.R or Key.M or Key.T))
             return false;
         var mods = Keyboard.Modifiers;
         return mods.HasFlag(ModifierKeys.Control) &&
@@ -1995,10 +2074,13 @@ public partial class ProxyWindow : Window
         if (enabled)
             FileDropOverlay.Visibility = Visibility.Collapsed;
         InteractiveSurface.Cursor = enabled ? System.Windows.Input.Cursors.Arrow : _remoteCursor;
+        if (!enabled)
+            RestoreImeFocus();
     }
 
     private void ReleaseForwardedRemoteInput()
     {
+        _isImeComposing = false;
         if (_currentWindowId != 0)
         {
             var local = _lastMouseLocalPt;
@@ -2016,10 +2098,50 @@ public partial class ProxyWindow : Window
             InteractiveSurface.ReleaseMouseCapture();
     }
 
-    private void SaveScreenshot()
+    private BitmapSource? CaptureCurrentFrame()
     {
         var bitmap = Renderer.CurrentBitmap;
-        if (bitmap == null)
+        if (bitmap == null) return null;
+        int width = bitmap.PixelWidth;
+        int height = bitmap.PixelHeight;
+        int stride = width * 4;
+        var pixels = new byte[stride * height];
+        bitmap.CopyPixels(pixels, stride, 0);
+        var snapshot = BitmapSource.Create(
+            width, height, bitmap.DpiX, bitmap.DpiY, PixelFormats.Bgra32, null, pixels, stride);
+        snapshot.Freeze();
+        return snapshot;
+    }
+
+    private void CopyScreenshotToClipboard()
+    {
+        var snapshot = CaptureCurrentFrame();
+        if (snapshot == null)
+        {
+            _onDebugLog?.Invoke(LocalText("暂无可复制的远端画面。", "暫無可複製的遠端畫面。", "No remote frame is available to copy."));
+            return;
+        }
+        try
+        {
+            System.Windows.Clipboard.SetImage(snapshot);
+            _onDebugLog?.Invoke(LocalText("截图已复制到剪贴板。", "截圖已複製到剪貼簿。", "Screenshot copied to clipboard."));
+        }
+        catch (Exception ex)
+        {
+            _onDebugLog?.Invoke(LocalText($"复制截图失败：{ex.Message}", $"複製截圖失敗：{ex.Message}", $"Failed to copy screenshot: {ex.Message}"));
+            MessageBox.Show(
+                this,
+                LocalText($"复制截图失败：{ex.Message}", $"複製截圖失敗：{ex.Message}", $"Failed to copy screenshot: {ex.Message}"),
+                LocalText("复制截图", "複製截圖", "Copy screenshot"),
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
+    }
+
+    private void SaveScreenshot()
+    {
+        var snapshot = CaptureCurrentFrame();
+        if (snapshot == null)
         {
             _onDebugLog?.Invoke(LocalText("暂无可保存的远端画面。", "暫無可儲存的遠端畫面。", "No remote frame is available to save."));
             return;
@@ -2043,14 +2165,6 @@ public partial class ProxyWindow : Window
 
         try
         {
-            int width = bitmap.PixelWidth;
-            int height = bitmap.PixelHeight;
-            int stride = width * 4;
-            var pixels = new byte[stride * height];
-            bitmap.CopyPixels(pixels, stride, 0);
-            var snapshot = BitmapSource.Create(
-                width, height, bitmap.DpiX, bitmap.DpiY, PixelFormats.Bgra32, null, pixels, stride);
-            snapshot.Freeze();
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(snapshot));
             using var stream = File.Create(dialog.FileName);
@@ -2094,28 +2208,55 @@ public partial class ProxyWindow : Window
         if (!CanSendExplicitRemoteInput()) return;
         var dialog = new OpenFileDialog
         {
-            Title = LocalText("选择要发送的文件", "選擇要傳送的檔案", "Choose a file to send"),
+            Title = LocalText("选择要发送的文件（可多选）", "選擇要傳送的檔案（可多選）", "Choose files to send"),
             CheckFileExists = true,
-            Multiselect = false,
+            Multiselect = true,
         };
         if (dialog.ShowDialog(this) != true) return;
 
-        var file = new FileInfo(dialog.FileName);
         const long maxBytes = 512L * 1024 * 1024;
-        if (!file.Exists || file.Length <= 0 || file.Length > maxBytes)
-        {
-            MessageBox.Show(
-                this,
-                LocalText("只能发送已存在且不超过 512 MiB 的文件。", "只能傳送已存在且不超過 512 MiB 的檔案。", "Only existing files up to 512 MiB can be sent."),
-                LocalText("发送文件", "傳送檔案", "Send file"),
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
-            return;
-        }
-
         float centerX = (float)Math.Max(1.0, RemoteLogicalSize.Width / 2.0);
         float centerY = (float)Math.Max(1.0, RemoteLogicalSize.Height / 2.0);
-        _bridge.SendFileBlob(_currentWindowId, centerX, centerY, file.FullName);
+        var rejected = new List<string>();
+        int sent = 0;
+        foreach (string path in dialog.FileNames)
+        {
+            FileInfo file;
+            try
+            {
+                file = new FileInfo(path);
+                if (!file.Exists || file.Length <= 0 || file.Length > maxBytes)
+                {
+                    rejected.Add(file.Name);
+                    continue;
+                }
+            }
+            catch
+            {
+                rejected.Add(Path.GetFileName(path));
+                continue;
+            }
+            _bridge.SendFileBlob(_currentWindowId, centerX, centerY, file.FullName);
+            sent++;
+        }
+
+        if (rejected.Count > 0)
+        {
+            string names = string.Join("\n", rejected.Take(8));
+            if (rejected.Count > 8)
+                names += $"\n... (+{rejected.Count - 8})";
+            MessageBox.Show(
+                this,
+                LocalText(
+                    $"以下文件未发送：\n{names}\n\n每个文件必须存在且不超过 512 MiB。",
+                    $"以下檔案未傳送：\n{names}\n\n每個檔案必須存在且不超過 512 MiB。",
+                    $"These files were not sent:\n{names}\n\nEach file must exist and be at most 512 MiB."),
+                LocalText("发送文件", "傳送檔案", "Send files"),
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+        if (sent > 0)
+            _onDebugLog?.Invoke(LocalText($"已发送 {sent} 个文件。", $"已傳送 {sent} 個檔案。", $"Sent {sent} files."));
     }
 
     private bool CanSendExplicitRemoteInput()
@@ -2219,10 +2360,12 @@ public partial class ProxyWindow : Window
         {
             try { DragMove(); } catch { }
         }
+        RestoreImeFocus();
     }
 
     private void CloseRemoteBtn_Click(object sender, RoutedEventArgs e)
     {
+        RestoreImeFocus();
         if (_isViewOnly || _currentWindowId == 0 || RemotePeerSession.IsDesktopWindowId(_currentWindowId))
             return;
         _bridge.SendKey(_currentWindowId, 13 /* W */, isDown: true, isRepeat: false, modifiers: KeyCodeMapper.ModCmd | 256u);
@@ -2243,6 +2386,7 @@ public partial class ProxyWindow : Window
     private void MuteAudioBtn_Click(object sender, RoutedEventArgs e)
     {
         OnToggleAudioMute?.Invoke();
+        RestoreImeFocus();
     }
 
     private async void ToggleRecording()

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace OpenUU.Host;
 
@@ -22,6 +23,46 @@ public sealed record ClientStreamQualityConfig(
     bool SupportsAv1 = false,
     bool Prefer444 = false
 );
+
+public enum HostVideoQuality
+{
+    Auto,
+    Standard,
+    Hd,
+    SuperHd,
+    BluRay,
+    Original
+}
+
+public static class HostVideoQualityExtensions
+{
+    public const int MaxBitrateLimitMbps = 120;
+
+    public static int? MaxLongEdge(this HostVideoQuality quality) => quality switch
+    {
+        HostVideoQuality.Standard => 960,
+        HostVideoQuality.Hd => 1280,
+        HostVideoQuality.SuperHd => 1920,
+        HostVideoQuality.BluRay => 2560,
+        _ => null
+    };
+
+    public static int BitrateLimitMbps(this HostVideoQuality quality) => quality switch
+    {
+        HostVideoQuality.Standard => 2,
+        HostVideoQuality.Hd => 3,
+        HostVideoQuality.SuperHd => 6,
+        HostVideoQuality.BluRay => 10,
+        _ => 0
+    };
+}
+
+internal static class SoftwareVideoEncoderNative
+{
+    [DllImport("openuu_win_vp9", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static extern bool openuu_video_encoder_set_bitrate(IntPtr encoder, int bitrateKbps);
+}
 
 public sealed unsafe class ScreenCaptureEngine : IDisposable
 {
@@ -61,6 +102,8 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
     private int _physicalWidth;
     private int _physicalHeight;
     private volatile int _baseFps = 45;
+    private int _hostVideoQuality;
+    private int _hostBitrateLimitMbps;
     private volatile bool _dynamicResolutionEnabled = true;
     private StreamNetworkTier _networkTier = StreamNetworkTier.Lan;
     private volatile uint _linkRttMs;
@@ -68,7 +111,9 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
     private volatile int _congestionLevel;
     private long _lastCongestionTickMs;
     private volatile bool _forceKeyframe = true;
-    private volatile bool _reconfigRequested;
+    private int _reconfigRequested;
+
+    private void RequestReconfigure() => Interlocked.Exchange(ref _reconfigRequested, 1);
 
     public uint LinkRttMs
     {
@@ -79,7 +124,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
             uint nextBucket = value >= 140 ? 2u : (value >= 65 ? 1u : 0u);
             _linkRttMs = value;
             if (prevBucket != nextBucket)
-                _reconfigRequested = true;
+                RequestReconfigure();
         }
     }
 
@@ -91,8 +136,29 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
             if (_clientQuality != value)
             {
                 _clientQuality = value;
-                _reconfigRequested = true;
+                RequestReconfigure();
             }
+        }
+    }
+
+    public HostVideoQuality HostVideoQuality
+    {
+        get => (HostVideoQuality)Volatile.Read(ref _hostVideoQuality);
+        set
+        {
+            int next = (int)value;
+            if (Interlocked.Exchange(ref _hostVideoQuality, next) != next)
+                RequestReconfigure();
+        }
+    }
+
+    public int HostBitrateLimitMbps
+    {
+        get => Volatile.Read(ref _hostBitrateLimitMbps);
+        set
+        {
+            int next = Math.Clamp(value, 0, HostVideoQualityExtensions.MaxBitrateLimitMbps);
+            Interlocked.Exchange(ref _hostBitrateLimitMbps, next);
         }
     }
 
@@ -101,7 +167,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         if (!_isFloatingPopover && _congestionLevel < 2)
         {
             _congestionLevel = Math.Min(2, _congestionLevel + 1);
-            _reconfigRequested = true;
+            RequestReconfigure();
         }
         Interlocked.Exchange(ref _lastCongestionTickMs, Environment.TickCount64);
         _forceKeyframe = true;
@@ -115,7 +181,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
             if (_dynamicResolutionEnabled != value)
             {
                 _dynamicResolutionEnabled = value;
-                _reconfigRequested = true;
+                RequestReconfigure();
             }
         }
     }
@@ -128,18 +194,18 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
             if (_networkTier != value)
             {
                 _networkTier = value;
-                _reconfigRequested = true;
+                RequestReconfigure();
             }
         }
     }
 
     public void SetTargetFps(int fps)
     {
-        int clamped = Math.Clamp(fps, 24, 60);
+        int clamped = fps == 0 ? 0 : Math.Clamp(fps, 20, 120);
         if (_baseFps != clamped)
         {
             _baseFps = clamped;
-            _reconfigRequested = true;
+            RequestReconfigure();
         }
     }
 
@@ -161,7 +227,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     _physicalWidth = physicalW;
                     _physicalHeight = physicalH;
                 }
-                _reconfigRequested = true;
+                RequestReconfigure();
             }
         }
     }
@@ -179,9 +245,9 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
             _logicalHeight = MathF.Max(32f, item.LogicalHeight);
             _physicalWidth = Math.Max(64, item.PhysicalBounds.Width);
             _physicalHeight = Math.Max(48, item.PhysicalBounds.Height);
-            _baseFps = Math.Clamp(fps, 24, 60);
+            _baseFps = fps == 0 ? 0 : Math.Clamp(fps, 20, 120);
             _forceKeyframe = true;
-            _reconfigRequested = false;
+            Interlocked.Exchange(ref _reconfigRequested, 0);
 
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
@@ -229,9 +295,9 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
             _physicalHeight = screenH;
             _logicalWidth = (float)(screenW / dpiScale);
             _logicalHeight = (float)(screenH / dpiScale);
-            _baseFps = Math.Clamp(fps, 24, 60);
+            _baseFps = fps == 0 ? 0 : Math.Clamp(fps, 20, 120);
             _forceKeyframe = true;
-            _reconfigRequested = false;
+            Interlocked.Exchange(ref _reconfigRequested, 0);
 
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
@@ -283,7 +349,8 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         bool dynRes,
         uint rttMs,
         int congLevel,
-        ClientStreamQualityConfig q
+        ClientStreamQualityConfig q,
+        HostVideoQuality hostQuality
     )
     {
         int reportedW = Math.Max(2, ((int)MathF.Round(logW * 2.0f)) & ~1);
@@ -332,6 +399,9 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
             if (q.MaxLongEdge > 0)
                 targetMaxPx = MathF.Min(targetMaxPx, Math.Max(640, q.MaxLongEdge));
 
+            if (hostQuality.MaxLongEdge() is int hostMaxEdge)
+                targetMaxPx = MathF.Min(targetMaxPx, Math.Max(640, hostMaxEdge));
+
             float maxPhysEdge = MathF.Max(1f, Math.Max(nativeW, nativeH));
             if (maxPhysEdge > targetMaxPx)
             {
@@ -346,33 +416,58 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
 
     private static int EffectiveFps(int baseFps, StreamNetworkTier tier, uint rttMs, int congLevel, ClientStreamQualityConfig q)
     {
+        int requested = baseFps == 0 ? int.MaxValue : Math.Clamp(baseFps, 20, 120);
         int cap = tier switch
         {
-            StreamNetworkTier.Lan => Math.Clamp(baseFps, 20, 60),
-            StreamNetworkTier.WanDirect => Math.Clamp(baseFps, 20, (rttMs >= 95 || congLevel >= 1) ? 30 : 45),
-            StreamNetworkTier.WanRelay => Math.Min(30, Math.Max(20, baseFps)),
+            StreamNetworkTier.Lan => requested,
+            StreamNetworkTier.WanDirect => Math.Min(requested, (rttMs >= 95 || congLevel >= 1) ? 30 : 45),
+            StreamNetworkTier.WanRelay => Math.Min(30, requested),
             _ => 45
         };
         cap = q.Mode switch
         {
-            1 => Math.Min(cap, 60),
+            1 => cap,
             2 => Math.Min(cap, 45),
             3 => Math.Min(cap, 30),
             4 => Math.Min(cap, 24),
             _ => congLevel >= 2 ? Math.Min(cap, 24) : cap
         };
+        if (congLevel >= 2)
+            cap = Math.Min(cap, 24);
         if (q.MaxFps > 0)
             cap = Math.Min(cap, Math.Max(15, q.MaxFps));
-        return Math.Max(15, cap);
+        return cap == int.MaxValue ? 0 : Math.Clamp(cap, 15, 120);
     }
 
-    private static int ComputeBitrate(int width, int height, int fps, StreamNetworkTier tier, uint rttMs, int congLevel, ClientStreamQualityConfig q)
+    private static IEnumerable<int> EncoderFpsCandidates(int preferredFps)
+    {
+        int top = preferredFps == 0 ? 120 : Math.Clamp(preferredFps, 15, 120);
+        yield return top;
+        foreach (int candidate in new[] { 120, 90, 60, 45, 30, 24, 20, 15 })
+        {
+            if (candidate < top)
+                yield return candidate;
+        }
+    }
+
+    private static int ComputeBitrate(
+        int width,
+        int height,
+        int fps,
+        StreamNetworkTier tier,
+        uint rttMs,
+        int congLevel,
+        ClientStreamQualityConfig q,
+        HostVideoQuality hostQuality,
+        int hostBitrateLimitMbps)
     {
         long pixels = (long)width * height;
-        double fpsFactor = 0.25 + 0.75 * (Math.Clamp(fps, 20, 60) / 60.0);
+        double fpsFactor = 0.25 + 0.75 * (Math.Clamp(fps, 20, 120) / 60.0);
+        int manualMbps = Math.Clamp(hostBitrateLimitMbps, 0, HostVideoQualityExtensions.MaxBitrateLimitMbps);
+        int lanCap = manualMbps > 0 ? manualMbps * 1_000_000 : 16_000_000;
         int bps = tier switch
         {
-            StreamNetworkTier.Lan => Math.Max(4_000_000, (int)(Math.Min(16_000_000L, Math.Max(6_000_000L, (long)(pixels * 4.2))) * fpsFactor)),
+            StreamNetworkTier.Lan => Math.Max(4_000_000, (int)(Math.Min(lanCap, Math.Max(6_000_000L, (long)(pixels * 4.2))) * fpsFactor)),
             StreamNetworkTier.WanDirect => Math.Max(1_800_000, (int)(Math.Min(6_500_000L, Math.Max(2_400_000L, (long)(pixels * 2.1))) * fpsFactor)),
             StreamNetworkTier.WanRelay => (int)Math.Clamp((long)(pixels * 1.35), 1_000_000L, 3_000_000L),
             _ => 6_000_000
@@ -389,6 +484,11 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         else if (congLevel >= 2) bps = (int)(bps * 0.52);
         if (q.MaxBitrateKbps > 0)
             bps = Math.Min(bps, Math.Max(350_000, q.MaxBitrateKbps * 1000));
+        int presetMbps = hostQuality.BitrateLimitMbps();
+        if (presetMbps > 0)
+            bps = Math.Min(bps, presetMbps * 1_000_000);
+        if (manualMbps > 0)
+            bps = Math.Min(bps, manualMbps * 1_000_000);
         return Math.Max(350_000, bps);
     }
 
@@ -403,6 +503,9 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
         int activeEncW = 0;
         int activeEncH = 0;
         int activeFps = 30;
+        int activeCaptureFps = 30;
+        int activeRequestedFps = 0;
+        int activeBitrate = 0;
         ushort reportedW = 0;
         ushort reportedH = 0;
 
@@ -479,7 +582,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                                     _logicalHeight = curLogH;
                                     _physicalWidth = vis.Width;
                                     _physicalHeight = vis.Height;
-                                    _reconfigRequested = true;
+                                    RequestReconfigure();
                                 }
                             }
                         }
@@ -499,19 +602,25 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                 {
                     _congestionLevel = Math.Max(0, _congestionLevel - 1);
                     Interlocked.Exchange(ref _lastCongestionTickMs, Environment.TickCount64);
-                    _reconfigRequested = true;
+                    RequestReconfigure();
                 }
 
+                bool reconfigRequested = Interlocked.Exchange(ref _reconfigRequested, 0) != 0;
                 var tier = _networkTier;
                 uint rtt = _linkRttMs;
                 int cong = _congestionLevel;
                 var q = _clientQuality;
+                var hostQuality = HostVideoQuality;
+                int hostBitrateLimit = HostBitrateLimitMbps;
                 int effFps = EffectiveFps(_baseFps, tier, rtt, cong, q);
-                var dims = ComputeDimensions(snapLogW, snapLogH, snapPhysW, snapPhysH, tier, _dynamicResolutionEnabled, rtt, cong, q);
-
-                if (encoder == IntPtr.Zero || _reconfigRequested || dims.EncW != activeEncW || dims.EncH != activeEncH || effFps != activeFps)
+                var dims = ComputeDimensions(snapLogW, snapLogH, snapPhysW, snapPhysH, tier, _dynamicResolutionEnabled, rtt, cong, q, hostQuality);
+                int liveBitrate = encoder == IntPtr.Zero
+                    ? 0
+                    : ComputeBitrate(activeEncW, activeEncH, activeFps, tier, rtt, cong, q, hostQuality, hostBitrateLimit);
+                if (encoder == IntPtr.Zero || reconfigRequested ||
+                    dims.EncW != activeEncW || dims.EncH != activeEncH ||
+                    effFps != activeRequestedFps)
                 {
-                    _reconfigRequested = false;
                     if (encoder != IntPtr.Zero)
                     {
                         DestroyEncoder(encoder, actualCodec);
@@ -519,11 +628,11 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     }
                     activeEncW = dims.EncW;
                     activeEncH = dims.EncH;
-                    activeFps = effFps;
+                    activeRequestedFps = effFps;
                     reportedW = dims.ReportedW;
                     reportedH = dims.ReportedH;
 
-                    int bitrate = ComputeBitrate(activeEncW, activeEncH, activeFps, tier, rtt, cong, q);
+                    int preferredEncoderFps = effFps == 0 ? 120 : effFps;
                     bool hevcAllowed = !q.HevcUnsupported && !_isFloatingPopover;
                     bool wantHevc = q.PreferredCodec switch
                     {
@@ -543,24 +652,63 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                         _ => 0,
                     });
                     softwareChroma444 = softwareCodec != 3 && q.Prefer444;
-                    if (softwareCodec != 0 && !failedSoftwareCodecs.Contains(softwareCodec) && SoftwareVideoCodecs.IsAvailable(softwareCodec))
+                    bool softwareAttempted = softwareCodec != 0 &&
+                        !failedSoftwareCodecs.Contains(softwareCodec) &&
+                        SoftwareVideoCodecs.IsAvailable(softwareCodec);
+                    int selectedFps = 0;
+                    int selectedBitrate = 0;
+                    bool softwareCreated = false;
+
+                    foreach (int candidateFps in EncoderFpsCandidates(preferredEncoderFps))
                     {
-                        encoder = OpenUUNativeMethods.openuu_video_encoder_create(softwareCodec, activeEncW, activeEncH,
-                            Math.Clamp(activeFps, 1, 120), Math.Clamp(bitrate / 1000, 1, 120000), softwareChroma444);
-                        if (encoder != IntPtr.Zero) actualCodec = softwareCodec;
-                        else failedSoftwareCodecs.Add(softwareCodec);
-                    }
-                    if (encoder == IntPtr.Zero)
-                    {
-                        softwareChroma444 = false;
+                        int candidateBitrate = ComputeBitrate(
+                            activeEncW, activeEncH, candidateFps, tier, rtt, cong, q, hostQuality, hostBitrateLimit);
+                        if (softwareAttempted && !softwareCreated)
+                        {
+                            encoder = OpenUUNativeMethods.openuu_video_encoder_create(
+                                softwareCodec, activeEncW, activeEncH, candidateFps,
+                                Math.Clamp(candidateBitrate / 1000, 1, 120000), softwareChroma444);
+                            if (encoder != IntPtr.Zero)
+                            {
+                                actualCodec = softwareCodec;
+                                softwareCreated = true;
+                                selectedFps = candidateFps;
+                                selectedBitrate = candidateBitrate;
+                                break;
+                            }
+                        }
+
                         encoder = OpenUUNativeMethods.openuu_encoder_create(
-                            activeEncW, activeEncH, activeFps, bitrate, preferredCodec, out actualCodec, out _);
+                            activeEncW, activeEncH, candidateFps, candidateBitrate,
+                            preferredCodec, out actualCodec, out _);
+                        if (encoder != IntPtr.Zero)
+                        {
+                            selectedFps = candidateFps;
+                            selectedBitrate = candidateBitrate;
+                            break;
+                        }
                     }
+
+                    if (softwareAttempted && !softwareCreated && encoder == IntPtr.Zero)
+                        failedSoftwareCodecs.Add(softwareCodec);
                     if (encoder == IntPtr.Zero)
                     {
-                        OpenUULogger.Shared.Warn("CAPTURE", $"encoder_create failed win={_targetWindowId} {activeEncW}x{activeEncH}@{activeFps}");
+                        OpenUULogger.Shared.Warn(
+                            "CAPTURE",
+                            $"encoder_create failed win={_targetWindowId} {activeEncW}x{activeEncH}@{preferredEncoderFps} after FPS fallback");
                         Thread.Sleep(100);
                         continue;
+                    }
+
+                    softwareChroma444 = SoftwareVideoCodecs.IsSoftware(actualCodec) && softwareChroma444;
+                    activeFps = selectedFps;
+                    activeCaptureFps = effFps == 0 && selectedFps >= 120 ? 0 : selectedFps;
+                    activeBitrate = selectedBitrate;
+                    if (selectedFps != preferredEncoderFps)
+                    {
+                        OpenUULogger.Shared.Warn(
+                            "CAPTURE",
+                            $"encoder FPS fallback win={_targetWindowId} requested={preferredEncoderFps} actual={selectedFps}");
                     }
 
                     int neededBgra = activeEncW * activeEncH * 4;
@@ -570,6 +718,27 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     _forceKeyframe = true;
                     lastHash = 0;
                     sentFramesAfterStart = 0;
+                }
+                else if (liveBitrate != activeBitrate)
+                {
+                    int applyRc;
+                    if (SoftwareVideoCodecs.IsSoftware(actualCodec))
+                    {
+                        applyRc = SoftwareVideoEncoderNative.openuu_video_encoder_set_bitrate(
+                            encoder, Math.Clamp(liveBitrate / 1000, 1, 120000)) ? 0 : -1;
+                    }
+                    else
+                    {
+                        applyRc = OpenUUNativeMethods.openuu_encoder_set_bitrate(encoder, liveBitrate, activeFps);
+                    }
+                    activeBitrate = liveBitrate;
+                    if (applyRc != 0)
+                    {
+                        RequestReconfigure();
+                        OpenUULogger.Shared.Warn(
+                            "CAPTURE",
+                            $"live bitrate update failed win={_targetWindowId} rc={applyRc}; scheduling encoder reconfigure");
+                    }
                 }
 
                 bool wantForceIdr = _forceKeyframe;
@@ -691,7 +860,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                             else if (!encoded || outputLength > (nuint)(annexBBuf.Length - 4))
                             {
                                 failedSoftwareCodecs.Add(actualCodec);
-                                _reconfigRequested = true;
+                                RequestReconfigure();
                             }
                         }
                         else
@@ -733,7 +902,7 @@ public sealed unsafe class ScreenCaptureEngine : IDisposable
                     }
                 }
 
-                int intervalMs = Math.Max(15, 1000 / Math.Max(1, activeFps));
+                int intervalMs = activeCaptureFps == 0 ? (isSameContent ? 8 : 0) : 1000 / activeCaptureFps;
                 int elapsedMs = (int)(sw.ElapsedMilliseconds - frameStartMs);
                 int sleepMs = intervalMs - elapsedMs;
                 if (sleepMs > 1)

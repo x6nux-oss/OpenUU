@@ -496,14 +496,23 @@ final class InputInjector: @unchecked Sendable {
 
         case "text_commit":
             guard let text = msg.text, !text.isEmpty else { return }
-            onDebugLog?(L10n.f("log.input_injected_text", text))
-            ensureWindowFocusedInsideApp(
-                windowID: effectiveWinID,
-                pid: resolved.pid,
-                rawFrame: resolved.frame,
-                windowLayer: resolved.layer
-            )
-            injectUnicodeText(text)
+            if silentMode {
+                ensureWindowFocusedInsideApp(windowID: effectiveWinID, pid: resolved.pid,
+                                             rawFrame: resolved.frame, windowLayer: resolved.layer)
+            } else if bringTargetWindowToFront(windowID: effectiveWinID, rawFrame: resolved.frame,
+                                              windowLayer: resolved.layer, clickPoint: nil) {
+                usleep(35_000)
+            }
+            if resolved.layer == 0,
+               let focusedWindowID = AXWindowLookup.focusedWindowID(pid: resolved.pid), focusedWindowID != effectiveWinID,
+               !activateAndFocusSpecificWindow(windowID: effectiveWinID, pid: resolved.pid,
+                                               rawFrame: resolved.frame, windowLayer: resolved.layer) {
+                OpenUULogger.shared.warn("INPUT", "text_commit could not focus target window win=\(effectiveWinID)")
+                return
+            }
+            let isActive = NSRunningApplication(processIdentifier: resolved.pid)?.isActive == true
+            let useGlobalEventTap = !silentMode && isActive
+            injectUnicodeText(text, into: useGlobalEventTap ? nil : resolved.pid)
 
         case "resize_window":
             guard let w = msg.width, let h = msg.height, w >= 80, h >= 80 else { return }
@@ -621,20 +630,7 @@ final class InputInjector: @unchecked Sendable {
 
         case "text_commit":
             guard let text = msg.text, !text.isEmpty else { return }
-            let utf16 = Array(text.utf16)
-            var idx = 0
-            while idx < utf16.count {
-                let end = min(idx + 16, utf16.count)
-                var slice = Array(utf16[idx..<end])
-                if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                   let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
-                    down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                    up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                    down.post(tap: .cghidEventTap)
-                    up.post(tap: .cghidEventTap)
-                }
-                idx = end
-            }
+            injectUnicodeText(text, into: nil)
 
         default:
             break
@@ -1296,7 +1292,7 @@ final class InputInjector: @unchecked Sendable {
         return "arrow"
     }
 
-    private func injectUnicodeText(_ text: String) {
+    private func injectUnicodeText(_ text: String, into pid: pid_t?) {
         let utf16 = Array(text.utf16)
         let chunkSize = 16
         var idx = 0
@@ -1307,11 +1303,12 @@ final class InputInjector: @unchecked Sendable {
                let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
                 down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                if silentMode {
-                    down.postToPid(targetPID)
-                    up.postToPid(targetPID)
+                down.flags = []
+                up.flags = []
+                if let pid {
+                    down.postToPid(pid)
+                    up.postToPid(pid)
                 } else {
-                    bringTargetWindowToFront(windowID: targetWindowID, rawFrame: fallbackFrame, windowLayer: 0, clickPoint: nil)
                     down.post(tap: .cghidEventTap)
                     up.post(tap: .cghidEventTap)
                 }

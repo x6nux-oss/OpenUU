@@ -398,6 +398,14 @@ pub struct VideoQueueTracker {
 }
 
 impl VideoQueueTracker {
+    fn note_skipped(&self) -> u64 {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        state.next_id += 1;
+        state.next_id
+    }
+
     fn note_enqueued(&self, window_id: u32, now: Instant) -> u64 {
         let Ok(mut state) = self.state.lock() else {
             return 0;
@@ -419,7 +427,7 @@ impl VideoQueueTracker {
         let entry = state.windows.entry(window_id).or_default();
         entry.empty_since = None;
         if entry.enqueued.len() >= VIDEO_QUEUE_MAX_FRAMES_PER_WINDOW {
-            return 0;
+            return id;
         }
         entry.enqueued.push_back((id, now));
         id
@@ -489,6 +497,211 @@ struct QueuedVideoFrame {
     queue_id: u64,
 }
 
+#[derive(Default)]
+struct KeyframeRecovery {
+    latest_requested: std::collections::HashMap<u32, u64>,
+    pending: std::collections::HashMap<u32, QueuedVideoFrame>,
+    pumping: std::collections::HashSet<u32>,
+    dropped_pframes_after: std::collections::HashMap<u32, u64>,
+    route_retry_active: std::collections::HashSet<u32>,
+}
+
+#[derive(Default)]
+struct VideoGopGate {
+    waiting_for_idr_at_least: std::collections::HashMap<u32, u64>,
+    sent_idr: std::collections::HashMap<u32, u64>,
+}
+
+impl VideoGopGate {
+    fn should_send(
+        &mut self,
+        window_id: u32,
+        queue_id: u64,
+        is_idr: bool,
+        latest_requested: Option<u64>,
+    ) -> bool {
+        if let Some(boundary) = self.waiting_for_idr_at_least.get(&window_id).copied() {
+            if queue_id < boundary {
+                return false;
+            }
+            if !is_idr && self.sent_idr.get(&window_id).copied().unwrap_or(0) < boundary {
+                return false;
+            }
+            self.waiting_for_idr_at_least.remove(&window_id);
+        }
+        if is_idr {
+            if let Some(latest) = latest_requested {
+                if queue_id < latest {
+                    if self.sent_idr.get(&window_id).copied().unwrap_or(0) < latest {
+                        self.waiting_for_idr_at_least.insert(window_id, latest);
+                    }
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn wait_for_next_idr(&mut self, window_id: u32, failed_queue_id: u64) {
+        self.waiting_for_idr_at_least
+            .insert(window_id, failed_queue_id.saturating_add(1));
+    }
+
+    fn note_idr_sent(&mut self, window_id: u32, queue_id: u64) {
+        let entry = self.sent_idr.entry(window_id).or_insert(queue_id);
+        *entry = (*entry).max(queue_id);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoSendRoute {
+    Quic,
+    WebRtc,
+}
+
+#[derive(Default)]
+struct VideoRouteState {
+    active: std::collections::HashMap<u32, VideoSendRoute>,
+}
+
+impl VideoRouteState {
+    fn active(&self, window_id: u32) -> Option<VideoSendRoute> {
+        self.active.get(&window_id).copied()
+    }
+
+    fn can_send_pframe(&self, window_id: u32, webrtc_available: bool) -> bool {
+        match self.active(window_id) {
+            Some(VideoSendRoute::Quic) => true,
+            Some(VideoSendRoute::WebRtc) => webrtc_available,
+            None => false,
+        }
+    }
+
+    fn should_try_webrtc(&self, window_id: u32, is_idr: bool, webrtc_available: bool) -> bool {
+        webrtc_available
+            && (is_idr || self.active(window_id) == Some(VideoSendRoute::WebRtc))
+    }
+
+    fn note_sent(&mut self, window_id: u32, route: VideoSendRoute) {
+        self.active.insert(window_id, route);
+    }
+
+    fn needs_quic_stream_reset(&self, window_id: u32) -> bool {
+        self.active(window_id) != Some(VideoSendRoute::Quic)
+    }
+}
+
+const VIDEO_ROUTE_KEYFRAME_INTERVAL: Duration = Duration::from_millis(350);
+
+fn start_route_keyframe_retry(
+    ctrl_tx: mpsc::WeakSender<pb::ControlEnvelope>,
+    recovery: Arc<std::sync::Mutex<KeyframeRecovery>>,
+    window_id: u32,
+) {
+    let should_start = recovery
+        .lock()
+        .map(|mut state| state.route_retry_active.insert(window_id))
+        .unwrap_or(false);
+    if !should_start {
+        return;
+    }
+
+    tokio::spawn(async move {
+        for _ in 0..30 {
+            if !pframes_dropped(&recovery, window_id) {
+                break;
+            }
+            let Some(sender) = ctrl_tx.upgrade() else { break };
+            let _ = sender.try_send(pb::ControlEnvelope {
+                seq: 0,
+                payload: Some(pb::control_envelope::Payload::RequestKeyframe(
+                    pb::RequestKeyframe { window_id },
+                )),
+            });
+            drop(sender);
+            tokio::time::sleep(VIDEO_ROUTE_KEYFRAME_INTERVAL).await;
+        }
+        if let Ok(mut state) = recovery.lock() {
+            state.route_retry_active.remove(&window_id);
+        }
+    });
+}
+
+fn mark_route_recovery_needed(
+    gop_gate: &mut VideoGopGate,
+    recovery: &Arc<std::sync::Mutex<KeyframeRecovery>>,
+    reset_windows: &Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
+    window_id: u32,
+    queue_id: u64,
+) {
+    gop_gate.wait_for_next_idr(window_id, queue_id);
+    mark_pframes_dropped(recovery, window_id, queue_id);
+    if let Ok(mut reset) = reset_windows.lock() {
+        reset.insert(window_id);
+    }
+}
+
+fn note_keyframe_requested(
+    recovery: &Arc<std::sync::Mutex<KeyframeRecovery>>,
+    window_id: u32,
+    queue_id: u64,
+) -> Option<u64> {
+    if let Ok(mut state) = recovery.lock() {
+        state.latest_requested.insert(window_id, queue_id);
+        state.pending.remove(&window_id).map(|old| old.queue_id)
+    } else {
+        None
+    }
+}
+
+fn acknowledge_keyframe_sent(
+    recovery: &Arc<std::sync::Mutex<KeyframeRecovery>>,
+    window_id: u32,
+    queue_id: u64,
+) {
+    if let Ok(mut state) = recovery.lock() {
+        let is_latest = state
+            .latest_requested
+            .get(&window_id)
+            .is_some_and(|latest| *latest == queue_id);
+        let has_later_drop = state
+            .dropped_pframes_after
+            .get(&window_id)
+            .is_some_and(|drop_id| *drop_id > queue_id);
+        if is_latest && !has_later_drop {
+            state.dropped_pframes_after.remove(&window_id);
+        }
+    }
+}
+
+fn mark_pframes_dropped(
+    recovery: &Arc<std::sync::Mutex<KeyframeRecovery>>,
+    window_id: u32,
+    queue_id: u64,
+) {
+    if let Ok(mut state) = recovery.lock() {
+        let entry = state.dropped_pframes_after.entry(window_id).or_insert(queue_id);
+        *entry = (*entry).max(queue_id);
+    }
+}
+
+fn pframes_dropped(recovery: &Arc<std::sync::Mutex<KeyframeRecovery>>, window_id: u32) -> bool {
+    recovery
+        .lock()
+        .map(|state| state.dropped_pframes_after.contains_key(&window_id))
+        .unwrap_or(false)
+}
+
+fn latest_requested_keyframe(
+    recovery: &Arc<std::sync::Mutex<KeyframeRecovery>>,
+    window_id: u32,
+) -> Option<u64> {
+    recovery
+        .lock()
+        .ok()
+        .and_then(|state| state.latest_requested.get(&window_id).copied())
+}
+
 /// A live multiplexed QUIC session (used symmetrically by both Host and Client over LAN Quinn or WAN Iroh),
 /// with optional transparent WebRTC P2P data-plane upgrade (`str0m`) for browser clients.
 pub struct PeerSession {
@@ -500,9 +713,8 @@ pub struct PeerSession {
     video_in_tx: mpsc::Sender<QueuedVideoFrame>,
     audio_in_tx: mpsc::Sender<Bytes>,
     video_queue: Arc<VideoQueueTracker>,
-    dropped_pframe_windows: Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
     reset_on_next_idr_windows: Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
-    idr_inflight: std::sync::atomic::AtomicBool,
+    keyframe_recovery: Arc<std::sync::Mutex<KeyframeRecovery>>,
 }
 
 impl PeerSession {
@@ -593,49 +805,42 @@ impl PeerSession {
         let win_id = frame.window_id;
         if frame.is_keyframe() {
             let queued = self.queue_video_frame(frame);
-            if let Err(error) = self.video_in_tx.try_send(queued.clone()) {
-                if let Ok(mut set) = self.dropped_pframe_windows.lock() {
-                    set.insert(win_id);
-                }
-                if let Ok(mut set) = self.reset_on_next_idr_windows.lock() {
-                    set.insert(win_id);
-                }
-                if matches!(error, mpsc::error::TrySendError::Closed(_)) {
-                    self.video_queue.note_completed(win_id, queued.queue_id);
-                    return 1;
-                }
-                if !self
-                    .idr_inflight
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
-                {
-                    let sess = Arc::clone(self);
-                    rt.spawn(async move {
-                        if let Err(error) = sess.video_in_tx.send(queued).await {
-                            sess.video_queue.note_completed(win_id, error.0.queue_id);
-                        }
-                        sess.idr_inflight
-                            .store(false, std::sync::atomic::Ordering::Release);
-                    });
-                } else {
-                    self.video_queue.note_completed(win_id, queued.queue_id);
-                    return 1;
-                }
-            } else if let Ok(mut set) = self.dropped_pframe_windows.lock() {
-                set.remove(&win_id);
+            if let Some(superseded_id) =
+                note_keyframe_requested(&self.keyframe_recovery, win_id, queued.queue_id)
+            {
+                self.video_queue.note_completed(win_id, superseded_id);
             }
-            0
-        } else {
-            if let Ok(set) = self.dropped_pframe_windows.lock() {
-                if set.contains(&win_id) {
-                    return 1;
+            match self.video_in_tx.try_send(queued.clone()) {
+                Ok(()) => {
+                    acknowledge_keyframe_sent(&self.keyframe_recovery, win_id, queued.queue_id);
+                    0
                 }
-            }
-            match self.try_send_video_frame(frame) {
-                Ok(()) => 0,
-                Err(_) => {
-                    if let Ok(mut set) = self.dropped_pframe_windows.lock() {
+                Err(error) => {
+                    mark_pframes_dropped(&self.keyframe_recovery, win_id, queued.queue_id);
+                    if let Ok(mut set) = self.reset_on_next_idr_windows.lock() {
                         set.insert(win_id);
                     }
+                    if matches!(error, mpsc::error::TrySendError::Closed(_)) {
+                        self.video_queue.note_completed(win_id, queued.queue_id);
+                        return 1;
+                    }
+                    self.schedule_keyframe_recovery(rt, queued);
+                    0
+                }
+            }
+        } else {
+            if pframes_dropped(&self.keyframe_recovery, win_id) {
+                let dropped_id = self.video_queue.note_skipped();
+                mark_pframes_dropped(&self.keyframe_recovery, win_id, dropped_id);
+                return 1;
+            }
+            let queued = self.queue_video_frame(frame);
+            match self.video_in_tx.try_send(queued) {
+                Ok(()) => 0,
+                Err(error) => {
+                    let queue_id = error.into_inner().queue_id;
+                    self.video_queue.note_completed(win_id, queue_id);
+                    mark_pframes_dropped(&self.keyframe_recovery, win_id, queue_id);
                     if let Ok(mut rst) = self.reset_on_next_idr_windows.lock() {
                         rst.insert(win_id);
                     }
@@ -661,6 +866,58 @@ impl PeerSession {
             window_id: frame.window_id,
             queue_id: self.video_queue.note_enqueued(frame.window_id, Instant::now()),
         }
+    }
+
+    fn schedule_keyframe_recovery(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Runtime,
+        queued: QueuedVideoFrame,
+    ) {
+        let window_id = queued.window_id;
+        let (start_pump, superseded_id) = self
+            .keyframe_recovery
+            .lock()
+            .map(|mut state| {
+                let superseded_id = state.pending.insert(window_id, queued).map(|old| old.queue_id);
+                (state.pumping.insert(window_id), superseded_id)
+            })
+            .unwrap_or((false, None));
+        if let Some(superseded_id) = superseded_id {
+            self.video_queue.note_completed(window_id, superseded_id);
+        }
+        if !start_pump {
+            return;
+        }
+
+        let session = Arc::clone(self);
+        rt.spawn(async move {
+            loop {
+                let next = {
+                    let Ok(mut state) = session.keyframe_recovery.lock() else {
+                        break;
+                    };
+                    let Some(next) = state.pending.remove(&window_id) else {
+                        state.pumping.remove(&window_id);
+                        break;
+                    };
+                    next
+                };
+                if let Err(error) = session.video_in_tx.send(next).await {
+                    session
+                        .video_queue
+                        .note_completed(window_id, error.0.queue_id);
+                    if let Ok(mut state) = session.keyframe_recovery.lock() {
+                        state.pumping.remove(&window_id);
+                    }
+                    break;
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn acknowledge_keyframe_sent(&self, window_id: u32, queue_id: u64) {
+        acknowledge_keyframe_sent(&self.keyframe_recovery, window_id, queue_id);
     }
 
     /// Enqueue an encoded audio frame in strict FIFO order on the caller thread.
@@ -1458,8 +1715,8 @@ fn spawn_session_loops(
     let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<(Bytes, bool)>(512);
     let (vid_in_tx, mut vid_in_rx) = mpsc::channel::<QueuedVideoFrame>(12);
     let (aud_in_tx, mut aud_in_rx) = mpsc::channel::<Bytes>(96);
-    let dropped_pframe_windows = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<u32>::new()));
     let reset_on_next_idr_windows = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<u32>::new()));
+    let keyframe_recovery = Arc::new(std::sync::Mutex::new(KeyframeRecovery::default()));
     let webrtc_bridge: Arc<std::sync::RwLock<Option<WebRtcBridgeHandle>>> =
         Arc::new(std::sync::RwLock::new(None));
     let webrtc_hold_until: Arc<std::sync::Mutex<Option<Instant>>> = Arc::new(
@@ -1508,15 +1765,19 @@ fn spawn_session_loops(
     // Video stream writer: prefers WebRTC P2P DataChannel when open (0 relay bandwidth for browsers!),
     // respects the brief P2P priority race window, and falls back seamlessly to per-window QUIC streams.
     let backend_video_tx = backend.clone();
-    let dropped_pframe_writer = Arc::clone(&dropped_pframe_windows);
     let reset_idr_writer = Arc::clone(&reset_on_next_idr_windows);
+    let keyframe_recovery_writer = Arc::clone(&keyframe_recovery);
     let bridge_for_video_tx = Arc::clone(&webrtc_bridge);
     let hold_for_video_tx = Arc::clone(&webrtc_hold_until);
     let video_queue_writer = Arc::clone(&video_queue);
+    let route_keyframe_ctrl_tx = ctrl_out_tx.downgrade();
+    let route_keyframe_is_host = is_host;
     tokio::spawn(async move {
         let mut video_streams: std::collections::HashMap<u32, BackendSendStream> =
             std::collections::HashMap::new();
         let mut batch: Vec<QueuedVideoFrame> = Vec::with_capacity(16);
+        let mut gop_gate = VideoGopGate::default();
+        let mut route_state = VideoRouteState::default();
         while let Some(first) = vid_in_rx.recv().await {
             batch.clear();
             batch.push(first);
@@ -1535,6 +1796,12 @@ fn spawn_session_loops(
                     continue;
                 }
                 let is_idr = (frame_bytes[1] & 0x01) != 0;
+                let latest_requested =
+                    latest_requested_keyframe(&keyframe_recovery_writer, win_id);
+                if !gop_gate.should_send(win_id, entry.queue_id, is_idr, latest_requested) {
+                    video_queue_writer.note_completed(win_id, entry.queue_id);
+                    continue;
+                }
                 let win_slice = &frame_bytes[3..7];
                 if i + 1 < len {
                     let superseded_by_idr = batch[(i + 1)..].iter().any(|later| {
@@ -1550,15 +1817,72 @@ fn spawn_session_loops(
                     }
                 }
 
-                // Fast-path: route directly over WebRTC P2P DataChannel if open!
-                let mut sent_webrtc = bridge_for_video_tx
+                let webrtc_available = bridge_for_video_tx
                     .read()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|h| h.try_send_media(DC_KIND_VIDEO, frame_bytes.clone())))
+                    .and_then(|g| g.as_ref().map(|h| h.is_media_ready()))
                     .unwrap_or(false);
-                if sent_webrtc {
+                if !is_idr && !route_state.can_send_pframe(win_id, webrtc_available) {
+                    mark_route_recovery_needed(
+                        &mut gop_gate,
+                        &keyframe_recovery_writer,
+                        &reset_idr_writer,
+                        win_id,
+                        entry.queue_id,
+                    );
+                    if route_keyframe_is_host {
+                        start_route_keyframe_retry(
+                            route_keyframe_ctrl_tx.clone(),
+                            Arc::clone(&keyframe_recovery_writer),
+                            win_id,
+                        );
+                    }
                     video_queue_writer.note_completed(win_id, entry.queue_id);
                     continue;
+                }
+
+                let try_webrtc =
+                    route_state.should_try_webrtc(win_id, is_idr, webrtc_available);
+                if try_webrtc {
+                    let sent_webrtc = bridge_for_video_tx
+                        .read()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref()
+                                .map(|h| h.try_send_media(DC_KIND_VIDEO, frame_bytes.clone()))
+                        })
+                        .unwrap_or(false);
+                    if sent_webrtc {
+                        route_state.note_sent(win_id, VideoSendRoute::WebRtc);
+                        if is_idr {
+                            gop_gate.note_idr_sent(win_id, entry.queue_id);
+                            acknowledge_keyframe_sent(
+                                &keyframe_recovery_writer,
+                                win_id,
+                                entry.queue_id,
+                            );
+                        }
+                        video_queue_writer.note_completed(win_id, entry.queue_id);
+                        continue;
+                    }
+                    if !is_idr {
+                        mark_route_recovery_needed(
+                            &mut gop_gate,
+                            &keyframe_recovery_writer,
+                            &reset_idr_writer,
+                            win_id,
+                            entry.queue_id,
+                        );
+                        if route_keyframe_is_host {
+                            start_route_keyframe_retry(
+                                route_keyframe_ctrl_tx.clone(),
+                                Arc::clone(&keyframe_recovery_writer),
+                                win_id,
+                            );
+                        }
+                        video_queue_writer.note_completed(win_id, entry.queue_id);
+                        continue;
+                    }
                 }
 
                 // Scheme B P2P priority window: while browser is racing WebRTC ICE (~1.5s), avoid flooding
@@ -1569,14 +1893,30 @@ fn spawn_session_loops(
                     .and_then(|g| *g)
                     .map(|until| until.saturating_duration_since(Instant::now()))
                     .unwrap_or(Duration::ZERO);
-                if !hold_rem.is_zero() {
+                let current_is_quic =
+                    route_state.active(win_id) == Some(VideoSendRoute::Quic);
+                if !hold_rem.is_zero() && !(current_is_quic && !try_webrtc) {
                     if !is_idr {
+                        mark_route_recovery_needed(
+                            &mut gop_gate,
+                            &keyframe_recovery_writer,
+                            &reset_idr_writer,
+                            win_id,
+                            entry.queue_id,
+                        );
+                        if route_keyframe_is_host {
+                            start_route_keyframe_retry(
+                                route_keyframe_ctrl_tx.clone(),
+                                Arc::clone(&keyframe_recovery_writer),
+                                win_id,
+                            );
+                        }
                         video_queue_writer.note_completed(win_id, entry.queue_id);
                         continue;
                     }
                     // Brief yield for IDR to catch an imminent P2P open without stalling
                     tokio::time::sleep(hold_rem.min(Duration::from_millis(120))).await;
-                    sent_webrtc = bridge_for_video_tx
+                    let sent_webrtc = bridge_for_video_tx
                         .read()
                         .ok()
                         .and_then(|g| {
@@ -1585,6 +1925,15 @@ fn spawn_session_loops(
                         })
                         .unwrap_or(false);
                     if sent_webrtc {
+                        route_state.note_sent(win_id, VideoSendRoute::WebRtc);
+                        if is_idr {
+                            gop_gate.note_idr_sent(win_id, entry.queue_id);
+                            acknowledge_keyframe_sent(
+                                &keyframe_recovery_writer,
+                                win_id,
+                                entry.queue_id,
+                            );
+                        }
                         video_queue_writer.note_completed(win_id, entry.queue_id);
                         continue;
                     }
@@ -1595,9 +1944,27 @@ fn spawn_session_loops(
                         .map(|until| Instant::now() < until)
                         .unwrap_or(false);
                     if still_holding {
+                        mark_route_recovery_needed(
+                            &mut gop_gate,
+                            &keyframe_recovery_writer,
+                            &reset_idr_writer,
+                            win_id,
+                            entry.queue_id,
+                        );
+                        if route_keyframe_is_host {
+                            start_route_keyframe_retry(
+                                route_keyframe_ctrl_tx.clone(),
+                                Arc::clone(&keyframe_recovery_writer),
+                                win_id,
+                            );
+                        }
                         video_queue_writer.note_completed(win_id, entry.queue_id);
                         continue;
                     }
+                }
+
+                if is_idr && route_state.needs_quic_stream_reset(win_id) {
+                    reset_windows.insert(win_id);
                 }
 
                 if is_idr {
@@ -1637,9 +2004,28 @@ fn spawn_session_loops(
                         Duration::from_millis(2500)
                     };
                     match tokio::time::timeout(write_timeout, s.write_all(frame_bytes)).await {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => {
+                            route_state.note_sent(win_id, VideoSendRoute::Quic);
+                            if is_idr {
+                                gop_gate.note_idr_sent(win_id, entry.queue_id);
+                                acknowledge_keyframe_sent(
+                                    &keyframe_recovery_writer,
+                                    win_id,
+                                    entry.queue_id,
+                                );
+                            }
+                        }
                         Ok(Err(_)) => {
                             video_streams.remove(&win_id);
+                            gop_gate.wait_for_next_idr(win_id, entry.queue_id);
+                            mark_pframes_dropped(
+                                &keyframe_recovery_writer,
+                                win_id,
+                                entry.queue_id,
+                            );
+                            if let Ok(mut rst) = reset_idr_writer.lock() {
+                                rst.insert(win_id);
+                            }
                         }
                         Err(_) => {
                             // Stream stalled under severe WAN/relay congestion: reset clogged stream
@@ -1647,9 +2033,12 @@ fn spawn_session_loops(
                             if let Some(mut clogged) = video_streams.remove(&win_id) {
                                 clogged.reset_zero();
                             }
-                            if let Ok(mut set) = dropped_pframe_writer.lock() {
-                                set.insert(win_id);
-                            }
+                            gop_gate.wait_for_next_idr(win_id, entry.queue_id);
+                            mark_pframes_dropped(
+                                &keyframe_recovery_writer,
+                                win_id,
+                                entry.queue_id,
+                            );
                             if let Ok(mut rst) = reset_idr_writer.lock() {
                                 rst.insert(win_id);
                             }
@@ -1897,9 +2286,8 @@ fn spawn_session_loops(
         video_in_tx: vid_in_tx,
         audio_in_tx: aud_in_tx,
         video_queue,
-        dropped_pframe_windows,
         reset_on_next_idr_windows,
-        idr_inflight: std::sync::atomic::AtomicBool::new(false),
+        keyframe_recovery,
     });
 
     (
@@ -2202,8 +2590,11 @@ mod tests {
             .windows
             .is_empty());
         let oldest_id = queue.note_enqueued(8, start);
+        let mut latest_id = oldest_id;
         for _ in 0..VIDEO_QUEUE_MAX_FRAMES_PER_WINDOW {
-            queue.note_enqueued(8, start + Duration::from_millis(50));
+            let queued_id = queue.note_enqueued(8, start + Duration::from_millis(50));
+            assert!(queued_id > latest_id);
+            latest_id = queued_id;
         }
         assert_eq!(
             queue.snapshot(start + Duration::from_millis(200)).oldest_frame_age_ms,
@@ -2780,20 +3171,20 @@ mod tests {
             video_in_tx: video_tx,
             audio_in_tx: audio_tx,
             video_queue: Arc::clone(&tracker),
-            dropped_pframe_windows: Arc::new(std::sync::Mutex::new(Default::default())),
             reset_on_next_idr_windows: Arc::new(std::sync::Mutex::new(Default::default())),
-            idr_inflight: std::sync::atomic::AtomicBool::new(false),
+            keyframe_recovery: Arc::new(std::sync::Mutex::new(KeyframeRecovery::default())),
         });
 
-        let frame = |keyframe: bool| VideoFrame {
+        let window_frame = |window_id: u32, keyframe: bool| VideoFrame {
             codec: VideoCodec::H264,
             flags: if keyframe { VIDEO_FLAG_KEYFRAME } else { 0 },
-            window_id: 70,
+            window_id,
             timestamp_us: 1,
             width: 640,
             height: 360,
             payload: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
         };
+        let frame = |keyframe: bool| window_frame(70, keyframe);
 
         assert_eq!(
             session.submit_video_frame_realtime(&rt, &frame(false)),
@@ -2811,11 +3202,7 @@ mod tests {
             1
         );
         assert_eq!(session.video_queue_snapshot().queued_frames, 1);
-        assert!(session
-            .dropped_pframe_windows
-            .lock()
-            .unwrap()
-            .contains(&70));
+        assert!(pframes_dropped(&session.keyframe_recovery, 70));
 
         assert_eq!(
             session.submit_video_frame_realtime(&rt, &frame(true)),
@@ -2834,7 +3221,7 @@ mod tests {
         );
         assert_eq!(
             session.submit_video_frame_realtime(&rt, &frame(true)),
-            1
+            0
         );
         assert_eq!(
             session.video_queue_snapshot().queued_frames,
@@ -2846,16 +3233,15 @@ mod tests {
             for _ in 0..20 {
                 tokio::task::yield_now().await;
                 if !session
-                    .idr_inflight
-                    .load(std::sync::atomic::Ordering::Acquire)
+                    .keyframe_recovery
+                    .lock()
+                    .map(|state| state.pumping.contains(&70))
+                    .unwrap_or(false)
                 {
                     break;
                 }
             }
         });
-        assert!(!session
-            .idr_inflight
-            .load(std::sync::atomic::Ordering::Acquire));
         let pending_idr = loop {
             if let Ok(entry) = video_rx.try_recv() {
                 break entry;
@@ -2865,20 +3251,16 @@ mod tests {
             });
         };
         assert_eq!(pending_idr.window_id, 70);
+        assert!(pframes_dropped(&session.keyframe_recovery, 70));
+        session.acknowledge_keyframe_sent(70, pending_idr.queue_id);
+        assert!(!pframes_dropped(&session.keyframe_recovery, 70));
         assert_eq!(
             session.submit_video_frame_realtime(&rt, &frame(false)),
-            1
+            0
         );
-        let before_immediate_idr = session.video_queue_snapshot().queued_frames;
-        assert_eq!(
-            session.submit_video_frame_realtime(&rt, &frame(false)),
-            1
-        );
-        assert_eq!(
-            session.video_queue_snapshot().queued_frames,
-            before_immediate_idr
-        );
-        drop(pending_idr);
+        let accepted_p = video_rx.try_recv().expect("acknowledged IDR must release P frames");
+        assert_eq!(accepted_p.window_id, 70);
+        drop(accepted_p);
         assert_eq!(
             session.submit_video_frame_realtime(&rt, &frame(true)),
             0
@@ -2889,6 +3271,26 @@ mod tests {
             session.submit_video_frame_realtime(&rt, &frame(false)),
             0
         );
+        let p_after_immediate_idr = video_rx.try_recv().expect("P frame after IDR must enter FIFO");
+        assert_eq!(p_after_immediate_idr.window_id, 70);
+        drop(p_after_immediate_idr);
+
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &frame(false)),
+            0
+        );
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &window_frame(71, true)),
+            0
+        );
+        assert_eq!(
+            session.submit_video_frame_realtime(&rt, &window_frame(72, true)),
+            0
+        );
+        let pumping = session.keyframe_recovery.lock().unwrap();
+        assert!(pumping.pumping.contains(&71));
+        assert!(pumping.pumping.contains(&72));
+        drop(pumping);
 
         drop(video_rx);
         let before_closed = session.video_queue_snapshot().queued_frames;
@@ -2903,5 +3305,178 @@ mod tests {
 
         client_session.close();
         host_session.close();
+    }
+
+    #[test]
+    fn pframe_dropped_during_pending_idr_requires_new_idr() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (client_session, host_session) = rt.block_on(async {
+            let host_id = DeviceIdentity::ephemeral("Gop-Host").unwrap();
+            let client_id = DeviceIdentity::ephemeral("Gop-Client").unwrap();
+            let pin = "319476";
+            let endpoint = bind_host_endpoint(&host_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = endpoint.local_addr().unwrap();
+            let host_task = tokio::spawn(async move {
+                accept_client_session(&endpoint, &host_id, Some(pin))
+                    .await
+                    .unwrap()
+            });
+            let (client_session, _client_ch, ack) =
+                connect_to_host(&client_id, addr, pin).await.unwrap();
+            assert!(ack.accepted);
+            let (host_session, _host_ch, _hello) = host_task.await.unwrap();
+            (client_session, host_session)
+        });
+
+        let (control_tx, _control_rx) = mpsc::channel::<(Bytes, bool)>(4);
+        let (video_tx, mut video_rx) = mpsc::channel::<QueuedVideoFrame>(1);
+        let (audio_tx, _audio_rx) = mpsc::channel::<Bytes>(4);
+        let tracker = Arc::new(VideoQueueTracker::default());
+        let session = Arc::new(PeerSession {
+            backend: host_session.backend.clone(),
+            is_host: true,
+            authenticated_peer_key: None,
+            webrtc_bridge: Arc::new(std::sync::RwLock::new(None)),
+            control_in_tx: control_tx,
+            video_in_tx: video_tx,
+            audio_in_tx: audio_tx,
+            video_queue: Arc::clone(&tracker),
+            reset_on_next_idr_windows: Arc::new(std::sync::Mutex::new(Default::default())),
+            keyframe_recovery: Arc::new(std::sync::Mutex::new(KeyframeRecovery::default())),
+        });
+
+        let frame = |keyframe: bool| VideoFrame {
+            codec: VideoCodec::H264,
+            flags: if keyframe { VIDEO_FLAG_KEYFRAME } else { 0 },
+            window_id: 80,
+            timestamp_us: 1,
+            width: 640,
+            height: 360,
+            payload: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
+        };
+
+        // P0 占满发送队列，P1 触发门禁，IDR2 进入延迟恢复槽。
+        assert_eq!(session.submit_video_frame_realtime(&rt, &frame(false)), 0);
+        assert_eq!(session.submit_video_frame_realtime(&rt, &frame(false)), 1);
+        assert!(pframes_dropped(&session.keyframe_recovery, 80));
+        assert_eq!(session.submit_video_frame_realtime(&rt, &frame(true)), 0);
+
+        // P3 发生在 IDR2 已排队等待恢复之后；必须使 IDR2 无法解除门禁。
+        assert_eq!(session.submit_video_frame_realtime(&rt, &frame(false)), 1);
+
+        let first_p = rt.block_on(async { video_rx.recv().await.unwrap() });
+        session.video_queue.note_completed(80, first_p.queue_id);
+        drop(first_p);
+
+        let pending_idr = rt.block_on(async { video_rx.recv().await.unwrap() });
+        assert!(pending_idr.bytes[1] & 0x01 != 0);
+        session.acknowledge_keyframe_sent(80, pending_idr.queue_id);
+        assert!(
+            pframes_dropped(&session.keyframe_recovery, 80),
+            "IDR2 之后的 P3 已丢失，IDR2 发送完成也不能解除门禁"
+        );
+        session.video_queue.note_completed(80, pending_idr.queue_id);
+        drop(pending_idr);
+
+        // IDR4 是 FIFO 入队的正常关键帧，应在入队时立即解除此前门禁。
+        assert_eq!(session.submit_video_frame_realtime(&rt, &frame(true)), 0);
+        assert!(
+            !pframes_dropped(&session.keyframe_recovery, 80),
+            "已成功进入 FIFO 的新 IDR 必须原子解除旧门禁"
+        );
+
+        client_session.close();
+        host_session.close();
+    }
+
+    #[test]
+    fn old_keyframe_ack_cannot_clear_later_pframe_drop() {
+        let recovery = Arc::new(std::sync::Mutex::new(KeyframeRecovery::default()));
+        note_keyframe_requested(&recovery, 70, 10);
+        mark_pframes_dropped(&recovery, 70, 11);
+
+        acknowledge_keyframe_sent(&recovery, 70, 10);
+        assert!(pframes_dropped(&recovery, 70));
+
+        note_keyframe_requested(&recovery, 70, 12);
+        acknowledge_keyframe_sent(&recovery, 70, 11);
+        assert!(pframes_dropped(&recovery, 70));
+
+        acknowledge_keyframe_sent(&recovery, 70, 12);
+        assert!(!pframes_dropped(&recovery, 70));
+    }
+
+    #[test]
+    fn gop_gate_holds_stale_idr_followers_until_latest_idr() {
+        let mut gate = VideoGopGate::default();
+        assert!(!gate.should_send(70, 10, true, Some(30)));
+        assert!(!gate.should_send(70, 20, false, Some(30)));
+        assert!(!gate.should_send(70, 25, true, Some(30)));
+        assert!(gate.should_send(70, 30, true, Some(30)));
+        assert!(gate.should_send(70, 31, false, Some(30)));
+        gate.note_idr_sent(70, 30);
+        assert!(!gate.should_send(70, 15, true, Some(30)));
+        assert!(gate.should_send(70, 32, false, Some(30)));
+
+        gate.wait_for_next_idr(70, 40);
+        assert!(!gate.should_send(70, 41, false, Some(40)));
+        assert!(gate.should_send(70, 45, true, Some(45)));
+        assert!(gate.should_send(70, 46, false, Some(45)));
+        assert!(gate.should_send(71, 47, false, None));
+        assert!(gate.should_send(71, 48, true, None));
+    }
+
+    #[test]
+    fn video_route_switches_only_with_idr_in_both_directions() {
+        let mut routes = VideoRouteState::default();
+
+        assert!(!routes.can_send_pframe(90, false));
+        assert!(routes.needs_quic_stream_reset(90));
+
+        routes.note_sent(90, VideoSendRoute::Quic);
+        assert!(routes.can_send_pframe(90, false));
+        assert!(!routes.should_try_webrtc(90, false, true));
+        assert!(routes.should_try_webrtc(90, true, true));
+        assert!(!routes.needs_quic_stream_reset(90));
+
+        routes.note_sent(90, VideoSendRoute::WebRtc);
+        assert!(routes.can_send_pframe(90, true));
+        assert!(!routes.can_send_pframe(90, false));
+        assert!(!routes.should_try_webrtc(90, false, false));
+        assert!(routes.needs_quic_stream_reset(90));
+
+        routes.note_sent(90, VideoSendRoute::Quic);
+        assert!(routes.can_send_pframe(90, true));
+        assert!(!routes.needs_quic_stream_reset(90));
+    }
+
+    #[tokio::test]
+    async fn route_keyframe_retry_survives_full_control_queue() {
+        let recovery = Arc::new(std::sync::Mutex::new(KeyframeRecovery::default()));
+        mark_pframes_dropped(&recovery, 91, 1);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<pb::ControlEnvelope>(1);
+        let filler = pb::ControlEnvelope {
+            seq: 1,
+            payload: None,
+        };
+        ctrl_tx.try_send(filler.clone()).unwrap();
+
+        start_route_keyframe_retry(ctrl_tx.downgrade(), Arc::clone(&recovery), 91);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(ctrl_rx.try_recv().unwrap().seq, filler.seq);
+
+        let retried = tokio::time::timeout(Duration::from_secs(1), ctrl_rx.recv())
+            .await
+            .expect("首次控制队列满后必须继续请求关键帧")
+            .unwrap();
+        assert!(matches!(
+            retried.payload,
+            Some(pb::control_envelope::Payload::RequestKeyframe(rk))
+                if rk.window_id == 91
+        ));
+        recovery.lock().unwrap().dropped_pframes_after.remove(&91);
     }
 }

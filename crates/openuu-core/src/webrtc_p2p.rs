@@ -175,7 +175,12 @@ impl WebRtcBridgeHandle {
             }) {
                 Ok(()) => true,
                 Err(_) => {
-                    if !is_idr {
+                    if is_idr {
+                        if let Ok(mut map) = self.dropped_pframe_windows.lock() {
+                            map.insert(win_id, Instant::now());
+                        }
+                        false
+                    } else {
                         if let Ok(mut map) = self.dropped_pframe_windows.lock() {
                             map.insert(win_id, Instant::now());
                         }
@@ -184,8 +189,8 @@ impl WebRtcBridgeHandle {
                             &self.last_kf_request,
                             win_id,
                         );
+                        true
                     }
-                    true
                 }
             }
         } else {
@@ -1148,7 +1153,7 @@ mod tests {
 
     #[tokio::test]
     async fn pframe_shed_triggers_host_keyframe_recovery_and_clears_on_idr() {
-        let (cmd_tx, _cmd_rx) = mpsc::channel::<BridgeCommand>(1);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<BridgeCommand>(1);
         let (host_ctrl_tx, mut host_ctrl_rx) = mpsc::channel::<pb::ControlEnvelope>(8);
         let dropped = Arc::new(Mutex::new(HashMap::new()));
         let last_kf = Arc::new(Mutex::new(HashMap::new()));
@@ -1196,7 +1201,53 @@ mod tests {
         }
 
         // Subsequent IDR clears the shed state for that window
+        let _ = cmd_rx.try_recv();
         assert!(handle.try_send_media(DC_KIND_VIDEO, make_frame(true, FULL_DESKTOP_ID)));
         assert!(!dropped.lock().unwrap().contains_key(&FULL_DESKTOP_ID));
+    }
+
+    #[test]
+    fn idr_command_queue_full_is_not_reported_as_sent() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<BridgeCommand>(1);
+        let (host_ctrl_tx, _host_ctrl_rx) = mpsc::channel::<pb::ControlEnvelope>(8);
+        let dropped = Arc::new(Mutex::new(HashMap::new()));
+        let last_kf = Arc::new(Mutex::new(HashMap::new()));
+        let handle = WebRtcBridgeHandle {
+            cmd_tx,
+            host_ctrl_out_tx: host_ctrl_tx,
+            media_ready: Arc::new(AtomicBool::new(true)),
+            ctrl_ready: Arc::new(AtomicBool::new(true)),
+            alive: Arc::new(AtomicBool::new(true)),
+            rtt_ms: Arc::new(AtomicU32::new(1)),
+            remote_peer_addr: Arc::new(Mutex::new(None)),
+            dropped_pframe_windows: Arc::clone(&dropped),
+            last_kf_request: Arc::clone(&last_kf),
+        };
+        let make_frame = |is_idr: bool| -> Bytes {
+            VideoFrame {
+                codec: VideoCodec::H264,
+                flags: if is_idr { VIDEO_FLAG_KEYFRAME } else { 0 },
+                window_id: 81,
+                timestamp_us: 1,
+                width: 1280,
+                height: 720,
+                payload: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
+            }
+            .encode_frame()
+        };
+
+        assert!(handle.try_send_media(DC_KIND_VIDEO, make_frame(false)));
+        assert!(
+            !handle.try_send_media(DC_KIND_VIDEO, make_frame(true)),
+            "IDR 未进入 WebRTC 命令队列时不能报告为已发送"
+        );
+        assert!(
+            dropped.lock().unwrap().contains_key(&81),
+            "失败的 IDR 必须重新建立 P 帧门禁"
+        );
+
+        let _ = cmd_rx.try_recv();
+        assert!(handle.try_send_media(DC_KIND_VIDEO, make_frame(true)));
+        assert!(!dropped.lock().unwrap().contains_key(&81));
     }
 }

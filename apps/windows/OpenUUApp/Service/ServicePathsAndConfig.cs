@@ -8,6 +8,7 @@ using System.Text.Json.Serialization;
 
 namespace OpenUU.Service;
 
+using OpenUU.Host;
 using OpenUU.Shared;
 
 public static class OpenUUServiceConstants
@@ -106,8 +107,12 @@ public static class OpenUUServiceConstants
 
                 if (root.TryGetProperty("HostPin", out var hp) && hp.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(hp.GetString()))
                     cfg.HostPin = hp.GetString()!.Trim();
-                if (root.TryGetProperty("TargetFps", out var fps) && fps.TryGetInt32(out int f) && f is 30 or 45 or 60)
+                if (root.TryGetProperty("TargetFps", out var fps) && fps.TryGetInt32(out int f) && f is 0 or 30 or 45 or 60 or 120)
                     cfg.TargetFps = f;
+                if (root.TryGetProperty("HostVideoQuality", out var quality) && quality.TryGetInt32(out int qualityValue) && Enum.IsDefined((HostVideoQuality)qualityValue))
+                    cfg.HostVideoQuality = (HostVideoQuality)qualityValue;
+                if (root.TryGetProperty("HostBitrateLimitMbps", out var bitrate) && bitrate.TryGetInt32(out int limit))
+                    cfg.HostBitrateLimitMbps = Math.Clamp(limit, 0, HostVideoQualityExtensions.MaxBitrateLimitMbps);
                 if (root.TryGetProperty("DynamicRes", out var dr) && (dr.ValueKind == JsonValueKind.True || dr.ValueKind == JsonValueKind.False))
                     cfg.DynamicResolutionBoost = dr.GetBoolean();
                 if (root.TryGetProperty("RemoteAudioSync", out var ra) && (ra.ValueKind == JsonValueKind.True || ra.ValueKind == JsonValueKind.False))
@@ -156,6 +161,8 @@ public sealed class ServiceHostConfigModel
     public ushort HostPort { get; set; } = 39481;
     public string HostPin { get; set; } = "";
     public int TargetFps { get; set; } = 45;
+    public HostVideoQuality HostVideoQuality { get; set; }
+    public int HostBitrateLimitMbps { get; set; }
     public bool DynamicResolutionBoost { get; set; } = true;
     public bool RemoteAudioEnabled { get; set; } = true;
     public bool MuteHostAudioDuringRemote { get; set; } = true;
@@ -197,7 +204,9 @@ public static class ServiceHostConfigStore
             Save(path, cfg);
         }
         if (cfg.HostPort == 0) cfg.HostPort = 39481;
-        if (cfg.TargetFps is not (30 or 45 or 60)) cfg.TargetFps = 45;
+        if (cfg.TargetFps is not (0 or 30 or 45 or 60 or 120)) cfg.TargetFps = 45;
+        if (!Enum.IsDefined(cfg.HostVideoQuality)) cfg.HostVideoQuality = HostVideoQuality.Auto;
+        cfg.HostBitrateLimitMbps = Math.Clamp(cfg.HostBitrateLimitMbps, 0, HostVideoQualityExtensions.MaxBitrateLimitMbps);
         return cfg;
     }
 
@@ -224,6 +233,8 @@ public sealed class ServiceHostConfigPatch
     [JsonPropertyName("host_port")] public ushort? HostPort { get; set; }
     [JsonPropertyName("host_pin")] public string? HostPin { get; set; }
     [JsonPropertyName("target_fps")] public int? TargetFps { get; set; }
+    [JsonPropertyName("host_video_quality")] public HostVideoQuality? HostVideoQuality { get; set; }
+    [JsonPropertyName("host_bitrate_limit_mbps")] public int? HostBitrateLimitMbps { get; set; }
     [JsonPropertyName("dynamic_res")] public bool? DynamicResolutionBoost { get; set; }
     [JsonPropertyName("remote_audio")] public bool? RemoteAudioEnabled { get; set; }
     [JsonPropertyName("mute_host_audio")] public bool? MuteHostAudioDuringRemote { get; set; }
@@ -262,7 +273,15 @@ public sealed class ServiceHostStatusDto
     [JsonPropertyName("last_status_log")] public string LastStatusLog { get; set; } = "";
     [JsonPropertyName("wan_config")] public WanConfigModel WanConfig { get; set; } = new();
     [JsonPropertyName("trusted_peers")] public List<TrustedPeerModel> TrustedPeers { get; set; } = new();
+    [JsonPropertyName("pending_switch_offer")] public ServiceSwitchOfferDto? PendingSwitchOffer { get; set; }
     [JsonPropertyName("recent_logs")] public List<ServiceLogEntryDto> RecentLogs { get; set; } = new();
+}
+
+public sealed class ServiceSwitchOfferDto
+{
+    [JsonPropertyName("offer")] public string Offer { get; set; } = "";
+    [JsonPropertyName("nonce")] public string Nonce { get; set; } = "";
+    [JsonPropertyName("expires_at_ms")] public long ExpiresAtMs { get; set; }
 }
 
 public sealed class ServiceIpcRequest
@@ -272,6 +291,8 @@ public sealed class ServiceIpcRequest
     [JsonPropertyName("pin")] public string? Pin { get; set; }
     [JsonPropertyName("strong")] public bool? Strong { get; set; }
     [JsonPropertyName("device_id")] public string? DeviceId { get; set; }
+    [JsonPropertyName("nonce")] public string? Nonce { get; set; }
+    [JsonPropertyName("accepted")] public bool? Accepted { get; set; }
     [JsonPropertyName("since_log_id")] public ulong? SinceLogId { get; set; }
     [JsonPropertyName("config")] public ServiceHostConfigPatch? Config { get; set; }
 }

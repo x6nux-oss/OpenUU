@@ -8,6 +8,12 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### English
 
+- Add Windows host quality and bitrate caps, 120 FPS and unlimited capture options, and controller actions to copy screenshots, send remote shortcuts, and select multiple files.
+- Restore the Windows controller's text input focus after toolbar actions. On macOS hosts, refocus the requested window before delivering committed text when a sibling window still holds focus.
+- Recover video from queue overflow and WebRTC/QUIC changes with a fresh keyframe. The desktop monitor distinguishes a lack of incoming frames from a picture that is not updating.
+- Fall back to a supported Windows encoding frame rate when the requested mode fails, and preserve bitrate changes made while capture is active.
+- Allow Windows service sessions to hand a switch-direction request to the OpenUU desktop app for local confirmation and a separately authenticated connection. Close the reverse connection if the service rejects the handoff.
+- Fix WebAssembly builds after the streaming quality protocol added codec capability fields.
 - Fix macOS release builds with Swift 6.1 by declaring explicitly typed codec settings in the SwiftPM manifest.
 - Add experimental GPU AI upscaling to the browser workbench for eligible low-resolution frames on HiDPI displays. It is opt-in and falls back to the original frame when the GPU is busy or unavailable.
 - Add opt-in local 2× AI upscaling to macOS, Windows, iOS and Android remote sessions. It works on eligible low-resolution video and falls back to original frames when the processing budget is exceeded.
@@ -34,6 +40,12 @@ This file tracks key updates for each OpenUU release and stays in sync with GitH
 
 ### 简体中文
 
+- Windows 被控端新增最高画质、码率上限、120 FPS 与无上限选项。控制端新增复制截图、发送远端快捷键、多选文件发送。
+- Windows 控制端执行工具栏操作后恢复文字输入焦点。macOS 被控端发现同一应用的其他窗口占用焦点时，先恢复目标窗口的焦点再提交文字。
+- 视频队列溢出或在 WebRTC 和 QUIC 之间切换时，使用新的关键帧恢复画面。桌面监控区分「暂无新帧」与「收帧中，等待画面」。
+- Windows 编码器无法使用所选帧率时自动降档，并保留采集期间的码率更新。
+- Windows 服务会话可把控制方向切换请求交给 OpenUU 桌面端，由本机用户确认并单独认证反向连接。服务拒绝换向时关闭反向连接。
+- 修复推流画质协议新增编码能力字段后 WebAssembly 无法构建的问题。
 - 为 SwiftPM 清单中的编解码设置单独声明类型，修复 Swift 6.1 下的 macOS 发布构建。
 - 网页工作台新增实验性 GPU AI 超分，用于 HiDPI 屏上的低分辨率画面。默认关闭，GPU 忙或不可用时回退原始画面。
 - macOS、Windows、iOS 和 Android 远控会话新增本地 2 倍 AI 超分，默认关闭。符合条件的低分辨率画面可增强，超出处理预算时显示原帧。

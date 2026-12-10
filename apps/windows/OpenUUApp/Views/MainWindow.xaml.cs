@@ -10,6 +10,7 @@ namespace OpenUU.Views;
 
 using OpenUU.App;
 using OpenUU.Client;
+using OpenUU.Host;
 using OpenUU.Shared;
 
 public partial class MainWindow : Window
@@ -307,6 +308,11 @@ public partial class MainWindow : Window
             Fps30Btn.Style = (Style)FindResource(_state.TargetFps == 30 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
             Fps45Btn.Style = (Style)FindResource(_state.TargetFps == 45 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
             Fps60Btn.Style = (Style)FindResource(_state.TargetFps == 60 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            Fps120Btn.Style = (Style)FindResource(_state.TargetFps == 120 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            FpsUnlimitedBtn.Style = (Style)FindResource(_state.TargetFps == 0 ? "PrimaryButtonStyle" : "SecondaryButtonStyle");
+            HostQualityCombo.SelectedIndex = (int)_state.HostVideoQuality;
+            if (!HostBitrateBox.IsKeyboardFocused)
+                HostBitrateBox.Text = _state.HostBitrateLimitMbps.ToString();
 
             DynResCheck.IsChecked = _state.DynamicResolutionBoost;
             DebugHudCheck.IsChecked = _state.ShowDebugHud;
@@ -1792,6 +1798,31 @@ public partial class MainWindow : Window
     private void Fps30Btn_Click(object sender, RoutedEventArgs e) => _state.TargetFps = 30;
     private void Fps45Btn_Click(object sender, RoutedEventArgs e) => _state.TargetFps = 45;
     private void Fps60Btn_Click(object sender, RoutedEventArgs e) => _state.TargetFps = 60;
+    private void Fps120Btn_Click(object sender, RoutedEventArgs e) => _state.TargetFps = 120;
+    private void FpsUnlimitedBtn_Click(object sender, RoutedEventArgs e) => _state.TargetFps = 0;
+
+    private void HostQualityCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_syncingUi && IsInitialized && HostQualityCombo.SelectedIndex >= 0)
+            _state.HostVideoQuality = (HostVideoQuality)HostQualityCombo.SelectedIndex;
+    }
+
+    private void HostBitrateBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => ApplyHostBitrate();
+
+    private void HostBitrateBox_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
+        ApplyHostBitrate();
+        e.Handled = true;
+    }
+
+    private void ApplyHostBitrate()
+    {
+        if (_syncingUi || !IsInitialized) return;
+        if (int.TryParse(HostBitrateBox.Text, out int limit))
+            _state.HostBitrateLimitMbps = limit;
+        HostBitrateBox.Text = _state.HostBitrateLimitMbps.ToString();
+    }
 
     private void QualityCheck_Changed(object sender, RoutedEventArgs e)
     {

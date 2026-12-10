@@ -94,6 +94,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     public bool IsConnected => Phase == RemoteSessionPhase.Connected;
     public bool IsConnecting => Phase == RemoteSessionPhase.Connecting;
     public bool IsError => Phase == RemoteSessionPhase.Error;
+    public int ConnectionGeneration { get; private set; }
     public DateTime? ConnectingStartedAtUtc { get; private set; }
     public int ElapsedConnectingSeconds => ConnectingStartedAtUtc.HasValue
         ? Math.Max(0, (int)(DateTime.UtcNow - ConnectingStartedAtUtc.Value).TotalSeconds)
@@ -250,6 +251,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     }
 
     private bool _remoteIsMacOs = true;
+    public bool RemoteIsMacOs => _remoteIsMacOs;
     public bool RemoteSupportsVp9 => (_desktopCapabilities & DesktopSessionChat.Vp9Capability) != 0;
     private bool _mapCtrlToMacCommandPref = true;
     public bool MapCtrlToMacCommandPref
@@ -580,6 +582,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                             // Auto-detect whether remote Host is Windows (win.app.*) vs macOS (com.*)
                             bool anyWindowsApp = evt.Apps.Any(a => a.BundleId.StartsWith("win.app.", StringComparison.OrdinalIgnoreCase));
                             _remoteIsMacOs = !anyWindowsApp;
+                            OnPropertyChanged(nameof(RemoteIsMacOs));
                             SyncCtrlMappingOnWindows();
 
                             RemoteApps.Clear();
@@ -766,8 +769,13 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         );
     }
 
-    public void Connect(string password, bool autoOpenDesktop = false)
+    public void Connect(
+        string password,
+        bool autoOpenDesktop = false,
+        Action? onSwitchSidesConnected = null)
     {
+        ConnectionGeneration++;
+        OnSwitchSidesConnected = null;
         AutoOpenFullDesktopOnConnect = autoOpenDesktop;
         ConnectingStartedAtUtc = DateTime.UtcNow;
         Phase = RemoteSessionPhase.Connecting;
@@ -780,11 +788,13 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
         StatusMessage = L10n.F("sess.connecting_to", DeviceCodeFormatter.FormatInput(Target));
         LinkBadge = L10n.T("sess.handshaking");
         OnStateMutated?.Invoke();
+        OnSwitchSidesConnected = onSwitchSidesConnected;
         Bridge.ConnectSmart(Target, Port, password);
     }
 
     public void Disconnect()
     {
+        ConnectionGeneration++;
         Bridge.Disconnect();
         CleanupSessionWindows();
         ConnectingStartedAtUtc = null;

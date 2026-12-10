@@ -27,6 +27,8 @@ public sealed class UserPrefsModel
     public bool MuteHostAudio { get; set; } = true;
     public bool DynamicRes { get; set; } = true;
     public int TargetFps { get; set; } = 45;
+    public HostVideoQuality HostVideoQuality { get; set; }
+    public int HostBitrateLimitMbps { get; set; }
     public bool DebugHud { get; set; } = false;
     public string DebugHudPosition { get; set; } = "bottom_left";
     public bool MapCtrlToMacCommand { get; set; } = true;
@@ -195,6 +197,31 @@ public sealed class AppState : ObservableBase, IDisposable
                 SavePrefs();
                 PushServicePatchIfActive(new ServiceHostConfigPatch { TargetFps = value });
             }
+        }
+    }
+
+    public HostVideoQuality HostVideoQuality
+    {
+        get => _prefs.HostVideoQuality;
+        set
+        {
+            if (!Enum.IsDefined(value) || _prefs.HostVideoQuality == value) return;
+            _prefs.HostVideoQuality = CaptureManager.HostVideoQuality = value;
+            SavePrefs();
+            PushServicePatchIfActive(new ServiceHostConfigPatch { HostVideoQuality = value });
+        }
+    }
+
+    public int HostBitrateLimitMbps
+    {
+        get => _prefs.HostBitrateLimitMbps;
+        set
+        {
+            value = Math.Clamp(value, 0, HostVideoQualityExtensions.MaxBitrateLimitMbps);
+            if (_prefs.HostBitrateLimitMbps == value) return;
+            _prefs.HostBitrateLimitMbps = CaptureManager.HostBitrateLimitMbps = value;
+            SavePrefs();
+            PushServicePatchIfActive(new ServiceHostConfigPatch { HostBitrateLimitMbps = value });
         }
     }
 
@@ -482,6 +509,7 @@ public sealed class AppState : ObservableBase, IDisposable
     private ulong _lastServiceLogId;
     private long _lastLocalPinEditTickMs;
     private CancellationTokenSource? _pinSyncDebounceCts;
+    private string? _serviceSwitchPromptNonce;
 
     // Quick Connect Fields
     private string _quickConnectTarget = "";
@@ -721,7 +749,9 @@ public sealed class AppState : ObservableBase, IDisposable
         _remoteAudioEnabled = _prefs.RemoteAudioSync;
         _muteHostAudioDuringRemote = _prefs.MuteHostAudio;
         _dynamicResolutionBoost = _prefs.DynamicRes;
-        _targetFps = _prefs.TargetFps is 30 or 45 or 60 ? _prefs.TargetFps : 45;
+        _targetFps = _prefs.TargetFps is 0 or 30 or 45 or 60 or 120 ? _prefs.TargetFps : 45;
+        if (!Enum.IsDefined(_prefs.HostVideoQuality)) _prefs.HostVideoQuality = OpenUU.Host.HostVideoQuality.Auto;
+        _prefs.HostBitrateLimitMbps = Math.Clamp(_prefs.HostBitrateLimitMbps, 0, HostVideoQualityExtensions.MaxBitrateLimitMbps);
         _showDebugHud = _prefs.DebugHud;
         _debugHudPlacement = DebugHudPositionExtensions.FromCode(_prefs.DebugHudPosition);
         _mapCtrlToMacCommand = _prefs.MapCtrlToMacCommand;
@@ -1114,12 +1144,25 @@ public sealed class AppState : ObservableBase, IDisposable
         return null;
     }
 
-    private void AcceptDesktopSwitch(string text)
+    private void AcceptDesktopSwitch(
+        string text,
+        Action<bool>? completion = null,
+        Func<bool>? isValid = null,
+        bool deferDesktop = false,
+        Action<RemotePeerSession, int, int>? serviceConnected = null)
     {
         DesktopSwitchOffer? offer;
         try { offer = System.Text.Json.JsonSerializer.Deserialize<DesktopSwitchOffer>(text); }
-        catch (System.Text.Json.JsonException) { return; }
-        if (offer == null || string.IsNullOrEmpty(offer.Target) || !Guid.TryParse(offer.Nonce, out _)) return;
+        catch (System.Text.Json.JsonException)
+        {
+            completion?.Invoke(false);
+            return;
+        }
+        if (offer == null || string.IsNullOrEmpty(offer.Target) || !Guid.TryParse(offer.Nonce, out _))
+        {
+            completion?.Invoke(false);
+            return;
+        }
         int generation = _hostDesktopGeneration;
         bool chinese = L10n.Current is ResolvedLanguage.ZhHans or ResolvedLanguage.ZhHant;
         var password = new System.Windows.Controls.PasswordBox { Margin = new System.Windows.Thickness(0, 10, 0, 10) };
@@ -1137,20 +1180,182 @@ public sealed class AppState : ObservableBase, IDisposable
         panel.Children.Add(connect);
         dialog.Loaded += (_, _) => password.Focus();
         bool accepted = dialog.ShowDialog() == true;
-        if (generation != _hostDesktopGeneration) return;
+        if (generation != _hostDesktopGeneration)
+        {
+            completion?.Invoke(false);
+            return;
+        }
         if (!accepted || password.Password.Length == 0)
         {
-            HostBridge.SendDesktopAction(DesktopSessionAction.SwitchSidesComplete, text: offer.Nonce);
+            if (completion != null)
+                completion(false);
+            else
+                HostBridge.SendDesktopAction(DesktopSessionAction.SwitchSidesComplete, text: offer.Nonce);
+            return;
+        }
+        if (isValid != null && !isValid())
+        {
+            completion?.Invoke(false);
             return;
         }
         var session = EnsureSession(new ManagedRemoteDevice { Target = offer.Target });
         SelectedSessionId = session.Id;
-        session.Connect(password.Password, autoOpenDesktop: true);
-        session.OnSwitchSidesConnected = () =>
+        Action onSwitchSidesConnected = () =>
         {
-            if (generation == _hostDesktopGeneration)
-                HostBridge.SendDesktopAction(DesktopSessionAction.SwitchSidesComplete, enabled: true, text: offer.Nonce);
+            int connectionGeneration = session.ConnectionGeneration;
+            if (generation != _hostDesktopGeneration)
+            {
+                if (serviceConnected != null)
+                {
+                    RollbackServiceSwitchConnection(session, connectionGeneration, offer.Nonce);
+                    return;
+                }
+                completion?.Invoke(false);
+                return;
+            }
+
+            if (serviceConnected != null)
+            {
+                serviceConnected(session, connectionGeneration, generation);
+                return;
+            }
+            if (completion != null) completion(true);
+            else HostBridge.SendDesktopAction(DesktopSessionAction.SwitchSidesComplete, enabled: true, text: offer.Nonce);
         };
+        session.Connect(
+            password.Password,
+            autoOpenDesktop: !deferDesktop,
+            onSwitchSidesConnected: onSwitchSidesConnected);
+    }
+
+    private void TryPresentServiceSwitchOffer(ServiceSwitchOfferDto? pending)
+    {
+        if (pending == null || string.IsNullOrWhiteSpace(pending.Offer) || string.IsNullOrWhiteSpace(pending.Nonce))
+        {
+            _serviceSwitchPromptNonce = null;
+            return;
+        }
+        if (pending.ExpiresAtMs > 0 &&
+            pending.ExpiresAtMs <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+            return;
+        if (string.Equals(pending.Nonce, _serviceSwitchPromptNonce, StringComparison.Ordinal))
+            return;
+
+        _serviceSwitchPromptNonce = pending.Nonce;
+        void Present()
+        {
+            if (!IsServiceModeActive ||
+                !string.Equals(_serviceSwitchPromptNonce, pending.Nonce, StringComparison.Ordinal))
+                return;
+            AcceptDesktopSwitch(pending.Offer, accepted =>
+            {
+                if (string.Equals(_serviceSwitchPromptNonce, pending.Nonce, StringComparison.Ordinal))
+                    _serviceSwitchPromptNonce = null;
+                if (!accepted)
+                    _ = SendServiceSwitchResultAsync(pending.Nonce, false);
+            }, () =>
+            {
+                return IsServiceModeActive &&
+                    string.Equals(_serviceSwitchPromptNonce, pending.Nonce, StringComparison.Ordinal) &&
+                    (pending.ExpiresAtMs <= 0 ||
+                     pending.ExpiresAtMs > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            }, deferDesktop: true, serviceConnected: (session, connectionGeneration, hostGeneration) =>
+            {
+                _ = CompleteServiceSwitchAsync(session, connectionGeneration, hostGeneration, pending.Nonce);
+            });
+        }
+
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher == null || dispatcher.CheckAccess())
+            Present();
+        else
+            dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(Present));
+    }
+
+    private async Task<bool> SendServiceSwitchResultAsync(string nonce, bool accepted)
+    {
+        try
+        {
+            var response = await ServiceIpcClient.SendAsync(new ServiceIpcRequest
+            {
+                Cmd = "switch_sides_result",
+                Nonce = nonce,
+                Accepted = accepted
+            }, 3500).ConfigureAwait(true);
+            return response?.Ok == true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task CompleteServiceSwitchAsync(
+        RemotePeerSession session,
+        int connectionGeneration,
+        int hostGeneration,
+        string nonce)
+    {
+        bool confirmed = await SendServiceSwitchResultAsync(nonce, true).ConfigureAwait(true);
+        if (!IsCurrentSwitchSession(session, connectionGeneration, hostGeneration))
+        {
+            RollbackServiceSwitchConnection(session, connectionGeneration, nonce);
+            return;
+        }
+
+        if (!confirmed)
+        {
+            await Task.Delay(200).ConfigureAwait(true);
+            if (!IsCurrentSwitchSession(session, connectionGeneration, hostGeneration))
+            {
+                RollbackServiceSwitchConnection(session, connectionGeneration, nonce);
+                return;
+            }
+            confirmed = await SendServiceSwitchResultAsync(nonce, true).ConfigureAwait(true);
+            if (!IsCurrentSwitchSession(session, connectionGeneration, hostGeneration))
+            {
+                RollbackServiceSwitchConnection(session, connectionGeneration, nonce);
+                return;
+            }
+        }
+
+        if (string.Equals(_serviceSwitchPromptNonce, nonce, StringComparison.Ordinal))
+            _serviceSwitchPromptNonce = null;
+
+        if (confirmed)
+        {
+            session.OpenFullDesktop();
+            return;
+        }
+
+        RollbackServiceSwitchConnection(session, connectionGeneration, nonce);
+    }
+
+    private void RollbackServiceSwitchConnection(
+        RemotePeerSession session,
+        int connectionGeneration,
+        string nonce)
+    {
+        if (session.ConnectionGeneration != connectionGeneration)
+            return;
+
+        if (string.Equals(_serviceSwitchPromptNonce, nonce, StringComparison.Ordinal))
+            _serviceSwitchPromptNonce = null;
+        if (session.IsConnected)
+            session.Disconnect();
+        _ = SendServiceSwitchResultAsync(nonce, false);
+    }
+
+    private bool IsCurrentSwitchSession(
+        RemotePeerSession session,
+        int connectionGeneration,
+        int hostGeneration)
+    {
+        return hostGeneration == _hostDesktopGeneration &&
+            session.ConnectionGeneration == connectionGeneration &&
+            session.IsConnected &&
+            _sessions.TryGetValue(session.Id, out var current) &&
+            ReferenceEquals(current, session);
     }
 
     private void SetupSharedManagers()
@@ -1168,6 +1373,8 @@ public sealed class AppState : ObservableBase, IDisposable
         };
         CaptureManager.DynamicResolutionEnabled = _dynamicResolutionBoost;
         CaptureManager.TargetFps = _targetFps;
+        CaptureManager.HostVideoQuality = HostVideoQuality;
+        CaptureManager.HostBitrateLimitMbps = HostBitrateLimitMbps;
         CaptureManager.OnEncodedFrame = (codec, flags, wid, pts, rw, rh, data) =>
         {
             HostBridge.SendVideoFrame(codec, flags, wid, pts, rw, rh, data);
@@ -1832,6 +2039,8 @@ public sealed class AppState : ObservableBase, IDisposable
         HostPort = _hostPort,
         HostPin = _hostPin.Trim(),
         TargetFps = _targetFps,
+        HostVideoQuality = HostVideoQuality,
+        HostBitrateLimitMbps = HostBitrateLimitMbps,
         DynamicResolutionBoost = _dynamicResolutionBoost,
         RemoteAudioEnabled = _remoteAudioEnabled,
         MuteHostAudioDuringRemote = _muteHostAudioDuringRemote,
@@ -2046,6 +2255,7 @@ public sealed class AppState : ObservableBase, IDisposable
             }
 
             StateMutated?.Invoke();
+            TryPresentServiceSwitchOffer(st.PendingSwitchOffer);
         }
         finally
         {
@@ -2082,6 +2292,8 @@ public sealed class AppState : ObservableBase, IDisposable
             seededCfg.HostPort = _hostPort;
             if (!string.IsNullOrWhiteSpace(_hostPin)) seededCfg.HostPin = _hostPin.Trim();
             seededCfg.TargetFps = _targetFps;
+            seededCfg.HostVideoQuality = HostVideoQuality;
+            seededCfg.HostBitrateLimitMbps = HostBitrateLimitMbps;
             seededCfg.DynamicResolutionBoost = _dynamicResolutionBoost;
             seededCfg.RemoteAudioEnabled = _remoteAudioEnabled;
             seededCfg.MuteHostAudioDuringRemote = _muteHostAudioDuringRemote;

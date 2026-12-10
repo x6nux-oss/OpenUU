@@ -175,6 +175,11 @@ public sealed class VideoDisplayRenderer : IDisposable
     private volatile bool _isWanMode;
     private volatile bool _disposed;
     private long _uiPresentPendingSinceTicks;
+    private long _lastReceivedTicks;
+    private long _lastPresentedTicks;
+    private long _lastQueueRecoveryTicks;
+    private int _queueGeneration;
+    private bool _waitingForQueueKeyframe;
 
     private byte[] _bgraStaging = Array.Empty<byte>();
     private int _stagingW;
@@ -261,6 +266,11 @@ public sealed class VideoDisplayRenderer : IDisposable
     public WriteableBitmap? CurrentBitmap => _bitmap;
     public (ushort Width, ushort Height) PresentedFrameSize { get; private set; }
     public bool EnhancementEnabled => _enhancementEnabled;
+    public bool HasRecentInput => IsRecent(Volatile.Read(ref _lastReceivedTicks));
+    public bool HasRecentPicture => IsRecent(Volatile.Read(ref _lastPresentedTicks));
+
+    private static bool IsRecent(long timestamp) =>
+        timestamp != 0 && Stopwatch.GetElapsedTime(timestamp).TotalMilliseconds < 650;
 
     public void SetEnhancement(bool enabled, double targetWidth, double targetHeight)
     {
@@ -375,7 +385,7 @@ public sealed class VideoDisplayRenderer : IDisposable
         _channel = Channel.CreateBounded<EncodedVideoPacket>(new BoundedChannelOptions(96)
         {
             FullMode = BoundedChannelFullMode.Wait,
-            SingleReader = true,
+            SingleReader = false,
             SingleWriter = false
         });
         _workerTask = Task.Factory.StartNew(
@@ -391,15 +401,39 @@ public sealed class VideoDisplayRenderer : IDisposable
     public void Enqueue(EncodedVideoPacket packet)
     {
         if (_disposed) return;
+        bool requestKeyframe = false;
         lock (_feedbackLock)
         {
+            long now = Stopwatch.GetTimestamp();
+            Volatile.Write(ref _lastReceivedTicks, now);
             if (_feedbackWindowStartTicks == 0)
                 _feedbackWindowStartTicks = packet.ReceivedAtTicks;
-            if (_channel.Writer.TryWrite(packet))
-                _feedbackReceivedPackets++;
-            else
-                _feedbackDroppedPackets++;
+            _feedbackReceivedPackets++;
+            if (!_waitingForQueueKeyframe)
+            {
+                if (_channel.Writer.TryWrite(packet) || _disposed) return;
+
+                _waitingForQueueKeyframe = true;
+                Interlocked.Increment(ref _queueGeneration);
+                while (_channel.Reader.TryRead(out _))
+                    _feedbackDroppedPackets++;
+            }
+
+            if ((packet.Flags & 0x01) != 0 && _channel.Writer.TryWrite(packet))
+            {
+                _waitingForQueueKeyframe = false;
+                _lastQueueRecoveryTicks = 0;
+                return;
+            }
+
+            _feedbackDroppedPackets++;
+            if (_lastQueueRecoveryTicks == 0 || Stopwatch.GetElapsedTime(_lastQueueRecoveryTicks, now).TotalMilliseconds >= 500)
+            {
+                _lastQueueRecoveryTicks = now;
+                requestKeyframe = true;
+            }
         }
+        if (requestKeyframe) OnRequestKeyframe?.Invoke(packet.WindowId);
     }
 
     public void Dispose()
@@ -455,8 +489,13 @@ public sealed class VideoDisplayRenderer : IDisposable
             {
                 // Drain burst queue: if a newer IDR keyframe is already queued behind old frames, jump straight to it!
                 var batch = new List<EncodedVideoPacket>(8);
-                while (reader.TryRead(out var pkt))
-                    batch.Add(pkt);
+                int generation;
+                lock (_feedbackLock)
+                {
+                    generation = _queueGeneration;
+                    while (reader.TryRead(out var pkt))
+                        batch.Add(pkt);
+                }
 
                 int startIdx = 0;
                 int maxBurst = _isWanMode ? 5 : 3;
@@ -477,6 +516,12 @@ public sealed class VideoDisplayRenderer : IDisposable
                 for (int i = startIdx; i < batch.Count; i++)
                 {
                     if (_cts.IsCancellationRequested) break;
+                    if (generation != Volatile.Read(ref _queueGeneration))
+                    {
+                        statsSkippedFrames += batch.Count - i;
+                        feedbackSkipped += batch.Count - i;
+                        break;
+                    }
                     var packet = batch[i];
                     if (packet.Data.Length == 0) continue;
 
@@ -707,8 +752,7 @@ public sealed class VideoDisplayRenderer : IDisposable
                                 AvgDecodeMs: avgDec,
                                 LastFrameBytes: packet.Data.Length,
                                 IsLastKeyframe: (packet.Flags & 0x01) != 0,
-                                SkippedBurstFrames: statsSkippedFrames,
-                                UpdatedAtTicks: Stopwatch.GetTimestamp()
+                                SkippedBurstFrames: statsSkippedFrames
                             );
 
                             statsWindowStartMs = nowMs;
@@ -825,6 +869,7 @@ public sealed class VideoDisplayRenderer : IDisposable
                 }
                 frameSizeChanged = PresentedFrameSize != _stagingFrameSize;
                 PresentedFrameSize = _stagingFrameSize;
+                Volatile.Write(ref _lastPresentedTicks, Stopwatch.GetTimestamp());
             }
             if (frameSizeChanged)
                 OnFrameSizePresented?.Invoke();
@@ -852,8 +897,7 @@ public sealed class VideoDisplayRenderer : IDisposable
             _feedbackWindowStartTicks = 0;
         }
 
-        int receivedTotal = received + dropped;
-        if (receivedTotal < 2)
+        if (received < 2)
         {
             maxRenderQueueMs = 0;
             skipped = 0;
@@ -861,7 +905,7 @@ public sealed class VideoDisplayRenderer : IDisposable
         }
 
         OnVideoFeedback?.Invoke(new VideoReceiverFeedback(
-            ReceivedFps: (uint)Math.Clamp((int)Math.Round(receivedTotal / elapsed), 0, 1000),
+            ReceivedFps: (uint)Math.Clamp((int)Math.Round(received / elapsed), 0, 1000),
             RenderQueueMs: (uint)Math.Clamp((int)Math.Round(maxRenderQueueMs), 0, int.MaxValue),
             DisplayQueueMs: 0,
             SkippedFrames: (uint)Math.Min(uint.MaxValue, (long)skipped + dropped),

@@ -45,6 +45,8 @@ public sealed class MultiWindowCaptureManager : IDisposable
 
     private bool _dynamicResolutionEnabled = true;
     private int _targetFps = 45;
+    private HostVideoQuality _hostVideoQuality;
+    private int _hostBitrateLimitMbps;
     private StreamNetworkTier _networkTier = StreamNetworkTier.Lan;
     private uint _linkRttMs;
     private ClientStreamQualityConfig _clientQuality = new();
@@ -132,6 +134,28 @@ public sealed class MultiWindowCaptureManager : IDisposable
         }
     }
 
+    public HostVideoQuality HostVideoQuality
+    {
+        get => _hostVideoQuality;
+        set
+        {
+            _hostVideoQuality = value;
+            foreach (var engine in _engines.Values)
+                engine.HostVideoQuality = value;
+        }
+    }
+
+    public int HostBitrateLimitMbps
+    {
+        get => _hostBitrateLimitMbps;
+        set
+        {
+            _hostBitrateLimitMbps = Math.Clamp(value, 0, HostVideoQualityExtensions.MaxBitrateLimitMbps);
+            foreach (var engine in _engines.Values)
+                engine.HostBitrateLimitMbps = _hostBitrateLimitMbps;
+        }
+    }
+
     public ClientStreamQualityConfig ClientQuality
     {
         get => _clientQuality;
@@ -207,6 +231,8 @@ public sealed class MultiWindowCaptureManager : IDisposable
             NetworkTier = _networkTier,
             LinkRttMs = _linkRttMs,
             ClientQuality = _clientQuality,
+            HostVideoQuality = _hostVideoQuality,
+            HostBitrateLimitMbps = _hostBitrateLimitMbps,
             OnEncodedFrame = (codec, flags, wid, pts, rw, rh, data) =>
                 OnEncodedFrame?.Invoke(codec, flags, wid, pts, rw, rh, data),
             OnSecureDesktopBlocked = () =>
@@ -568,6 +594,8 @@ public sealed class MultiWindowCaptureManager : IDisposable
                 NetworkTier = _networkTier,
                 LinkRttMs = _linkRttMs,
                 ClientQuality = _clientQuality,
+                HostVideoQuality = _hostVideoQuality,
+                HostBitrateLimitMbps = _hostBitrateLimitMbps,
                 OnEncodedFrame = (codec, flags, wid, pts, rw, rh, data) =>
                     OnEncodedFrame?.Invoke(codec, flags, wid, pts, rw, rh, data)
             };

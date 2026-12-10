@@ -310,8 +310,7 @@ fn cmd_json_to_envelope(cmd_json: &str) -> Result<pb::ControlEnvelope, String> {
             max_bitrate_kbps,
             prefer_hevc,
             hevc_unsupported,
-            supports_vp9: false,
-            prefer_444: false,
+            ..Default::default()
         }),
         OutgoingControlCmd::Mouse {
             window_id,

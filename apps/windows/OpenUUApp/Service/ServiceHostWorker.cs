@@ -52,6 +52,22 @@ public sealed class ServiceHostWorker : IDisposable
     private string _lastStatusLog = "";
     private bool _clientRequestedAudioEnabled = true;
     private bool? _clientRequestedMuteHost;
+    private PendingSwitchOffer? _pendingSwitchOffer;
+    private CompletedSwitchResult? _completedSwitchResult;
+    private DateTimeOffset _lastGuiContactUtc = DateTimeOffset.MinValue;
+    private bool _switchCapabilityAdvertised;
+
+    private const int SwitchOfferTtlSeconds = 30;
+    private static readonly TimeSpan GuiHandoffTimeout = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan SwitchResultReplayTimeout = TimeSpan.FromSeconds(15);
+
+    private sealed record PendingSwitchOffer(string OfferText, string Nonce, DateTimeOffset ExpiresAt);
+    private sealed record CompletedSwitchResult(
+        string Nonce,
+        bool Accepted,
+        bool Ok,
+        string? Error,
+        DateTimeOffset CompletedAt);
 
     private bool _hostLockOnDisconnect;
     private DesktopSessionChat? _hostDesktopChat;
@@ -62,6 +78,7 @@ public sealed class ServiceHostWorker : IDisposable
     private CancellationTokenSource? _cts;
     private EventWaitHandle? _stopEvent;
     private DispatcherTimer? _identityRefreshTimer;
+    private DispatcherTimer? _switchStateTimer;
     private IdentitySnapshotModel? _cachedIdentity;
     private bool _disposed;
 
@@ -176,6 +193,14 @@ public sealed class ServiceHostWorker : IDisposable
         );
         _identityRefreshTimer.Start();
 
+        _switchStateTimer = new DispatcherTimer(
+            TimeSpan.FromSeconds(1.0),
+            DispatcherPriority.Background,
+            (_, _) => RefreshSwitchHandoffState(),
+            _dispatcher
+        );
+        _switchStateTimer.Start();
+
         if (_cfg.AutoStartHost)
         {
             _dispatcher.BeginInvoke(() => StartHostInternal(_cfg.HostPort, _cfg.HostPin));
@@ -190,6 +215,7 @@ public sealed class ServiceHostWorker : IDisposable
         try { _cts?.Cancel(); } catch { }
         StopHostInternal();
         _identityRefreshTimer?.Stop();
+        _switchStateTimer?.Stop();
         _dispatcher.BeginInvokeShutdown(DispatcherPriority.Normal);
     }
 
@@ -198,6 +224,8 @@ public sealed class ServiceHostWorker : IDisposable
         _captureManager.UiDispatcher = _dispatcher;
         _captureManager.DynamicResolutionEnabled = _cfg.DynamicResolutionBoost;
         _captureManager.TargetFps = _cfg.TargetFps;
+        _captureManager.HostVideoQuality = _cfg.HostVideoQuality;
+        _captureManager.HostBitrateLimitMbps = _cfg.HostBitrateLimitMbps;
         _captureManager.OnEncodedFrame = (codec, flags, wid, pts, rw, rh, data) =>
         {
             _hostBridge.SendVideoFrame(codec, flags, wid, pts, rw, rh, data);
@@ -287,7 +315,7 @@ public sealed class ServiceHostWorker : IDisposable
                 else if (msg.Contains("disconnected", StringComparison.OrdinalIgnoreCase))
                 {
                     if (_hostLockOnDisconnect) DesktopSessionChat.LockWorkStation();
-                    ResetHostDesktopActions();
+                    ResetHostDesktopActions(preserveCompletedSwitch: true);
                     _clientRequestedAudioEnabled = true;
                     _clientRequestedMuteHost = null;
                     _hostLinkBadge = "";
@@ -510,8 +538,12 @@ public sealed class ServiceHostWorker : IDisposable
         OpenUULogger.Shared.Info("SERVICE", "Host stopped.");
     }
 
-    private void ResetHostDesktopActions()
+    private void ResetHostDesktopActions(bool preserveCompletedSwitch = false)
     {
+        ClearPendingSwitch(notifyRemote: false);
+        if (!preserveCompletedSwitch)
+            _completedSwitchResult = null;
+        _switchCapabilityAdvertised = false;
         _hostLockOnDisconnect = false;
         try { _hostDesktopChat?.Close(); } catch { }
         _hostDesktopChat = null;
@@ -519,6 +551,63 @@ public sealed class ServiceHostWorker : IDisposable
         _localInputGuard.Stop();
         _hostPrivacyShield?.Stop();
         _captureManager.SetPrivacyCaptureActive(false);
+    }
+
+    private bool CanOfferSwitchSides =>
+        _isHostRunning &&
+        IsInteractiveSession &&
+        _lastGuiContactUtc != DateTimeOffset.MinValue &&
+        DateTimeOffset.UtcNow - _lastGuiContactUtc <= GuiHandoffTimeout;
+
+    private void MarkGuiContact()
+    {
+        bool wasAvailable = CanOfferSwitchSides;
+        _lastGuiContactUtc = DateTimeOffset.UtcNow;
+        if (!wasAvailable && CanOfferSwitchSides)
+            PublishDesktopCapabilities();
+    }
+
+    private void RefreshSwitchHandoffState()
+    {
+        if (_pendingSwitchOffer is { } pending && DateTimeOffset.UtcNow >= pending.ExpiresAt)
+        {
+            ClearPendingSwitch(notifyRemote: true);
+            _lastStatusLog = "Switch control direction request expired before local confirmation.";
+        }
+
+        bool available = CanOfferSwitchSides;
+        if (_isHostRunning && available != _switchCapabilityAdvertised)
+            PublishDesktopCapabilities();
+    }
+
+    private void ClearPendingSwitch(bool notifyRemote)
+    {
+        var pending = _pendingSwitchOffer;
+        _pendingSwitchOffer = null;
+        if (notifyRemote && pending != null && _isHostRunning)
+            _hostBridge.SendDesktopAction(DesktopSessionAction.SwitchSidesComplete, enabled: false, text: pending.Nonce);
+    }
+
+    private static bool TryParseSwitchOffer(string? text, out DesktopSwitchOffer offer)
+    {
+        offer = null!;
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 4096)
+            return false;
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<DesktopSwitchOffer>(text);
+            if (parsed == null ||
+                string.IsNullOrWhiteSpace(parsed.Target) ||
+                !parsed.Target.StartsWith("reverse+", StringComparison.Ordinal) ||
+                !Guid.TryParse(parsed.Nonce, out _))
+                return false;
+            offer = parsed;
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private void HandleHostDesktopAction(ControlEventMessage evt)
@@ -597,16 +686,40 @@ public sealed class ServiceHostWorker : IDisposable
                 _ = RestartDesktopAsync();
                 break;
             case DesktopSessionAction.SwitchSides:
-                SendDesktopActionUnavailable("Switching control direction is unavailable in service host mode.");
+                if (!CanOfferSwitchSides)
+                {
+                    SendDesktopActionUnavailable(
+                        "Switching control direction requires the OpenUU desktop app to be connected to the service.");
+                    break;
+                }
+                if (_pendingSwitchOffer != null)
+                {
+                    SendDesktopActionUnavailable("Another switch request is already waiting for local confirmation.");
+                    break;
+                }
+                if (!TryParseSwitchOffer(evt.ActionText, out var switchOffer))
+                {
+                    SendDesktopActionUnavailable("Invalid switch request.");
+                    break;
+                }
+                _pendingSwitchOffer = new PendingSwitchOffer(
+                    evt.ActionText!,
+                    switchOffer.Nonce,
+                    DateTimeOffset.UtcNow.AddSeconds(SwitchOfferTtlSeconds));
+                _completedSwitchResult = null;
+                _lastStatusLog = "Switch control direction is waiting for confirmation in the OpenUU desktop app.";
                 break;
         }
     }
 
     private void PublishDesktopCapabilities()
     {
+        bool canOfferSwitchSides = CanOfferSwitchSides;
         uint capabilities = DesktopSessionChat.Capability(DesktopSessionAction.Lock) |
             DesktopSessionChat.Capability(DesktopSessionAction.LockOnDisconnect) |
             DesktopSessionChat.Capability(DesktopSessionAction.Restart);
+        if (canOfferSwitchSides)
+            capabilities |= DesktopSessionChat.Capability(DesktopSessionAction.SwitchSides);
         if (IsInteractiveSession)
         {
             capabilities |= DesktopSessionChat.Capability(DesktopSessionAction.Chat) |
@@ -616,6 +729,7 @@ public sealed class ServiceHostWorker : IDisposable
                 capabilities |= DesktopSessionChat.Capability(DesktopSessionAction.Privacy);
         }
         capabilities |= SoftwareVideoCodecs.HostCapabilities;
+        _switchCapabilityAdvertised = canOfferSwitchSides;
         _hostBridge.SendDesktopAction(DesktopSessionAction.Capabilities, capabilities: capabilities);
     }
 
@@ -862,6 +976,7 @@ public sealed class ServiceHostWorker : IDisposable
     {
         try
         {
+            MarkGuiContact();
             switch ((req.Cmd ?? "").Trim().ToLowerInvariant())
             {
                 case "get_status":
@@ -931,6 +1046,66 @@ public sealed class ServiceHostWorker : IDisposable
                         Status = BuildStatusDto(req.SinceLogId ?? 0)
                     };
 
+                case "switch_sides_result":
+                {
+                    RefreshSwitchHandoffState();
+                    bool accepted = req.Accepted == true;
+                    if (_completedSwitchResult is { } completed &&
+                        string.Equals(completed.Nonce, req.Nonce, StringComparison.Ordinal) &&
+                        DateTimeOffset.UtcNow - completed.CompletedAt <= SwitchResultReplayTimeout)
+                    {
+                        if (completed.Accepted != accepted)
+                        {
+                            return new ServiceIpcResponse
+                            {
+                                Ok = false,
+                                Error = "Switch request was already completed with a different decision.",
+                                Status = BuildStatusDto(req.SinceLogId ?? 0)
+                            };
+                        }
+                        return new ServiceIpcResponse
+                        {
+                            Ok = completed.Ok,
+                            Error = completed.Ok ? null : completed.Error,
+                            Status = BuildStatusDto(req.SinceLogId ?? 0)
+                        };
+                    }
+
+                    var pending = _pendingSwitchOffer;
+                    if (pending == null ||
+                        !string.Equals(pending.Nonce, req.Nonce, StringComparison.Ordinal))
+                    {
+                        return new ServiceIpcResponse
+                        {
+                            Ok = false,
+                            Error = "Switch request is no longer pending.",
+                            Status = BuildStatusDto(req.SinceLogId ?? 0)
+                        };
+                    }
+
+                    _pendingSwitchOffer = null;
+                    bool sent = _hostBridge.SendDesktopAction(
+                        DesktopSessionAction.SwitchSidesComplete,
+                        enabled: accepted,
+                        text: pending.Nonce);
+                    _lastStatusLog = accepted
+                        ? "Switch control direction confirmed."
+                        : "Switch control direction cancelled.";
+                    string? error = sent ? null : "The remote session is no longer connected.";
+                    _completedSwitchResult = new CompletedSwitchResult(
+                        pending.Nonce,
+                        accepted,
+                        sent,
+                        error,
+                        DateTimeOffset.UtcNow);
+                    return new ServiceIpcResponse
+                    {
+                        Ok = sent,
+                        Error = error,
+                        Status = BuildStatusDto(req.SinceLogId ?? 0)
+                    };
+                }
+
                 case "trigger_sas":
                     TriggerSoftwareSas();
                     return new ServiceIpcResponse { Ok = true };
@@ -969,11 +1144,15 @@ public sealed class ServiceHostWorker : IDisposable
                 pinOrPortChanged = true;
             }
         }
-        if (p.TargetFps.HasValue && p.TargetFps.Value is 30 or 45 or 60)
+        if (p.TargetFps.HasValue && p.TargetFps.Value is 0 or 30 or 45 or 60 or 120)
         {
             _cfg.TargetFps = p.TargetFps.Value;
             _captureManager.TargetFps = _cfg.TargetFps;
         }
+        if (p.HostVideoQuality is { } quality && Enum.IsDefined(quality))
+            _cfg.HostVideoQuality = _captureManager.HostVideoQuality = quality;
+        if (p.HostBitrateLimitMbps is { } bitrate)
+            _cfg.HostBitrateLimitMbps = _captureManager.HostBitrateLimitMbps = Math.Clamp(bitrate, 0, HostVideoQualityExtensions.MaxBitrateLimitMbps);
         if (p.DynamicResolutionBoost.HasValue)
         {
             _cfg.DynamicResolutionBoost = p.DynamicResolutionBoost.Value;
@@ -1075,6 +1254,14 @@ public sealed class ServiceHostWorker : IDisposable
             LastStatusLog = _lastStatusLog,
             WanConfig = _cfg.WanConfig ?? snap.WanConfig,
             TrustedPeers = snap.TrustedPeers,
+            PendingSwitchOffer = _pendingSwitchOffer is { } pending && pending.ExpiresAt > DateTimeOffset.UtcNow
+                ? new ServiceSwitchOfferDto
+                {
+                    Offer = pending.OfferText,
+                    Nonce = pending.Nonce,
+                    ExpiresAtMs = pending.ExpiresAt.ToUnixTimeMilliseconds()
+                }
+                : null,
             RecentLogs = recent
         };
     }
@@ -1098,6 +1285,7 @@ public sealed class ServiceHostWorker : IDisposable
         _hostPrivacyShield?.Dispose();
         try { _cts?.Cancel(); } catch { }
         _identityRefreshTimer?.Stop();
+        _switchStateTimer?.Stop();
         _captureManager.Dispose();
         _inputInjector.Dispose();
         _sleepPreventer.Dispose();

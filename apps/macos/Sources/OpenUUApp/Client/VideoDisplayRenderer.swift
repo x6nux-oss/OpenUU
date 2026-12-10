@@ -3,6 +3,22 @@ import AppKit
 import CoreMedia
 import CoreImage
 import Foundation
+import os
+
+struct VideoFrameActivity {
+    enum Status {
+        case running, waitingForPicture, noNewFrames
+    }
+
+    var receivedAt: UInt64 = 0
+    var submittedAt: UInt64 = 0
+
+    func status(at now: UInt64) -> Status {
+        let cutoff = now - min(now, 650_000_000)
+        if submittedAt > cutoff { return .running }
+        return receivedAt > cutoff ? .waitingForPicture : .noNewFrames
+    }
+}
 
 struct VideoStreamTelemetry: Sendable {
     let codecName: String
@@ -20,7 +36,6 @@ struct VideoStreamTelemetry: Sendable {
     let isLastKeyframe: Bool
     let skippedBurstFrames: Int
     let aiEnhanced: Bool
-    let updatedAt: CFAbsoluteTime
 }
 
 /// Thread-safe lock-protected router that enqueues incoming QUIC video packets directly onto each window's
@@ -174,6 +189,7 @@ final class VideoDisplayRenderer: @unchecked Sendable {
     private var inputFrameIntervalSec = 1.0 / 60.0
     private var maxJitterLeadSec: Double = 0.038
     private let renderQueue = DispatchQueue(label: "ren.onekb.openuu.render", qos: .userInteractive)
+    private let frameActivity = OSAllocatedUnfairLock(initialState: VideoFrameActivity())
     private let enhancement = AppleVideoEnhancement()
 
     var onTelemetryUpdated: ((VideoStreamTelemetry) -> Void)?
@@ -297,7 +313,12 @@ final class VideoDisplayRenderer: @unchecked Sendable {
         }
     }
 
+    var frameStatus: VideoFrameActivity.Status {
+        frameActivity.withLock { $0.status(at: DispatchTime.now().uptimeNanoseconds) }
+    }
+
     func enqueue(packet: EncodedVideoPacket) {
+        frameActivity.withLock { $0.receivedAt = max($0.receivedAt, packet.receivedAtNS) }
         renderQueue.async { [weak self] in
             guard let self else { return }
             let nowNS = DispatchTime.now().uptimeNanoseconds
@@ -374,6 +395,7 @@ final class VideoDisplayRenderer: @unchecked Sendable {
             if renderer.status == .failed { renderer.flush() }
             if renderer.isReadyForMoreMediaData {
                 renderer.enqueue(output.sample)
+                frameActivity.withLock { $0.submittedAt = DispatchTime.now().uptimeNanoseconds }
             } else {
                 feedbackRendererStalls += 1
                 feedbackSkipped += 1
@@ -614,7 +636,11 @@ final class VideoDisplayRenderer: @unchecked Sendable {
             if renderer.status == .failed || shouldFlushBeforeEnqueue || output.flush {
                 renderer.flush()
             }
+            let canRender = renderer.isReadyForMoreMediaData && renderer.status != .failed
             renderer.enqueue(output.sample)
+            if canRender {
+                frameActivity.withLock { $0.submittedAt = DispatchTime.now().uptimeNanoseconds }
+            }
         }
 
         let endTime = CFAbsoluteTimeGetCurrent()
@@ -696,8 +722,7 @@ final class VideoDisplayRenderer: @unchecked Sendable {
             lastFrameBytes: packet.data.count,
             isLastKeyframe: (packet.flags & 0x01) != 0,
             skippedBurstFrames: statsSkippedFrames,
-            aiEnhanced: aiEnhanced,
-            updatedAt: now
+            aiEnhanced: aiEnhanced
         )
         lastTelemetrySnapshot = snapshot
         statsWindowStartAt = now
